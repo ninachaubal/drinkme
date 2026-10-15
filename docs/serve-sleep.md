@@ -2,7 +2,8 @@
 
 The torch runtime can release accelerator memory while keeping the server,
 tokenizer, and metadata available. Level 1 parks weights in host RAM; level 2
-also frees the host copies and reloads them on wake. MLX returns 501.
+also frees the host copies and reloads them on wake. The mlx runtime returns
+501, and `--sleep-on-idle` has no effect there ([Metal](metal.md#limitations)).
 
 ## Routes
 

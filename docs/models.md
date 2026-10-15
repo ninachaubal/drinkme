@@ -5,7 +5,7 @@
 The torch runtime has end-to-end tool-calling and thinking checks for
 Qwen3-8B, Qwen3.8-27B, and gemma-4-31B-it, and image-input checks for the
 four models marked below. Model and runtime support are separate: [MLX
-currently supports dense Qwen3 text models](metal.md).
+supports dense Qwen3 text models only](metal.md#supported-scope).
 
 | Model | Notes |
 |---|---|

@@ -1,40 +1,92 @@
 # Apple silicon: MLX and Metal
 
-The BF16 kernels pass bit-exact checks on Apple silicon, and whole-model BF16
-serving runs on it. On an M4 with 24 GB, from packs verified bit for bit,
-Qwen3-1.7B decodes 1.21× and Qwen3-4B 1.25× as fast as MLX-LM's BF16 (34.24
-vs 28.32 and 15.53 vs 12.42 tok/s). Other model families, the 8B and larger
-on this machine, and speculation on MLX remain in progress. Metal records
-publish like any other ([local records](bench.md#local-records)). This page
-is for developers testing or extending the MLX runtime and its Metal kernels.
+drinkme serves and benches on Apple silicon through MLX. It reads the same
+packs as CUDA and ROCm, and its own Metal kernels decode the BF16 codec.
+The mlx runtime serves dense Qwen3 text models. It is tested on two
+machines, both on MLX 0.32.2:
+
+- an Apple M4 with 24 GB, macOS 15.7.7;
+- a Mac mini with an Apple M6 (12-core GPU) and 32 GB, macOS 27.0.1.
+
+The first half of this page is for running drinkme on a Mac. The second half,
+from [Engine and loading](#engine-and-loading), is for developers testing or
+extending the MLX runtime and its Metal kernels.
+
+## Results
+
+Decode speed in tokens per second, from the published `sip` records on the
+[results site](https://drinkme.petrichor.wtf). Weights are each arm's
+resident weights in GB, MLX-LM's BF16 then drinkme's pack:
+
+| Machine | Model | MLX-LM BF16 | drinkme | Ratio | Weights, GB |
+|---|---|---:|---:|---:|---|
+| M4, 24 GB | Qwen3-1.7B | 28.32 | 34.24 | 1.21× | 3.44 → 2.61 |
+| M4, 24 GB | Qwen3-4B | 12.42 | 15.53 | 1.25× | 8.05 → 5.92 |
+| M6, 32 GB | Qwen3-1.7B | 43.63 | 55.03 | 1.26× | 3.44 → 2.61 |
+| M6, 32 GB | Qwen3-4B | 18.65 | 24.03 | 1.29× | 8.05 → 5.92 |
+| M6, 32 GB | Qwen3-8B | 10.10 | 13.82 | 1.37× | 16.38 → 12.01 |
+
+Every record passed the bit-exact gate before it was written. On the M6 the
+drift bands were 0.1% to 0.3%, and the min-of-n ratios 1.264×, 1.289× and
+1.368×. Metal records publish like any other ([local records](bench.md#local-records)).
+
+Prefill is slower than MLX-LM's: at M > 1 each packed Linear is decoded to a
+BF16 transient before `mx.matmul` ([limitations](#limitations)). On the M6,
+drinkme prefilled at 73% to 76% of MLX-LM's rate: Qwen3-8B at 893 against
+1,228 tok/s, a time to first token of 0.57 s against 0.42 s. On the M4 it was
+90%.
+
+With the `gulp` profile, the M4 decoded at MLX-LM's speed: 29.02 against 28.6
+tok/s on Qwen3-1.7B, and 12.46 against 12.47 on Qwen3-4B. Its weights were 3%
+smaller than `sip`'s (2.53 and 5.73 GB).
 
 ## Supported scope
 
-The mlx runtime supports dense Qwen3 text models (0.6B, 1.7B, 4B, and 8B)
-from BF16 packs ([pack format](pack-format.md); `drinkme pack --sip` /
-`--gulp`; see [The BF16 codec on Metal](#the-bf16-codec-on-metal)). Each
-packed tensor installs the module its scalars name — `RadixLinear`,
-`RawLinear` for the raw fallback — after the capability registry has
-confirmed Metal support for that tensor. The loader rejects unsupported pack
-versions before reading tensors. It also rejects FP8 checkpoints and the
-hybrid DeltaNet 27B. CUDA, ROCm, and Metal use the same
-on-disk pack format.
+The mlx runtime serves dense Qwen3 text models (`model_type` `qwen3`) from
+BF16 packs, `sip` or `gulp` ([pack format](pack-format.md)). Qwen3-1.7B,
+4B and 8B have run end to end on a Mac (the records above). Qwen3-0.6B, 14B
+and 32B are the same family and the loader accepts them, but none of them has
+a Mac record. CUDA, ROCm, and Metal use the same on-disk pack format.
+
+Everything else is refused by name before any download or pack: the hybrid
+DeltaNet family (Qwen3.5, Qwen3.8, qwen3_next), every other `model_type`,
+FP8 checkpoints, and unsupported pack versions. The no-model picker lists
+Qwen3.8-27B and Qwen2.5-72B as unavailable on this runtime
+([models](models.md)).
 
 The engine defaults to MLX on Darwin/arm64. `--runtime mlx` or
 `DRINKME_RUNTIME=mlx` selects it explicitly. `/v1/models` reports
-`drinkme.runtime: "mlx"` and `drinkme.computePath`; hardware runs should report
-the `fused` path.
+`drinkme.runtime: "mlx"` and `drinkme.computePath`; hardware runs should
+report the `fused` path.
 
-Current limitations:
+On the M6, against Qwen3-8B, these worked over HTTP: Chat Completions, plain
+and streamed; tool calls out and tool results back in, streamed and not;
+the Responses API; Anthropic Messages with `tool_use`;
+`/v1/messages/count_tokens`; `json_schema` structured output; and thinking
+split into `reasoning_content` with nothing leaking into `content`
+(`bench/serve_dialect_smoke.py`, [hardware evidence](#hardware-evidence)).
 
-- KV cache is per request. Prefix reuse and persisted slots are unavailable;
-  `cached_tokens` is zero and `--prefix-slots` above 1 is refused.
-- Sleep/wake returns 501. MTP and n-gram speculation are unavailable.
-- `--rope-scaling` is refused.
-- No image input: every image part is refused by name
+## Limitations
+
+- **No prefix cache.** Every request prefills its whole prompt, and
+  `cached_tokens` is zero. `--prefix-slots` above 1 and `--ctx-checkpoints`
+  are refused. A long conversation pays its whole prefill on every turn: on
+  the M6, a 16,266-token prompt to Qwen3-8B took 26 s to its first token.
+- **No speculative decoding.** `--spec` is accepted and has no effect. Bench
+  records from the mlx runtime carry no speculation metrics
+  ([speculation](bench.md#speculation)).
+- **No sleep/wake.** `/sleep` and `/wake_up` return 501. `--sleep-on-idle`
+  prints its boot line, but the server never sleeps.
+- **No rope scaling.** `--rope-scaling` is refused at load; the server stops
+  with a `ValueError`.
+- **No image or video input.** Every image part is refused by name
   ([image input](serve.md#image-input) is torch-only).
-- No multi-column kernel: M > 1 uses a decoded BF16 transient and `mx.matmul`.
-- Packing runs on the CPU through torch. Loading a pack with MLX does not use it.
+- **No multi-column kernel.** M > 1 (prefill) decodes each packed Linear to a
+  BF16 transient and runs it through `mx.matmul`.
+- **Packing runs on the CPU through torch.** Loading a pack with MLX does not
+  use torch.
+
+On the mlx runtime, `drinkme serve` names the first two in its first line.
 
 ## Setup
 
@@ -50,6 +102,11 @@ another machine. A pack carries its raw weights and tokenizer and needs
 nothing else — see
 [the embedded checkpoint](pack-format.md#the-embedded-checkpoint).
 
+Packing also needs a C++ compiler: on macOS, the Xcode Command Line Tools
+(`xcode-select --install`). Serving or benching an existing pack does not:
+`serve` looks for a compiler only when it has to pack, and
+`bench --runtime mlx` never packs.
+
 Check the runtime before testing:
 
 ```sh
@@ -57,8 +114,10 @@ Check the runtime before testing:
 ```
 
 Metal should be available. Record the device name, memory size, and
-`max_recommended_working_set_size`. Use `uv run --no-sync` for subsequent
-commands; read [AGENTS.md](../AGENTS.md) before changing an existing environment.
+`max_recommended_working_set_size`: on the M6 these were `Apple M6`,
+34,359,738,368 bytes and 26,800,603,136 bytes (24.96 GiB). Use
+`uv run --no-sync` for subsequent commands; read [AGENTS.md](../AGENTS.md)
+before changing an existing environment.
 
 ```sh
 uv run --no-sync drinkme serve --model Qwen3-4B --pack-dir /path/to/pack --port 3216
@@ -70,7 +129,35 @@ If `computePath` is `reference`, check `DRINKME_MLX_PATH` and Metal availability
 The MLX reference compute path may run on either CPU or GPU; it is not the fused-kernel
 performance path. If the fit check refuses the load, its message names the
 budget that bound and the largest `--ctx` that fits; otherwise choose a smaller
-model or close applications ([engine and loading](#engine-and-loading)).
+model, close applications, or see [known traps](#known-traps).
+
+## Known traps
+
+**A copied pack is found only in the pack cache.** `serve --model` and
+`bench` find a pack only at `$DRINKME_HOME/packs/<org>--<model>@<revision>`,
+where `<revision>` is the first 12 characters of the source commit: for the
+menu's Qwen3-8B, `~/.cache/drinkme/packs/Qwen--Qwen3-8B@b968826d9c46`. Copy a
+pack there. `serve` also takes `--pack-dir`; `bench` on the mlx runtime does
+not.
+
+**File cache can make the fit check refuse.** The check's host budget is
+`vm_stat`'s free, inactive, speculative and purgeable pages
+(`fit.parse_vm_stat`). After large files have been read, macOS can keep them
+as active file cache, which that sum does not count. On the M6, MLX-LM's
+BF16 Qwen3-8B (18.54 GiB × 1.1 headroom) was refused at 19.0 GiB host
+available while `memory_pressure` reported 90% free memory and 13.8 GiB of
+file-backed pages. `sudo purge` dropped the cache; host available rose to
+26.0 GiB and the load went ahead.
+
+**A sleeping Mac pauses the server.** On the M6, which had gone to sleep,
+`caffeinate -i` did not keep the machine awake. macOS woke it for about 25 s
+at a time on network traffic (`pmset -g log` shows a DarkWake, then a
+Maintenance Sleep), and a 256-token completion took 1,011 s instead of 18 s.
+`caffeinate -s`, which prevents system sleep on AC power, kept it awake:
+
+```sh
+caffeinate -s -i uv run --no-sync drinkme serve --port 3216
+```
 
 ## Engine and loading
 
@@ -81,6 +168,7 @@ tensor has a Metal path. Embeddings, norms, and ineligible
 projections stream through `mx.load`, one tensor evaluated at a time.
 The loader preserves tied weights and refuses parameters left uninitialized.
 It maps Transformers' `rope_parameters` to mlx-lm's rotary config fields.
+The loader rejects unsupported pack versions before reading tensors.
 
 When a checkpoint includes bias, every module adds it to the fp32 accumulator
 before rounding once to BF16, matching plain `F.linear` and torch's
@@ -120,7 +208,7 @@ A request's memory on unified memory:
   transients are free and the fused path's decode never reuses them, and
   again when the request ends, including when the client disconnects. The
   next request re-allocates what it uses, about 0.11 s per GiB on MLX CPU;
-  the Metal cost is not yet measured. `DRINKME_MLX_KEEP_CACHE=1` keeps
+  the Metal cost is not measured. `DRINKME_MLX_KEEP_CACHE=1` keeps
   MLX's default, for comparing the two.
 - Each request logs MLX's own account:
   `[drinkme.engine] mlx memory: <n>-token prompt, peak <x> GiB active;
@@ -163,6 +251,20 @@ once: a Python variable going out of scope does not free its GPU buffer.
 MLX CPU's attention fallback builds the full attention scores, which
 Metal's fused kernel does not, so the formula does not describe the CPU.
 
+On the M6, Qwen3-8B served at `--ctx 17408` logged these peaks. The charge at
+a prompt's length is the resident 11.18 GiB, the 1.16 GiB transient, and the
+KV and prefill terms at that many tokens:
+
+| Prompt tokens | Peak (`mlx memory` line) | Fit charge at that length |
+|---:|---:|---:|
+| 1,938 | 12.38 GiB | 12.84 GiB |
+| 8,072 | 13.41 GiB | 14.43 GiB |
+| 16,266 | 15.30 GiB | 16.56 GiB |
+
+The charge exceeded each peak, by 0.46 to 1.26 GiB. Between the 8k and 16k
+prompts the peak grew by about 248 KB per token: 147 KB of KV cache and
+about 100 KB, 6.1 × (hidden + intermediate), of activations.
+
 Boot logs label the stages `fit check (estimate)` and `(measured)` and print
 both budgets. A refusal names the one that bound and the largest `--ctx`
 that fits; when the host's free memory is the bound, closing applications
@@ -189,7 +291,7 @@ a fused decode+GEMV at M=1 and a decode-to-BF16 transient for M>1 through
 directory, the padded per-tier palette tables) and dispatches on the same
 `fused`/`reference` switch; `make_module_mlx` picks it by the tensor's
 `codec` scalar. The registry rows `(radix, 0, dense|gemv, metal)` are enabled
-on the evidence under [Existing hardware evidence](#existing-hardware-evidence).
+on the evidence under [Hardware evidence](#hardware-evidence).
 
 The GEMV program is one SIMD group per output row. Each of the 32 threads
 holds 32 consecutive weights of a 1024-weight block, so its literals are eight
@@ -223,7 +325,7 @@ The gate's `--selftest` must report FAIL after deliberately flipping a decoded b
 
 `bench/radix_metal_timing.py` compares fused GEMV with `mx.matmul` per tensor,
 measures bandwidth, and computes the parity report's projection
-([results](#existing-hardware-evidence)).
+([results](#hardware-evidence)).
 
 The reference path for a coded tensor decodes on the CPU
 (`radix_pack.decode_back_radix`, native when a C++ compiler is present) on
@@ -248,61 +350,89 @@ real pack against the oracle; its `--selftest` must report FAIL.
 
 Run on a separate server port. CPU tests alone do not validate Metal kernels.
 
-First build the toy pack, which needs torch, and copy it to the Mac:
+First build the toys and the Qwen3-8B fixture on a machine with torch and a
+C++ compiler, and copy them to the Mac:
 
 ```sh
-PYTHONPATH=src python bench/radix_mlx_toy_build.py --out /path/to/radix_toy --reference
+PYTHONPATH=src python bench/radix_mlx_toy_build.py --out /path/to/radix_toy --reference --identity
+PYTHONPATH=src python bench/radix_mlx_toy_build.py --out /path/to/radix_toy/bias --bias --reference
+PYTHONPATH=src python bench/radix_fixture_build.py --snapshot /path/to/Qwen3-8B/snapshot --out qwen3_8b_fixture.npz
 ```
 
 Then, on the Mac (the metal lane does not install pytest; add it with
 `uv pip install pytest`):
 
 ```sh
-DRINKME_RADIX_MLX_TOY=/path/to/radix_toy \
-  uv run --no-sync pytest tests/test_metal_radix.py tests/test_serving_engine_mlx.py -v
+DRINKME_RADIX_MLX_TOY=/path/to/radix_toy uv run --no-sync pytest \
+  tests/test_metal_radix.py tests/test_serving_engine_mlx.py \
+  tests/test_identity_torch_free.py tests/test_pack_identity.py -v
+uv run --no-sync python bench/radix_bitpin_mlx.py --fixture qwen3_8b_fixture.npz
+uv run --no-sync python bench/radix_bitpin_mlx.py --selftest
+uv run --no-sync python bench/mlx_twin_bitpin.py --pack /path/to/pack
+uv run --no-sync python bench/mlx_twin_bitpin.py --pack /path/to/pack --selftest
 uv run --no-sync python bench/serve_dialect_smoke.py \
   --base-url http://127.0.0.1:3216 -o smoke-metal.json
 ```
 
 Check that the pytest run reports no skips: without `DRINKME_RADIX_MLX_TOY`,
-the end-to-end tests skip and the run still looks green.
-
-Additional gates:
+the end-to-end tests skip and the run still looks green. The two
+`--selftest` runs must report FAIL. `serve_dialect_smoke.py` runs six probes
+with the model's thinking on, up to 1,500 tokens each.
 
 - `bench/radix_bitpin_mlx.py`: the BF16 codec's kernels (all BF16 patterns, GEMV bound,
   module routes, real 8B tensors with `--fixture`) and a corruption self-test.
-- `DRINKME_RADIX_MLX_TOY`: a toy Qwen3 BF16 pack (`model/` + `pack/`) for
-  `test_metal_radix.py`'s end-to-end load; the test skips when unset.
+- `bench/mlx_twin_bitpin.py`: the twin arm's MLX decoder against the CPU
+  oracle on every tensor of a real pack, and a corruption self-test.
+- `DRINKME_RADIX_MLX_TOY`: the toy Qwen3 BF16 packs (`model/` + `pack/`, the
+  `identity/` fixture and the `bias/` twin) for the four test files'
+  end-to-end loads; those tests skip when it is unset.
 
 Do not loosen tolerances to make a new device pass. For a failure, record the
 tensor, seed, MLX version, and device, then compare fused and reference paths
 with corrections enabled and disabled. Check the textual verdict and skipped
 tests as well as the process status.
 
-### Existing hardware evidence
+### Hardware evidence
+
+On the M6, with MLX 0.32.2:
+
+- `bench/radix_bitpin_mlx.py --fixture` passed 56 cases: all 65,536 BF16
+  patterns through three profiles at 32- and 1024-weight blocks, and eight
+  real Qwen3-8B tensors bitwise the safetensors digests. `--selftest`
+  reported FAIL.
+- `bench/mlx_twin_bitpin.py` found every radix tensor bitwise the CPU oracle:
+  253 of 253 in the Qwen3-8B pack (7,568,097,280 weights) and 196 of 196 in
+  the Qwen3-1.7B pack. `--selftest` reported FAIL.
+- The four Metal test files above: 86 passed, none skipped.
+- `bench/radix_metal_timing.py`: on the 8B's layer-0 projections and its
+  output head's first 4,096 rows, the fused GEMV read 154 to 170 GB/s,
+  against 159.5 GB/s for a plain 1 GiB read reduction. Its projected
+  GEMV-only ceiling for Qwen3-8B is 15.3 tok/s, against 10.9 for `mx.matmul`
+  over the BF16 weights; the bench measured 13.82 and 10.10.
+- `bench/serve_dialect_smoke.py` against Qwen3-8B: all six probes held.
+  Three 256-token completions over HTTP took 18.11 to 18.18 s each.
+
+On the M4 with 24 GB, MLX 0.32.2: the BF16 codec's gate passed (all 65,536
+BF16 patterns through every compression profile, eight real Qwen3-8B tensors
+bitwise the safetensors digests), and the fused GEMV reached 81–91% of the
+measured 105 GB/s read bandwidth on the 8B's large tensors.
 
 A sequential timing sweep on an M1 Air drifted 6.51 to 9.32 ms
 under thermal load, which is why the timing instruments interleave their
 measurements.
-
-Maintainer run on an M4 with 24 GB, MLX 0.32.2: the BF16 codec's gate passed
-(all 65,536 BF16 patterns through every compression profile, eight real Qwen3-8B tensors
-bitwise the safetensors digests), and the fused GEMV
-reached 81–91% of the measured 105 GB/s read bandwidth on the 8B's large
-tensors. Whole-model serving on the M4 is measured below and in the published records.
 
 ### Benchmark development
 
 `drinkme bench --runtime mlx --model <row>` runs stock mlx-lm, the
 twin, and the fused compute path over a BF16 pack. The twin decodes the pack
 once at load ([above](#the-bf16-codec-on-metal)), outside the timed passes,
-and holds BF16 weights, so it needs the memory the stock arm needs. Before
-it did, the twin decoded every tensor on the CPU per step: 165 of the 178
-seconds of an M4's Qwen3-0.6B bench. Record the compute path, memory,
-minimum/median samples, and drift band; a difference smaller than the
-drift band is unresolved.
+and holds BF16 weights, so it needs the memory the stock arm needs. Record
+the compute path, memory, minimum/median samples, and drift band; a
+difference smaller than the drift band is unresolved.
 
-Remaining work: whole-model measurements of the 8B and larger on a Mac
-with enough memory and disk, checking the fit accounting's prefill term against the per-request
-`mlx memory` line at 2k, 8k and 16k prompts, and producing comparable
-stock-versus-drinkme records with controlled thermal drift.
+### Not yet verified
+
+- Qwen3-0.6B, 14B and 32B on a Mac.
+- The Metal cost of re-allocating after `mx.clear_cache()`.
+- Speculative decoding, prefix reuse, sleep/wake, rope scaling, image input
+  and a multi-column kernel do not exist on the mlx runtime.

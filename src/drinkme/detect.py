@@ -230,10 +230,50 @@ def _os_linux() -> str:
 
 
 def amd_is_unified(vram_gb: float | None, gtt_gb: float | None) -> bool:
-    """The APU heuristic, pure: unified parts run a tiny VRAM carveout and a
-    huge GTT (Strix Halo ships 0.5GB carveout / 124GB GTT); a discrete card is
-    the opposite. Always heuristic=True upstream -> the CLI confirms."""
+    """The APU heuristic, pure: unified parts run a small VRAM carveout and a
+    GTT many times larger (the maintainer's Strix Halo: 0.5 GB carveout, 124 GiB
+    GTT, set by kernel parameters; a stock kernel sizes GTT at half of RAM, see
+    docs/rocm.md#unified-memory-on-strix-halo); a discrete card is the
+    opposite. Always heuristic=True upstream -> the CLI confirms."""
     return bool(vram_gb is not None and gtt_gb is not None and gtt_gb > 2 * vram_gb)
+
+
+# Below this share of MemTotal, a unified part's GTT is worth a hint. A stock
+# kernel sizes GTT at half of MemTotal (ttm_device.c: totalram / 2), so the
+# default is always caught; a limit raised to leave the OS about 8 GiB (the
+# docs/rocm.md table) is 79% of MemTotal on a 32 GB machine and more on larger
+# ones, so it is not.
+GTT_HINT_BELOW = 0.75
+
+
+def gtt_hint(gtt_bytes: int | None, mem_total_bytes: int | None) -> str | None:
+    """One line when a unified part's GTT is under GTT_HINT_BELOW of installed
+    RAM, else None. Pure; None when either figure is unknown."""
+    if not gtt_bytes or not mem_total_bytes or gtt_bytes >= GTT_HINT_BELOW * mem_total_bytes:
+        return None
+    gib = 1 << 30
+    return (f"the GPU can use {gtt_bytes / gib:.0f} of {mem_total_bytes / gib:.0f} GiB of RAM; "
+            "docs/rocm.md#unified-memory-on-strix-halo shows how to raise the limit")
+
+
+def meminfo_total_bytes() -> int | None:
+    """/proc/meminfo's MemTotal in bytes, None when unreadable."""
+    try:
+        with open(_MEMINFO) as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024  # kB -> bytes
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def hardware_gtt_hint(hw: Hardware) -> str | None:
+    """gtt_hint for an AMD unified part (device_source "cpu-brand" is only set
+    there); None on every other machine."""
+    if hw.memory_kind != "unified" or hw.device_source != "cpu-brand":
+        return None
+    return gtt_hint(hw.budget_bytes, meminfo_total_bytes())
 
 
 # A discrete AMD card's PCI id is NOT a name. The

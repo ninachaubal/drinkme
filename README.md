@@ -39,12 +39,12 @@ that wheel is a CUDA build, so `serve` refuses to start until you set
 `DRINKME_DEVICE=cpu` to confirm. Other operating systems, including Windows, are
 untested.
 
-Apple silicon uses MLX/Metal (install lane `metal`). On an M4 with 24 GB,
-drinkme has served and benched Qwen3-1.7B and Qwen3-4B end to end from packs
-verified bit for bit against the source, at 1.21× and 1.25× MLX-LM's BF16
-decode speed. Other model families, the 8B and larger on that machine, and
-speculation on MLX are still in progress. See
-[Apple silicon status](docs/metal.md).
+On Apple silicon, drinkme serves through MLX and Metal (install lane `metal`),
+tested on an M4 with 24 GB and an M6 with 32 GB. The mlx runtime serves dense
+Qwen3 text models: Qwen3-1.7B, 4B and 8B have been served and benched end to
+end from packs verified bit for bit, and on the M6 Qwen3-8B decodes at 1.37×
+MLX-LM's BF16 speed (13.82 against 10.10 tok/s). It has no prefix cache, no
+speculative decoding and no image input. See [Apple silicon](docs/metal.md).
 
 Start with Git, Python 3.10+, uv, and a C++ compiler (`c++`, `g++`, or
 `clang++` on PATH — packing needs one; serving an existing pack does not):

@@ -180,3 +180,47 @@ def test_force_ipv4_pins_family(monkeypatch):
     socket.getaddrinfo("localhost", 80)
     assert seen["family"] == socket.AF_INET
     monkeypatch.setattr(socket, "getaddrinfo", real)
+
+
+# ---------------------------------------------------------- the GTT hint ----
+
+_GIB = 1 << 30
+
+
+def test_gtt_hint_fires_at_the_stock_half_of_ram():
+    line = detect.gtt_hint(61 * _GIB, 122 * _GIB)
+    assert line is not None
+    assert "61 of 122 GiB" in line
+    assert "docs/rocm.md#unified-memory-on-strix-halo" in line
+
+
+def test_gtt_hint_threshold_is_75_percent_of_memtotal():
+    total = 100 * _GIB
+    assert detect.gtt_hint(74 * _GIB, total) is not None
+    assert detect.gtt_hint(75 * _GIB, total) is None
+    assert detect.gtt_hint(124 * _GIB, 122 * _GIB) is None  # above RAM: nothing to say
+
+
+def test_gtt_hint_silent_on_unknown_figures():
+    assert detect.gtt_hint(None, 100 * _GIB) is None
+    assert detect.gtt_hint(50 * _GIB, None) is None
+    assert detect.gtt_hint(0, 100 * _GIB) is None
+
+
+def test_hardware_gtt_hint_only_for_amd_unified(monkeypatch):
+    monkeypatch.setattr(detect, "meminfo_total_bytes", lambda: 122 * _GIB)
+    base = dict(device_class="x", memory_gb=1.0, memory_kind="unified", budget_gb=1.0,
+                cpu_info=None, gpu_info=None, budget_bytes=61 * _GIB)
+    assert detect.hardware_gtt_hint(Hardware(device_source="cpu-brand", **base))
+    assert detect.hardware_gtt_hint(Hardware(device_source=None, **base)) is None  # GB10, Apple
+    assert detect.hardware_gtt_hint(
+        Hardware(device_source="table", **{**base, "memory_kind": "vram"})) is None
+
+
+def test_meminfo_total_bytes_reads_memtotal(monkeypatch, tmp_path):
+    f = tmp_path / "meminfo"
+    f.write_text("MemTotal:       128799652 kB\nMemFree: 1 kB\n")
+    monkeypatch.setattr(detect, "_MEMINFO", str(f))
+    assert detect.meminfo_total_bytes() == 128799652 * 1024
+    monkeypatch.setattr(detect, "_MEMINFO", str(tmp_path / "absent"))
+    assert detect.meminfo_total_bytes() is None

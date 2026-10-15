@@ -13,8 +13,7 @@ aggregator](aggregator/README.md) writes the served `data/points.json` from
 every record published on the network.
 
 Charts accept BF16 results only, matching this release's supported checkpoint
-format. Apple silicon results are charted too: Qwen3-1.7B and Qwen3-4B on an M4
-([Metal](../docs/metal.md)).
+format. Apple silicon results are charted too ([Metal](../docs/metal.md)).
 
 ## Preview
 

@@ -4,7 +4,7 @@ The torch runtime proposes several tokens, then verifies them with the main
 model in a batched forward. It can use a checkpoint's multi-token-prediction
 (MTP) head or n-gram lookup in the current context. Both use
 [`serving/speculative.py`](../src/drinkme/serving/speculative.py).
-MLX does not currently support speculation.
+The mlx runtime does not speculate; `--spec` has no effect there ([Metal](metal.md#limitations)).
 
 ## Configuration
 

@@ -5,7 +5,7 @@ persists evicted slots to disk. Set `--prefix-slots N` or
 `DRINKME_PREFIX_SLOTS=N` (default 1; the flag wins); `0` turns the prefix
 cache off, so every request builds its own cache. An explicit slot count
 above 1 that exceeds the memory budget is refused at load; the default single
-slot only warns. MLX currently has no prefix reuse.
+slot only warns. The mlx runtime has no prefix reuse ([Metal](metal.md#limitations)).
 
 When a prompt extends a cached conversation, the engine reuses its state and
 prefills the new suffix. When a prompt shares a prefix with a slot and then

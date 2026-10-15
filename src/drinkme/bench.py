@@ -20,7 +20,7 @@ import sys
 
 from . import MEASUREMENT, __version__, exitcodes, spec_pass
 from .codec.identity import is_commit_sha
-from .detect import Hardware, detect, force_ipv4
+from .detect import Hardware, detect, force_ipv4, hardware_gtt_hint
 from .fit import (GB, STOCK_LOADER_STREAM, STOCK_LOADERS, stock_arm_fits,
                   stock_transient_bytes, streamed_arm_fits, streamed_transient_bytes)
 from .probe import host_load_warning
@@ -221,6 +221,9 @@ def run(publishable_only_detect: bool = False, model_name: str | None = None,
     print(f"  budget      {hw.budget_gb} GB")
     for e in hw.evidence:
         print(f"  · {e}")
+    hint = hardware_gtt_hint(hw)
+    if hint:
+        print(f"  note: {hint}")
     if hw.heuristic and hw.memory_kind:
         if not _confirm(f"memory looks {hw.memory_kind.upper()} — correct?"):
             hw.memory_kind = "unified" if hw.memory_kind == "vram" else "vram"

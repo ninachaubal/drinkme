@@ -481,3 +481,26 @@ def test_pack_dir_front_door_is_torch_free(tmp_path):
     r = subprocess.run([sys.executable, "-c", src], capture_output=True, text=True,
                        cwd=str(__import__("pathlib").Path(__file__).resolve().parents[1] / "src"))
     assert r.returncode == 0, f"{r.stdout} {r.stderr}"
+
+
+# ----------------------------------------------------------- the GTT note --
+
+
+def _strix(budget_gib):
+    return _hw(device_source="cpu-brand", memory_kind="unified",
+               budget_bytes=budget_gib << 30, budget_gb=budget_gib * 1.07)
+
+
+def test_detect_only_prints_the_gtt_note_below_the_threshold(monkeypatch, capsys):
+    monkeypatch.setattr(bench, "detect", lambda: _strix(61))
+    monkeypatch.setattr(bench, "hardware_gtt_hint", lambda hw: "the GPU can use 61 of 122 GiB of RAM; see docs")
+    r = bench.run(publishable_only_detect=True, no_gemma=True)
+    assert "  note: the GPU can use 61 of 122 GiB of RAM" in capsys.readouterr().out
+    assert "note" not in r["detector"] and "GiB" not in str(r["detector"]["evidence"])
+
+
+def test_detect_only_prints_no_note_when_there_is_no_hint(monkeypatch, capsys):
+    monkeypatch.setattr(bench, "detect", lambda: _strix(124))
+    monkeypatch.setattr(bench, "hardware_gtt_hint", lambda hw: None)
+    bench.run(publishable_only_detect=True, no_gemma=True)
+    assert "note:" not in capsys.readouterr().out

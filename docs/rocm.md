@@ -2,7 +2,8 @@
 
 This page covers running drinkme on AMD GPUs under ROCm: which runtime
 bootstrap installs for each gfx target, installing a TheRock line by hand,
-the attention setup long prompts need, running it under systemd, the limits
+how much memory a Strix Halo machine exposes to the GPU, the attention setup
+long prompts need, running it under systemd, the limits
 of that setup, and what the vision towers run differently on gfx1151. The
 probe and self-test bootstrap runs on every platform are in
 [hardware support](hardware.md#the-probe-and-the-self-test).
@@ -96,6 +97,88 @@ NVIDIA cards; other devices use fallback rows).
 revisions, then system tools, with a PCI-ID fallback. Benchmark records with
 only a fallback name require `--allow-unknown-device`; see
 [device naming](bench.md#naming-a-discrete-amd-card).
+
+## Unified memory on Strix Halo
+
+Strix Halo machines ship with 32, 64, 96 or 128 GB of RAM, shared between the
+CPU and the GPU. How much of it the GPU can use depends on the BIOS and on
+Linux kernel parameters. Drinkme budgets weights against what the GPU can
+reach, so a machine that exposes less holds smaller models.
+
+### Two strategies
+
+- **Small BIOS carve-out, large GTT.** The BIOS reserves a small dedicated
+  VRAM region (0.5 GB), and the GPU draws the rest from GTT, system RAM mapped
+  into its address space. PyTorch allocations come from GTT. AMD's ROCm
+  documentation recommends this setup, and it is what drinkme is tested with.
+  GTT is a ceiling, not a reservation: the OS can use the memory the GPU is
+  not holding.
+- **Large BIOS VRAM carve-out.** The BIOS sets aside a big share of RAM as
+  VRAM. The OS never sees it. Drinkme has not been tested this way. When the
+  carve-out is at least half the GTT size, detection classes the part as a
+  discrete card and budgets only the carve-out.
+
+### The default limit
+
+A stock kernel limits GTT to about half of RAM: a 128 GB machine exposes
+roughly 62 GiB. The limit is the TTM `pages_limit`, which defaults to half of
+the system's RAM pages (`ttm_device.c`); amdgpu sizes GTT from it.
+
+### Raising the limit
+
+Two TTM module parameters, both counted in 4 KiB pages:
+
+- `ttm.pages_limit`: how many pages the GPU may map. This sets GTT.
+- `ttm.page_pool_size`: how many pages the TTM pool may keep cached. Its
+  default is half of each NUMA node's pages. Set it to the same value.
+
+`pages = GiB × 262144`. Leave the OS and whatever else you run enough room;
+the table leaves 8 GiB.
+
+| Installed RAM | GPU limit | `ttm.pages_limit` and `ttm.page_pool_size` |
+|---|---|---|
+| 32 GB | 24 GiB | 6291456 |
+| 64 GB | 56 GiB | 14680064 |
+| 96 GB | 88 GiB | 23068672 |
+| 128 GB | 120 GiB | 31457280 |
+
+`amdgpu.gttsize` also sets GTT, but it is deprecated. The kernel logs
+`Configuring gttsize via module parameter is deprecated, please use
+ttm.pages_limit` when it is set.
+
+The maintainer's machine, a 128 GB Framework Desktop with a 512 MiB
+carve-out, runs `ttm.pages_limit=32505856 ttm.page_pool_size=32505856`
+(124 GiB).
+
+### Applying the parameters
+
+Add `ttm.pages_limit=N ttm.page_pool_size=N` to the kernel command line, then
+reboot.
+
+- **GRUB, Ubuntu:** append them to `GRUB_CMDLINE_LINUX_DEFAULT` in
+  `/etc/default/grub`, then run `sudo update-grub`.
+- **GRUB, Fedora:**
+  `sudo grubby --update-kernel=ALL --args="ttm.pages_limit=N ttm.page_pool_size=N"`.
+- **systemd-boot:** append them to the `options` line of the entry in
+  `/boot/loader/entries/`, or to `/etc/kernel/cmdline` if your distribution
+  generates entries from it.
+- **NixOS:**
+  `boot.kernelParams = [ "ttm.pages_limit=N" "ttm.page_pool_size=N" ];`, then
+  `nixos-rebuild switch`.
+
+Replace `N` with the table's value.
+
+### Checking
+
+- `cat /proc/cmdline` shows the parameters the running kernel got.
+- `cat /sys/module/ttm/parameters/pages_limit` shows the limit in pages.
+- `cat /sys/class/drm/card*/device/mem_info_gtt_total` shows GTT in bytes; the
+  GPU's card number varies.
+- `sudo dmesg | grep 'of GTT memory ready'` shows it in MiB at boot.
+- `drinkme bench --detect-only` prints the GTT as `budget` in its hardware
+  block. When GTT is under 75% of RAM, it adds one `note:` line saying
+  how much the GPU can use and pointing here. That line is not part of any
+  record or JSON output.
 
 ## Attention setup
 

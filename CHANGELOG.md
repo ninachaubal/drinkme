@@ -7,6 +7,34 @@ release of one major version.
 
 ## Unreleased
 
+## 1.1.2 — 2026-10-14
+
+### Added
+
+- [docs/rocm.md](docs/rocm.md#unified-memory-on-strix-halo) explains how much
+  memory a Strix Halo machine exposes to the GPU: a stock kernel gives about
+  half of RAM, and `ttm.pages_limit` and `ttm.page_pool_size` raise it. The
+  docs no longer imply every Strix Halo has 124 GiB.
+- `drinkme bench --detect-only` and `bench` print a note when an AMD unified
+  part's GTT is under 75% of RAM.
+- [docs/metal.md](docs/metal.md) covers running drinkme on Apple silicon:
+  decode results on an M4 and an M6 (Qwen3-1.7B and 4B on both, Qwen3-8B on
+  the M6), what was checked over HTTP, the mlx runtime's limitations, and
+  known traps (where a copied pack must go, file cache and the fit check, a
+  Mac that sleeps).
+
+### Changed
+
+- The mlx runtime is no longer described as a work in progress. On it,
+  `drinkme serve` prints a one-line note in place of the warning: no prefix
+  cache, so every request prefills its whole prompt, and no speculative
+  decoding. The note prints when the runtime resolves to mlx, so a Mac
+  serving `--runtime torch` does not print it.
+- Docs: `drinkme publish` sends Metal records like any other (docs/cli.md
+  said it refused them), and on the mlx runtime `--spec` and
+  `--sleep-on-idle` are accepted and have no effect (docs/cli.md said they
+  were refused).
+
 ## 1.1.1 — 2026-10-06
 
 ### Changed

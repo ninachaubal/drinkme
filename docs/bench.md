@@ -13,8 +13,8 @@ uv run --no-sync drinkme bench --model Qwen3-8B
 uv run --no-sync drinkme publish --handle you.example.com
 ```
 
-On Apple silicon, `drinkme bench --runtime mlx` is not yet practical at model
-scale (the reference twin decodes on the CPU); see [Metal status](metal.md).
+On Apple silicon, bench runs the MLX arms over an existing pack
+([Apple silicon](#apple-silicon), [Metal](metal.md)).
 
 ## `drinkme bench`
 

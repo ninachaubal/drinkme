@@ -165,11 +165,11 @@ def main():
     ap.add_argument("--primer", action="store_true", help="a ~1 ms GPU backlog at the head of every pass (parity_common.primer)")
     ap.add_argument("--no-sensors", action="store_true", help="do not sample sysfs during timing")
     ap.add_argument("--fill-vram", type=int, default=0,
-                    help="MB of a dummy device buffer allocated FIRST and held: on this APU the first ~0.5 GB of "
-                         "allocations land in the VRAM carve-out (mem_info_vram_total) and the buffers at its "
-                         "eviction boundary time erratically (parity/rotation_session{1,2}: layer-0 q/k/v/o, sip "
-                         "arms only, 2x pass-to-pass); with the carve-out pre-filled every timed buffer is in GTT, "
-                         "where a 12 GB model's tensors live anyway")
+                    help="MB of a dummy device buffer allocated FIRST and held, so the timed buffers come after it. "
+                         "Added for erratic timings (2x pass-to-pass on layer-0 q/k/v/o, sip arms only; "
+                         "parity/rotation_session{1,2}) that might come from where the first allocations land. "
+                         "Whether they land in the VRAM carve-out is unverified: mem_info_vram_used did not "
+                         "move when torch buffers were allocated, so they were already in GTT")
     a = ap.parse_args()
     if not torch.cuda.is_available():
         raise RuntimeError("GPU required")

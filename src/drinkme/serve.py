@@ -265,8 +265,8 @@ def resolve_device(torch) -> str:
     return device
 
 
-APPLE_SILICON_NOTICE = ("[drinkme] warning: Apple silicon support is a work in progress "
-                        "(docs/metal.md).")
+MLX_RUNTIME_NOTICE = ("[drinkme] runtime mlx: no prefix cache, so every request prefills "
+                      "its whole prompt, and no speculative decoding (docs/metal.md).")
 
 
 def apple_silicon() -> bool:
@@ -682,7 +682,7 @@ def run(repo: str, revision: str | None, host: str = "127.0.0.1", port: int = DE
     environment variable — unlike `spec`, nothing else in the engine needs
     to read it independently.
 
-    On Apple silicon, cli.main prints APPLE_SILICON_NOTICE before the
+    On the mlx runtime, cli.main prints MLX_RUNTIME_NOTICE before the
     bootstrap and the revision pin run, so it is serve's first line."""
     from .serving import generation_profiles
 

@@ -42,7 +42,7 @@ and [clients](clients.md) for base URLs, keys, and client recipes.
 | `--port PORT` | 3215 | listen port |
 | `--host HOST` | 127.0.0.1 | listen host; `0.0.0.0` to serve the LAN, and then set `--auth` and `--no-image-urls` |
 | `--stock` | off | serve uncompressed BF16 through the same serving stack for A/B comparisons |
-| `--runtime R` | host | `torch` (CUDA/ROCm/CPU, `serving/engines.py`) or `mlx` (Apple silicon, `serving/engine_mlx.py`); default `mlx` on Darwin/arm64, `torch` elsewhere. MLX is in development. On `mlx`: no prefix cache yet (every request re-prefills); `--prefix-slots` above 1, `--rope-scaling`, `--spec` and sleep/wake are refused or 501 ([metal.md](metal.md)) |
+| `--runtime R` | host | `torch` (CUDA/ROCm/CPU, `serving/engines.py`) or `mlx` (Apple silicon, `serving/engine_mlx.py`); default `mlx` on Darwin/arm64, `torch` elsewhere. On `mlx`: no prefix cache (every request prefills its whole prompt); `--prefix-slots` above 1, `--ctx-checkpoints` and `--rope-scaling` are refused, `/sleep` and `/wake_up` return 501, and `--spec` and `--sleep-on-idle` have no effect ([metal.md](metal.md#limitations)) |
 | `--pack-dir DIR` | cache | serve this pack instead of the cached one |
 | `--no-auto-pack` | off | fail instead of packing when the cache misses; nothing is downloaded either |
 | `--no-hub-pack` | off | on a cache miss, download the BF16 checkpoint and pack it here without looking for a published pack ([published packs](serve.md#published-packs)) |
@@ -72,8 +72,8 @@ the default.
 
 ## `drinkme bench`
 
-Bench measures BF16 checkpoints. MLX benchmarking is still in development;
-see [bench status](bench.md).
+Bench measures BF16 checkpoints ([bench.md](bench.md)). On the mlx runtime it
+times an existing pack ([Apple silicon](bench.md#apple-silicon)).
 
 | flag | what it does |
 |---|---|
@@ -184,7 +184,7 @@ drinkme publish [FILE ...] [--handle H | --did D] [--plc URL] [--logout] [--no-b
 
 | flag | what it does |
 |---|---|
-| `FILE ...` | the record(s) to publish (default: the newest file under `./measurements/`); a record without a resolved hub commit in `model.revision`, or with `environment.platform` `metal`, is refused by name and the others still go ([bench.md](bench.md#local-records)) |
+| `FILE ...` | the record(s) to publish (default: the newest file under `./measurements/`); a record without a resolved hub commit in `model.revision` is refused by name and the others still go ([bench.md](bench.md#local-records)) |
 | `--handle H` | your atproto handle; remembered in `~/.config/drinkme/publish.json` after the first successful publish |
 | `--did D` | your DID instead of a handle |
 | `--plc URL` | the PLC directory to resolve a did:plc through (default `https://plc.directory`); remembered |

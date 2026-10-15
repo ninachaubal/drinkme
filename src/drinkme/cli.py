@@ -466,12 +466,17 @@ def main(argv: list[str] | None = None) -> int:
         return run_bootstrap(dry_run=a.dry_run, detect_only=a.detect_only, gfx=a.gfx)
 
     if a.verb == "serve":
-        from .serve import APPLE_SILICON_NOTICE, apple_silicon
+        from .serve import MLX_RUNTIME_NOTICE, resolve_runtime
 
-        # serve's first line on a Mac: ahead of the bootstrap's install lines,
-        # the no-model picker and the revision pin below
-        if apple_silicon():
-            print(APPLE_SILICON_NOTICE, flush=True)
+        # serve's first line on the mlx runtime: ahead of the bootstrap's
+        # install lines, the no-model picker and the revision pin below. A bad
+        # DRINKME_RUNTIME is left to serve.run, which refuses it by name.
+        try:
+            mlx = resolve_runtime(a.runtime) == "mlx"
+        except exitcodes.Usage:
+            mlx = False
+        if mlx:
+            print(MLX_RUNTIME_NOTICE, flush=True)
 
     # One command should be enough. The verbs below all end up reading weights,
     # so before any of them runs, make sure the venv holds a torch that matches

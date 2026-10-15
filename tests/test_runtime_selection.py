@@ -227,22 +227,35 @@ def _serve_until_bootstrap(monkeypatch, argv):
         cli.main(argv)
 
 
-@pytest.mark.parametrize("argv", [["serve", "--model", "Qwen3-0.6B"], ["serve"]])
-def test_serve_on_apple_silicon_warns_before_anything_else(monkeypatch, capsys, argv):
-    # Apple silicon support is a work in progress: serve says so first, ahead
-    # of the bootstrap's install lines, the no-model picker and the revision
-    # pin, all of which print before serve.run is reached.
-    monkeypatch.setattr(serve, "apple_silicon", lambda: True)
+@pytest.mark.parametrize("apple, argv", [
+    (True, ["serve", "--model", "Qwen3-0.6B"]), (True, ["serve"]),
+    (False, ["serve", "--model", "Qwen3-0.6B", "--runtime", "mlx"])])
+def test_serve_on_the_mlx_runtime_says_what_it_lacks_before_anything_else(
+        monkeypatch, capsys, apple, argv):
+    # the mlx runtime has no prefix cache and no speculation, which the
+    # default flags never surface: serve says so first, ahead of the
+    # bootstrap's install lines, the no-model picker and the revision pin,
+    # all of which print before serve.run is reached.
+    monkeypatch.setattr(serve, "apple_silicon", lambda: apple)
     _serve_until_bootstrap(monkeypatch, argv)
     out, err = capsys.readouterr()
-    assert out.splitlines() == [serve.APPLE_SILICON_NOTICE]
+    assert out.splitlines() == [serve.MLX_RUNTIME_NOTICE]
     assert err == ""
 
 
-def test_serve_elsewhere_prints_no_apple_notice(monkeypatch, capsys):
-    monkeypatch.setattr(serve, "apple_silicon", lambda: False)
-    _serve_until_bootstrap(monkeypatch, ["serve", "--model", "Qwen3-0.6B"])
-    assert serve.APPLE_SILICON_NOTICE not in capsys.readouterr().out
+@pytest.mark.parametrize("apple, argv, env", [
+    (False, ["serve", "--model", "Qwen3-0.6B"], None),
+    (True, ["serve", "--model", "Qwen3-0.6B", "--runtime", "torch"], None),
+    (True, ["serve", "--model", "Qwen3-0.6B"], "torch"),
+    (True, ["serve", "--model", "Qwen3-0.6B"], "metal")])
+def test_serve_on_the_torch_runtime_prints_no_mlx_notice(monkeypatch, capsys, apple, argv, env):
+    # the last case is a DRINKME_RUNTIME serve.run refuses by name; the
+    # notice does not guess at it
+    monkeypatch.setattr(serve, "apple_silicon", lambda: apple)
+    if env is not None:
+        monkeypatch.setenv("DRINKME_RUNTIME", env)
+    _serve_until_bootstrap(monkeypatch, argv)
+    assert serve.MLX_RUNTIME_NOTICE not in capsys.readouterr().out
 
 
 def test_serve_run_does_not_repeat_the_notice(monkeypatch, capsys):
@@ -258,7 +271,7 @@ def test_serve_run_does_not_repeat_the_notice(monkeypatch, capsys):
     monkeypatch.setattr(serve, "_advertised_ctx_from_env", stop)
     with pytest.raises(Stop):
         serve.run("Qwen/Qwen3-0.6B", None)
-    assert serve.APPLE_SILICON_NOTICE not in capsys.readouterr().out
+    assert serve.MLX_RUNTIME_NOTICE not in capsys.readouterr().out
 
 
 def test_no_pack_and_no_torch_names_the_bootstrap(monkeypatch):
