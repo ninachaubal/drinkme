@@ -202,7 +202,7 @@ from . import responses
 from . import video
 from . import vision
 from .engine import (Delta, Engine, Finished, GenerationRequest, SampleParamError, SleepError,
-                     StreamStart, validated_sample_params)
+                     StreamStart, conversation_key, validated_sample_params)
 from .template import RESERVED_KWARGS
 from . import think
 from .tools import to_openai_calls, validate_tools
@@ -1358,7 +1358,8 @@ class _Handler(BaseHTTPRequestHandler):
         greq = GenerationRequest(messages, params, tools=tools, template_kwargs=tkw,
                                  stream=bool(stream),
                                  request_id=f"chatcmpl-{uuid.uuid4().hex}", images=images,
-                                 videos=videos)
+                                 videos=videos,
+                                 conversation=conversation_key(req.get("prompt_cache_key")))
         try:
             if greq.stream:
                 self._chat_stream(eng, greq)

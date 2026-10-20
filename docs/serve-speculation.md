@@ -4,7 +4,7 @@ The torch runtime proposes several tokens, then verifies them with the main
 model in a batched forward. It can use a checkpoint's multi-token-prediction
 (MTP) head or n-gram lookup in the current context. Both use
 [`serving/speculative.py`](../src/drinkme/serving/speculative.py).
-The mlx runtime does not speculate; `--spec` has no effect there ([Metal](metal.md#limitations)).
+The mlx runtime speculates the same way, with two drafts per cycle by default ([Metal](metal.md#limitations)).
 
 ## Configuration
 
@@ -100,11 +100,48 @@ overhead. The draft-cost coefficient `c` is the time for one draft step divided
 by the time for one main-model step. In Leviathan's wall-time factor,
 `(1−α^{γ+1}) / ((1−α)(γc+1))`, α is acceptance probability and γ is draft depth.
 
-In maintainer runs (Qwen3.8-27B sip, Strix Halo, depth 4), a draft step cost
-about 0.055 of a trunk step, verification at M=5 about 1.31× an M=1 step, and
-most of the draft chain's time went to reading the full-vocabulary `lm_head`.
-Reading fewer head rows could reduce `c`; `DRINKME_MTP_DRAFT_VOCAB` has no
-row-subset kernel for a packed head.
+In maintainer runs (a sip pack of a Qwen3.8-27B fine-tune with its shapes, Strix Halo, depth 4, the chat
+prompt), a draft step cost about 0.06 of a trunk step, most of the draft
+chain's time going to reading the full-vocabulary `lm_head` four times, and
+the M=5 verification cost 1.13× an M=1 step: 207 ms against 183 ms. It
+cost 1.26× (244 ms against 193 ms) before gfx1151 took the lean sip decoder
+and the multi-column kernel's scalar accumulators
+([launch schedule](pack-format.md#the-launch-schedule)); the BF16
+checkpoint's verification costs about 1.06×, because `F.linear` reads the
+weights once at any M up to 8 and does no decoding.
+
+<a id="reduced-draft-vocabulary"></a>
+
+### Reduced draft vocabulary
+
+`DRINKME_MTP_DRAFT_VOCAB` (an [instrument setting](../bench/README.md#instrument-only-settings))
+has each draft step pick its argmax over a subset of the vocabulary: `<K>`
+for the K lowest token ids plus the config's special ids, or a JSON file of
+ids. Verification still runs the full `lm_head` over every row, so the
+subset can cost acceptance but does not change which tokens are emitted. On
+a radix-packed head on a GPU the draft reads only the subset's rows, in
+place (`radix_ops.gemv_rows`, bitwise the full GEMV's rows:
+`bench/radix_subset_bitpin.py`); an uncompressed head gathers the rows into
+a copy; a raw-fallback head and the CPU route keep the full vocabulary and
+say so on stderr.
+
+Qwen3.8's vocabulary (248,320 rows) holds its Latin-script and code tokens
+below id 95,700 and CJK and other scripts above it. On a sip pack of a
+Qwen3.8-27B fine-tune with that vocabulary (`bench/ngram_gpu_ab.py` with arms `mtp-dv=<K>`, the bench's three prompts,
+three reps of 256 tokens on one engine build):
+
+| prompt | full head, tok/s | K = 96000 | K = 32768 | accepted/drafted: full · 96000 · 32768 |
+|---|---|---|---|---|
+| agent transcript | 10.51 | 11.33 | 11.49 | 165/353 · 165/353 · 163/363 |
+| chat | 12.55 | 13.56 | 11.78 | 177/306 · 177/306 · 162/369 |
+| code | 14.86 | 15.82 | 14.25 | 189/262 · 189/262 · 179/302 |
+
+At K = 96000 acceptance was the full head's on all three prompts (the same
+accepted and drafted counts in the same number of cycles), and so was the
+text, at 6.5–8.0% more tokens per second: the draft chain went from
+44 to 25 ms per cycle and `c` from 0.061 to 0.035. At K = 32768 acceptance
+fell and two of the three prompts got slower. Text in the scripts above id
+95,700 was not measured; at K = 96000 a draft cannot propose those tokens.
 
 ## Adaptive bail and re-arm
 

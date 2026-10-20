@@ -188,7 +188,7 @@ from .engine import (Delta, Finished, GenerationRequest, GenEvent, GenResult, Sl
 from .sampling import (PenaltyState, SampleScratch, StopScanner, sample_next,
                        sample_probs)
 from . import (capability, control, ctx_checkpoints, cudagraph, cudagraph_fit, gen_config, metrics, mtp,
-               prefill, sleep, slotstore)
+               prefill, sleep, slotstore, suffix_cache)
 from .. import exitcodes
 from ..codec import identity
 from .detok import IncrementalDetok, SuffixWindow
@@ -335,12 +335,22 @@ class _Slot:
     allocated at, the ids whose KV is actually written, when it was last
     used, its context checkpoints (serving/ctx_checkpoints.py; off unless
     the engine turns them on), and the MTP head's KV for those ids
-    (mtp.HeadKV; None without a head, or when the slot holds none).
+    (mtp.HeadKV; None without a head, or when the slot holds none). Four
+    more, kept only with the suffix cache on (serving/suffix_cache.py):
+    `rope`, the rotary positions its ids were written at (None for text,
+    a suffix_cache.Rows after images, suffix_cache.UNKNOWN when not
+    known); `approx_at`, the first position whose state a suffix-cache
+    reuse filled with reused states (None while a full prefill would give
+    the same cache); and whose conversation it holds (suffix_cache.py,
+    WHOSE SLOT): `scope`, the conversation key of the request that wrote
+    it ("" for none, None when not known), and `opening`, a digest of that
+    request's first user message (HFEngine._opening).
     Deliberately NOT a dataclass: slots are
     compared by IDENTITY (which slot object is this?), and a dataclass __eq__
     would make two empty slots equal and quietly answer "which one" wrong."""
 
-    __slots__ = ("n", "cache", "alloc", "ids", "stamp", "ckpts", "head")
+    __slots__ = ("n", "cache", "alloc", "ids", "stamp", "ckpts", "head", "rope", "approx_at",
+                 "scope", "opening")
 
     def __init__(self, n: int = 0, ckpt_max: int = 0, ckpt_media: int = 0):
         self.n = n  # its index, for the log lines
@@ -350,9 +360,13 @@ class _Slot:
         self.stamp = 0  # LRU clock reading of the last request that used it
         self.ckpts = ctx_checkpoints.Checkpoints(ckpt_max, media_max=ckpt_media)
         self.head = None
+        self.rope = None
+        self.approx_at = None
+        self.scope = self.opening = None
 
     def clear(self) -> None:
         self.cache, self.alloc, self.ids, self.stamp, self.head = None, 0, [], 0, None
+        self.rope = self.approx_at = self.scope = self.opening = None
         self.ckpts.clear()
 
 
@@ -565,7 +579,7 @@ class HFEngine:
                  mtp_head=None, prefix_slots: int | None = None,
                  gen_defaults: gen_config.GenDefaults | None = None,
                  vision=None, tower=None, vision_reason: str | None = None,
-                 n_ctx_checkpoints: int | None = None):
+                 n_ctx_checkpoints: int | None = None, suffix_reuse: bool | None = None):
         self.model = model
         self.tok = tokenizer
         self.model_id = model_id
@@ -738,6 +752,24 @@ class HFEngine:
                 if self._ckpt_max == 0:
                     self._ckpt_off = "--ctx-checkpoints 0"
         self._ckpt_take = self._ckpt_max > 0 and ctx_checkpoints.needs_checkpoints(probe)
+        # suffix cache reuse (serving/suffix_cache.py): opt-in, off
+        # unless --suffix-cache / DRINKME_SUFFIX_CACHE=1 asks (`suffix_reuse`,
+        # the bench's False, wins). `_scr` is True when it serves; `_scr_off`
+        # why not when it was asked for and cannot; `_scr_bytes` the
+        # linear-attention snapshot it takes, charged once in the fit check;
+        # `_scr_pass` the price of a prefill forward in prompt tokens
+        # (suffix_cache.py, WHEN IT PAYS)
+        self._scr, self._scr_off, self._scr_linear, self._scr_bytes = False, None, False, 0
+        self._scr_pass = suffix_cache.PASS_TOKENS
+        self._scr_carry = False
+        if suffix_cache.enabled_from_env(suffix_reuse):
+            self._scr_off = ("the prefix cache is off (--prefix-slots 0)" if not self._reuse
+                             else suffix_cache.unsupported(model, probe))
+            self._scr = self._scr_off is None
+            self._scr_linear = self._scr and suffix_cache.has_linear(probe)
+            self._scr_pass = suffix_cache.pass_tokens_from_env()
+            self._scr_carry = (self._scr_linear
+                               and suffix_cache.linear_mode_from_env() == "carry")
         del probe
         # and how many of them may sit at the end of an image or a video
         # (ctx_checkpoints.py, MEDIA ENDS): none for an engine that takes no
@@ -820,7 +852,13 @@ class HFEngine:
         nothing kept between calls; N>=1 is the resident slot count the reuse
         path keeps, so a served-throughput number can tell a shipped config
         from one that switched the cache off."""
-        return {"slots": len(self._slots) if self._reuse else 0}
+        state = {"slots": len(self._slots) if self._reuse else 0}
+        if self._scr:
+            # serving/suffix_cache.py: suffix reuse is on, said where a served
+            # measurement looks (records use the default config, so
+            # bench/serve_drive.py refuses it)
+            state["suffix_cache"] = True
+        return state
 
     def _measure_slot_cost(self) -> tuple[float, float, float] | None:
         """(fixed_bytes, ring_bytes, bytes_per_token) for ONE slot at this
@@ -913,9 +951,11 @@ class HFEngine:
                   f"({type(e).__name__}: {e}) — serving {n} slot(s) unguarded",
                   file=sys.stderr, flush=True)
             self._announce_checkpoints()
+            self._announce_suffix_cache()
             return
         if cost is None:
             self._announce_checkpoints()
+            self._announce_suffix_cache()
             return
         self._slot_fixed_bytes, self._slot_ring_bytes, self._slot_token_bytes = cost
         fixed, ring, per_token = cost
@@ -930,8 +970,9 @@ class HFEngine:
               f"{per_slot:,.0f} B ({fixed:,.0f} B state{rings} + {per_token + head:,.0f} B/token "
               f"x ctx {self.ctx}{heads}) = {_human(n * per_slot)} at full width{off}",
               flush=True)
-        self._check_slot_residency(n * (per_slot + self._announce_checkpoints())
-                                   + self._graph_bytes, n)
+        held = self._announce_checkpoints()
+        self._announce_suffix_cache()
+        self._check_slot_residency(n * (per_slot + held) + self._graph_bytes + self._scr_bytes, n)
 
     def _head_token_bytes(self) -> int:
         """Bytes per position of the MTP head's KV: keys and values for its
@@ -983,6 +1024,33 @@ class HFEngine:
               f"{one:,} B = {_human(held * one)} at most per slot", flush=True)
         return held * one
 
+    def _announce_suffix_cache(self) -> None:
+        """Say what the suffix cache does and its trade-off, and set what
+        it costs (`_scr_bytes`): one checkpoint's worth of linear-attention
+        state, the snapshot a request takes before an edit's new tokens run
+        (serving/suffix_cache.py, THE LINEAR LAYERS), one at a time across
+        slots. Nothing is said, and nothing charged, when it was not asked
+        for."""
+        if self._scr_off is not None:
+            print(f"[drinkme] suffix cache: off — {self._scr_off} "
+                  f"(asked for by --suffix-cache or {suffix_cache.ENV})", flush=True)
+            return
+        if not self._scr:
+            return
+        self._scr_bytes = self.checkpoint_bytes() if self._scr_linear else 0
+        snap = (f" The linear-attention layers continue from the slot's state, "
+                + ("with the edit's new tokens written in" if self._scr_carry else
+                   "without the edit's new tokens (the paper's snapshot)")
+                + f" ({suffix_cache.LINEAR_ENV}); the snapshot it takes is "
+                f"{self._scr_bytes:,} B ({_human(self._scr_bytes)}), charged once."
+                if self._scr_bytes else "")
+        print(f"[drinkme] suffix cache: on (--suffix-cache). A prompt that parts from a "
+              f"slot holding the same conversation reuses up to {suffix_cache.MAX_SPANS} "
+              f"surviving spans of {suffix_cache.MIN_SPAN}+ tokens at their new positions "
+              f"instead of prefilling them, when that saves time at "
+              f"{self._scr_pass} tokens a forward ({suffix_cache.PASS_ENV}). "
+              f"{suffix_cache.TRADE_OFF}.{snap}", flush=True)
+
     def _check_slot_residency(self, total_bytes: float, n: int) -> None:
         """FIT OUTRANKS SPEED, the prefix cache's turn — the same decided
         guard serving/mtp.py applies to the draft head, applied to the slots.
@@ -1013,6 +1081,7 @@ class HFEngine:
             return
         line = (f"{n} prefix slot{'' if n == 1 else 's'} at ctx {self.ctx}"
                 + (" and their context checkpoints" if self._ckpt_take else "")
+                + (" and the suffix cache's snapshot" if self._scr_bytes else "")
                 + (" and CUDA graphs" if self._graph_bytes else "") + " want "
                 f"{total_bytes / _GIB:.2f} GiB, which would leave {left:.2f} GiB "
                 f"free — under the {margin:.2f} GiB of headroom drinkme "
@@ -1076,8 +1145,15 @@ class HFEngine:
         cold = self._cold
         partial = self._ckpt_max > 0
         try:
-            if slot.cache is not None and slot.ids:
+            if slot.cache is not None and slot.ids and slot.approx_at is None:
                 cold.put(slot.ids, slot.alloc, slot.cache, slot.ckpts)
+            elif slot.cache is not None and slot.ids:
+                # serving/suffix_cache.py: a slot holding reused states never
+                # reaches the disk, where a server without the flag could
+                # restore it
+                print(f"[drinkme.engine] cold tier{where}: not writing the slot's "
+                      f"{len(slot.ids)} tokens — it holds suffix-cache reuse past "
+                      f"{slot.approx_at}", file=sys.stderr)
             entry = cold.lookup(ids, need, self.ctx, partial=partial, fit=fit, floor=floor)
             if entry is None:
                 if not floor:
@@ -1109,11 +1185,22 @@ class HFEngine:
         slot.cache, slot.alloc, slot.ids, slot.ckpts = cache, entry.alloc, list(held), ckpts
         # the cold tier stores no MTP head KV: the head starts at the reuse point
         slot.head = None
+        if self._scr:
+            slot.rope, slot.approx_at = self._restored_rope(held), None
+            slot.scope = slot.opening = None
         print(f"[drinkme.engine] prefix cache{where}: restored {len(held)} "
               f"tokens from the cold tier (alloc {entry.alloc}"
               + (f", {len(ckpts)} context checkpoint(s)" if len(ckpts) else "") + ")",
               file=sys.stderr)
         return n
+
+    @staticmethod
+    def _restored_rope(held: list[int]):
+        """A slot restored from the cold tier: its ids carry no positions, so
+        a text slot's are its indices and one with an image's key in it
+        (negative, image_prompt.py) has rows nothing recorded
+        (serving/suffix_cache.py does not move its spans)."""
+        return suffix_cache.UNKNOWN if any(k < 0 for k in held) else None
 
     def _reach(self, slot: _Slot, ckpts, key_ids: list[int], n: int, where: str) -> None:
         """Bring `slot`'s cache back to position n, below everything it holds,
@@ -1137,6 +1224,136 @@ class HFEngine:
         print(f"[drinkme.engine] prefix cache{where}: the prompt parts from the "
               f"slot's {len(slot.ids)} tokens at {common}; {how} to {n}",
               file=sys.stderr)
+
+    @staticmethod
+    def _opening(req: GenerationRequest) -> str | None:
+        """A digest of the request's first user message: its content as
+        sent, and the digests of the images and videos it carries (counted
+        from the request's first). None for a request with no user message.
+        What tells a keyless conversation's slots apart for the suffix cache
+        (suffix_cache.py, WHOSE SLOT)."""
+        import hashlib
+
+        def media(content, kind):
+            return sum(1 for part in content if isinstance(part, dict)
+                       and part.get("type") == kind) if isinstance(content, list) else 0
+
+        images = videos = 0
+        for m in req.messages:
+            content = m.get("content")
+            if m.get("role") == "user":
+                h = hashlib.sha256(json.dumps(content, sort_keys=True, default=str).encode())
+                for img in req.images[images:images + media(content, "image")]:
+                    h.update(img.digest.encode())
+                for vid in req.videos[videos:videos + media(content, "video")]:
+                    h.update(vid.digest.encode())
+                return h.hexdigest()
+            images += media(content, "image")
+            videos += media(content, "video")
+        return None
+
+    def _scr_pick(self, req: GenerationRequest, key_ids: list[int], n_prompt: int,
+                  need: int, fit, slot: _Slot, lcp: int):
+        """With the suffix cache on: (slot, reuse point, plan, why not). The
+        slot pick_slot chose and its reuse when no live slot holding this
+        conversation (suffix_cache.py, WHOSE SLOT) has a plan that pays
+        (WHEN IT PAYS) against that reuse, and then `why` is the line the
+        request logs; else the slot with the cheapest plan, its common
+        prefix and the plan. pick_slot's rule against taking a slot that
+        would keep under half while one is free is not applied: that rule
+        guards another conversation's slot, and these slots hold this one."""
+        if slot.cache is not None and 0 < lcp == len(slot.ids):
+            return slot, lcp, None, "the prompt extends the slot"
+        key = req.conversation
+        opening = None if key else self._opening(req)
+        chunk = self._prefill_chunk
+        best, why, near = None, "no live slot holds this conversation", -1
+        many = len(self._slots) > 1
+        for s in self._slots:
+            if s.cache is None or not s.ids or need > s.alloc:
+                continue
+            common = _common(key_ids, s.ids)
+            p = None
+            if s.scope is None:
+                reason = ("the slot came back from the cold tier; whose conversation it "
+                          "holds is known once its next request has written it")
+            elif s.scope != key:
+                reason = ("the slot was written under another conversation key" if key and s.scope
+                          else "the slot was written under a conversation key and this "
+                               "request has none" if s.scope
+                          else "the slot was written without a conversation key")
+            elif not key and opening is None:
+                reason = "the request has no user message to tell its conversation by"
+            elif not key and s.opening != opening:
+                reason = "the slot holds another conversation (its first user message differs)"
+            elif s.rope == suffix_cache.UNKNOWN:
+                reason = ("the slot came back from disk with images in it, whose "
+                          "positions it does not record")
+            else:
+                plain = s.ckpts.reach(common, len(s.ids), n_prompt, fit)
+                p, reason = suffix_cache.plan(
+                    s.ids, key_ids, n_prompt, common, plain, self._scr_linear, self._scr_pass,
+                    chunk, suffix_cache.MARGIN if self._scr_carry else 0)
+            if p is None:
+                if common > near:
+                    near, why = common, (f"slot {s.n}: " if many else "") + reason
+            else:
+                cost = p.cost(self._scr_pass, chunk)
+                if best is None or cost < best[2]:
+                    best = (s, p, cost)
+        if best is None:
+            return slot, lcp, None, why
+        s, p, cost = best
+        exact = suffix_cache.exact_cost(n_prompt, lcp, self._scr_pass, chunk)
+        if exact - cost < max(suffix_cache.MIN_GAIN, suffix_cache.GAIN_FRACTION * exact):
+            return slot, lcp, None, (f"not worth it: prefix reuse serves {lcp} of the "
+                                     f"prompt's {n_prompt} tokens"
+                                     + (f" from slot {slot.n}" if many else ""))
+        return s, p.prefix, p, None
+
+    def _scr_apply(self, plan, old_rope, cache, ids: list[int], image, chunk: int,
+                   with_image: dict, spec, where: str) -> None:
+        """Serve the plan's reuse (serving/suffix_cache.py): snapshot the
+        linear-attention state when the edit inserted tokens, move every span
+        to its new rows re-rotated, rewind the full layers to the common
+        prefix, then prefill each middle from that snapshot and take each
+        span in after it; the state goes back to the snapshot before the
+        tail, which the caller's prefill computes. `spec` is the speculator
+        whose head the middles seed, or None. Prints the request's line."""
+        t0 = time.perf_counter()
+        # synchronized only to time it for the line: the tail waits for this anyway
+        sync = torch.cuda.synchronize if str(self.device).startswith("cuda") else (lambda: None)
+        rows_new = (suffix_cache.Rows(image.pos4[1:], image.delta)
+                    if image is not None and image.rope else None)
+        snap = (ctx_checkpoints.snapshot(cache, -1)
+                if plan.middles() and suffix_cache.has_linear(cache) else None)
+        suffix_cache.relocate(cache, plan.spans, old_rope, rows_new,
+                              suffix_cache.rotary_of(self.model), plan.prefix,
+                              suffix_cache.mrope(self.model))
+        sync()
+        moved = time.perf_counter() - t0
+        hidden = {} if spec is None else {"hidden": True, "on_hidden": spec.seed}
+        # carry keeps what each middle writes into the recurrent state, and
+        # puts the conv state (the last few tokens) back to the slot's end,
+        # where the tail follows in the prompt; snapshot puts both back
+        keep = not self._scr_carry
+        ran = False
+        for seg in plan.segments():
+            if seg[0] == "fill":
+                if ran and snap is not None:
+                    suffix_cache.restore_linear(cache, snap, recurrent=keep)
+                prefill.run(self.model, ids, seg[1], cache, self.device, chunk, end=seg[2],
+                            **hidden, **with_image)
+                ran = True
+            else:
+                suffix_cache.advance(cache, seg[3])
+        if ran and snap is not None:
+            suffix_cache.restore_linear(cache, snap, recurrent=keep)
+        del snap
+        sync()
+        filled = time.perf_counter() - t0 - moved
+        print(suffix_cache.describe(plan, where, moved, filled if ran else None,
+                                    self._prefill_chunk, self._scr_carry), file=sys.stderr)
 
     def persist_slots(self, timeout: float = 300.0) -> int:
         """Write every live slot to the cold tier and WAIT for the writes.
@@ -1174,7 +1391,15 @@ class HFEngine:
         if self._cold is None:
             return [], len(live)
         queued = []
+        approx = [s for s in live if s.approx_at is not None]
+        if approx:
+            # serving/suffix_cache.py: a slot holding reused states is never
+            # written
+            print(f"[drinkme.slots] {len(approx)} slot(s) holding suffix-cache reuse "
+                  "not written", file=sys.stderr, flush=True)
         for slot in live:
+            if slot.approx_at is not None:
+                continue
             entry = self._cold.put(slot.ids, slot.alloc, slot.cache, slot.ckpts)
             if entry is not None:
                 queued.append((slot.n, list(slot.ids), entry))
@@ -1340,6 +1565,12 @@ class HFEngine:
             self.vision, self._tower, self.vision_reason = (
                 fresh.vision, fresh._tower, fresh.vision_reason)
             self._tower_cache = fresh._tower_cache
+            # the speculation plan is re-read at the next request, as the
+            # fresh engine would: it installs the DeltaNet capture on this
+            # unwrapped tree (a head-less qwen3_5 speculating n-gram failed
+            # its first rejected draft after a wake without it), and the
+            # reload may have kept or dropped the head (mtp.residency_check)
+            self._spec_plan = self._mtp_depth = None
         self._wake_prime()
         st.slots_restored = self._restore_slots()
         st.level, st.since = 0, None
@@ -1394,6 +1625,9 @@ class HFEngine:
                 continue
             slot = self._slots[idx]
             slot.cache, slot.alloc, slot.ids = cache, entry.alloc, list(held)
+            if self._scr:
+                slot.rope, slot.approx_at = self._restored_rope(held), None
+                slot.scope = slot.opening = None
             # the slot's context checkpoints were parked with it
             slot.ckpts = self._new_checkpoints()
             if self._ckpt_max > 0:
@@ -1752,6 +1986,9 @@ class HFEngine:
                 row, params, prev_ids=all_ids, gen_ids=gen_ids))
         with torch.inference_mode():
             slot, where, ckpts, head_kv = None, "", None, None
+            # serving/suffix_cache.py: the plan this prompt is served by, or
+            # None (always None with the suffix cache off)
+            scr = old_rope = None
             if self._reuse:
                 need = n_prompt + max_new
                 # the reuse rule (module docstring), over N slots: the slot
@@ -1761,8 +1998,28 @@ class HFEngine:
                 # the single-slot extends-only test verbatim.
                 fit = None if image is None else image.fit
                 slot, lcp = pick_slot(self._slots, key_ids, n_prompt, need, fit)
+                why, asked = None, False
+                if self._scr:
+                    slot, lcp, scr, why = self._scr_pick(req, key_ids, n_prompt, need, fit,
+                                                         slot, lcp)
                 where = "" if len(self._slots) == 1 else f" [slot {slot.n}]"
-                if self._cold is not None and (
+                if (scr is not None and self._cold is not None
+                        and scr.reused < ctx_checkpoints.KEEP * len(slot.ids)):
+                    # serving/suffix_cache.py: a plan that keeps under half of
+                    # the slot asks the cold tier first, as plain prefix reuse
+                    # does (below): the slot is saved to it when exact, and an
+                    # exact slot from it serving as much wins over the plan
+                    asked = True
+                    got = self._take_from_cold(slot, key_ids, need, where, n_prompt, fit,
+                                               floor=scr.reused - 1)
+                    if got >= scr.reused:
+                        scr, lcp, why = None, got, (f"an exact slot from the cold tier serves "
+                                                    f"{got} tokens")
+                if why is not None:
+                    # the request's one suffix-cache line when it is not used
+                    print(f"[drinkme.engine] suffix cache{where}: not used — {why}",
+                          file=sys.stderr)
+                if scr is None and not asked and self._cold is not None and (
                         lcp == 0 or lcp < ctx_checkpoints.KEEP * len(slot.ids)):
                     # on-disk prefix slots: nothing live matched (or the slot
                     # picked would keep less than half of what it holds:
@@ -1780,7 +2037,7 @@ class HFEngine:
                 # and so is the MTP head's KV it kept (mtp.HeadKV), cropped
                 # below once the reuse point is settled
                 head_kv, slot.head = slot.head, None
-                old_ids = slot.ids
+                old_ids, old_rope = slot.ids, slot.rope
                 if image is not None and image.cuts(lcp):
                     # a reuse point inside an image run whose tokens attend
                     # forward within it (gemma-4): the rows below lcp were
@@ -1790,7 +2047,14 @@ class HFEngine:
                           f"({lcp} tokens) ends inside an image; full prefill this turn",
                           file=sys.stderr)
                     lcp = 0
-                if lcp == 0:
+                if scr is not None:
+                    # serving/suffix_cache.py: the full-attention rows below the
+                    # common prefix stay, the spans move below (_scr_apply), and
+                    # the linear-attention state stays the slot's own; the
+                    # checkpoints past the prefix describe tokens that moved
+                    metrics.record_slot_event("suffix")
+                    ckpts.drop_beyond(lcp)
+                elif lcp == 0:
                     size = self.KV_FLOOR
                     while size < need:
                         size *= 2
@@ -1829,11 +2093,16 @@ class HFEngine:
                 cache = (self._graph_scratch(n_prompt + max_new) if graph
                          else self._cache(n_prompt + max_new))
                 lcp = 0
+            # the prompt tokens served from the slot, and where the prefill
+            # that computes the logits starts: the reuse point, or with the
+            # suffix cache the tail after the last moved span
+            cached, start = (lcp, lcp) if scr is None else (scr.reused, scr.tail)
             if image is not None:
-                image.begin(lcp)  # images inside the reused prefix never run the tower
+                # images inside the reused prefix (or a moved span) never run the tower
+                image.begin(lcp, () if scr is None else [(p, p + L) for _q, p, L in scr.spans])
             # the explicit stream-start fact (engine.py): the prompt's shape
             # is settled, the prefix cache has answered, nothing has run yet
-            yield StreamStart(n_prompt, opens_think=prompt.opens_think, cached_tokens=lcp)
+            yield StreamStart(n_prompt, opens_think=prompt.opens_think, cached_tokens=cached)
             # serving/prefill.py: ids[lcp:] in forwards of at most
             # self._prefill_chunk tokens (0 = one forward, the unchunked path),
             # so no single GPU dispatch grows with the prompt — a desktop APU's
@@ -1853,10 +2122,10 @@ class HFEngine:
             at = {}
             if ckpts is not None and self._ckpt_take:
                 stops = ctx_checkpoints.positions(
-                    n_prompt, lcp, () if image is None else image.whole(lcp, chunk),
+                    n_prompt, start, () if image is None else image.whole(start, chunk),
                     user=self._last_user_start(req, prompt.ids, image))
                 media = set() if image is None else set(ctx_checkpoints.media_positions(
-                    image.media_ends(), lcp, n_prompt, self._ckpt_media))
+                    image.media_ends(), start, n_prompt, self._ckpt_media))
                 stops = sorted(set(stops) | media)
                 if ctx_checkpoints.ring_holds(cache, n_prompt):
                     def take(_end, task=slot.stamp, stops=stops):
@@ -1870,6 +2139,16 @@ class HFEngine:
                         ckpts.add(ctx_checkpoints.snapshot(cache, task, media=p in media))
 
                     at = {"stops": stops, "at_stop": take}
+            opened = False
+            if scr is not None:
+                # the suffix cache: the spans moved, the tokens between them
+                # prefilled; the tail is the prefill below's. A draft head is
+                # seeded from those tokens too, so it is opened first
+                if spec is not None and spec.needs_hidden:
+                    spec.open(cache, ids, history=head_kv, start=lcp, **with_image)
+                    opened = True
+                self._scr_apply(scr, old_rope, cache, ids, image, chunk, with_image,
+                                spec if opened else None, where)
             if spec is None:
                 # logits_to_keep=1 (inside prefill.run): prefill needs the
                 # LAST row and nothing else. transformers defaults it to 0,
@@ -1881,7 +2160,7 @@ class HFEngine:
                 # paths narrow, so speculation on and off take the first
                 # token's row from the same 1-row lm_head (see
                 # mtp.forward_with_hidden's docstring). These are ONE change.
-                logits = prefill.run(self.model, ids, lcp, cache, self.device, chunk,
+                logits = prefill.run(self.model, ids, start, cache, self.device, chunk,
                                      **with_image, **at)
                 if not self._hot_off and (params.repetition_penalty != 1.0
                                           or params.presence_penalty
@@ -1902,8 +2181,9 @@ class HFEngine:
                 # reads logits[m]). The head is seeded span by span as the
                 # trunk's hidden states come out of each chunk, on top of
                 # the KV the slot kept for the reused prefix.
-                spec.open(cache, ids, history=head_kv, start=lcp, **with_image)
-                logits = prefill.run(self.model, ids, lcp, cache, self.device, chunk,
+                if not opened:
+                    spec.open(cache, ids, history=head_kv, start=lcp, **with_image)
+                logits = prefill.run(self.model, ids, start, cache, self.device, chunk,
                                      hidden=True, on_hidden=spec.seed, **with_image, **at)
                 pending.append(pick_row(logits, []))
             else:
@@ -1911,7 +2191,7 @@ class HFEngine:
                 # states, so prefill is the SERIAL loop's prefill, character
                 # for character: speculation changes nothing before the
                 # decode loop.
-                logits = prefill.run(self.model, ids, lcp, cache, self.device, chunk,
+                logits = prefill.run(self.model, ids, start, cache, self.device, chunk,
                                      **with_image, **at)
                 spec.begin(cache, ids, None, lcp, **with_image)
                 pending.append(pick_row(logits, []))
@@ -2125,6 +2405,20 @@ class HFEngine:
             # prompt as key_ids, then the generated ids.
             slot.ids = (all_ids[:written] if image is None
                         else key_ids + all_ids[n_prompt:written])
+            if self._scr:
+                # serving/suffix_cache.py: the rotary rows these ids were
+                # written at, and from where the slot holds reused states: a
+                # reuse puts it at the common prefix, and a request that
+                # reused no further than that point refilled it by prefill
+                slot.rope = (suffix_cache.Rows(image.pos4[1:].copy(), image.delta)
+                             if image is not None and image.rope else None)
+                # and whose conversation it now holds (suffix_cache.py, WHOSE SLOT)
+                slot.scope = req.conversation
+                slot.opening = None if req.conversation else self._opening(req)
+                if scr is not None:
+                    slot.approx_at = lcp if slot.approx_at is None else min(slot.approx_at, lcp)
+                elif slot.approx_at is not None and lcp <= slot.approx_at:
+                    slot.approx_at = None
             # the checkpoints come back with the ids; whether this cache now
             # reaches any earlier position by length alone is read off it here
             ckpts.free = ckpts.on and ctx_checkpoints.rewinds_freely(cache)
@@ -2133,7 +2427,7 @@ class HFEngine:
             # ran without the head (serially, or grammar-constrained), what
             # the slot kept for the prefix it reused
             slot.head = head_kv
-            if lcp:
+            if lcp and scr is None:
                 print(f"[drinkme.engine] prefix cache{where}: reused "
                       f"{lcp}/{n_prompt} prompt tokens", file=sys.stderr)
         if finish in ("stop", "length") and not scan.stopped:
@@ -2162,7 +2456,7 @@ class HFEngine:
         if parsed_calls and finish == "stop":
             finish = "tool_calls"  # Qwen's shape: emit calls, then stop
         yield Finished(GenResult("".join(sent), finish, n_prompt, n,
-                                 tool_calls=parsed_calls or None, cached_tokens=lcp,
+                                 tool_calls=parsed_calls or None, cached_tokens=cached,
                                  stop_sequence=scan.matched))
 
 
@@ -2392,12 +2686,19 @@ def _rebuild_computed_buffers(model, cfg, device) -> None:
     not rebuilt).
 
     1. ROTARY `inv_freq`. Re-instantiate the parameter-free rotary module from
-       the config its OWNER was built with. Matched by buffer-name SUFFIX:
-       gemma-4's text rotary keeps one pair per layer type
-       (`sliding_attention_inv_freq`, `full_attention_inv_freq`, plus their
-       `_original_` twins), not a bare `inv_freq`. Qwen3.5's vision rotary
-       takes no config at all — `(dim, theta)`, which it keeps on itself —
-       so it is rebuilt from those.
+       the config its OWNER was built with, on `device` where its class takes
+       one, then move it to `device`. Matched by buffer-name SUFFIX: gemma-4's
+       text rotary keeps one pair per layer type (`sliding_attention_inv_freq`,
+       `full_attention_inv_freq`, plus their `_original_` twins), not a bare
+       `inv_freq`. A rotary that takes `(dim, theta)` instead of a config
+       (Qwen3.5's vision rotary up to transformers 5.15) is rebuilt from those.
+       Both steps are load-bearing on transformers 5.19. The keyword: gemma-4's
+       text rotary still computes its tables on the device it is given, and
+       its full-attention table differs from the CPU's in 18 of 256 entries on
+       gfx1151 (the device's pow), so dropping the keyword changes the served
+       logits. The move: Qwen3.5's text rotary accepts `device=` and ignores
+       it, so its buffer is built on the CPU (5.15 did the same, then moved
+       it) and would stay there.
     2. `embed_scale` on a scaled word embedding. HF's own `_init_weights` does
        `init.constant_(module.embed_scale, module.scalar_embed_scale)` — the
        scalar lives on the module as a plain attribute, so the buffer is
@@ -2411,10 +2712,10 @@ def _rebuild_computed_buffers(model, cfg, device) -> None:
                 fresh = type(mod)(config=rcfg, device=device)
             except (TypeError, AttributeError, KeyError):
                 if hasattr(mod, "dim") and hasattr(mod, "theta"):
-                    fresh = type(mod)(mod.dim, mod.theta).to(device)
+                    fresh = type(mod)(mod.dim, mod.theta)
                 else:
-                    fresh = type(mod)(rcfg).to(device)
-            setattr(model.get_submodule(parent_path), leaf, fresh)
+                    fresh = type(mod)(rcfg)
+            setattr(model.get_submodule(parent_path), leaf, fresh.to(device))
     for mod in model.modules():
         b = mod._buffers.get("embed_scale")
         if b is not None and b.is_meta and hasattr(mod, "scalar_embed_scale"):

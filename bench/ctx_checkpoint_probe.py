@@ -87,10 +87,11 @@ def _toy(repo, rev):
         from transformers.models.qwen3_5 import modeling_qwen3_5 as mod
         from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
-        # fla's chunk kernel is triton-only: the torch reference on the CPU
-        # (tests/test_serving_mtp.py's swap)
-        fn = mod.torch_chunk_gated_delta_rule
-        mod.torch_chunk_gated_delta_rule = getattr(fn, "__wrapped__", fn)
+        # fla's chunk and fused recurrent kernels are triton-only: the torch
+        # references on the CPU (tests/test_serving_mtp.py's swap)
+        for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule"):
+            fn = getattr(mod, name)
+            setattr(mod, name, getattr(fn, "__wrapped__", fn))
         cfg = Qwen3_5TextConfig(
             vocab_size=tc.vocab_size, hidden_size=64, intermediate_size=128,
             num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1, head_dim=32,

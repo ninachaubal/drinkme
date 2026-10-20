@@ -44,6 +44,16 @@ drives on the toy) the compressed arm runs the reference path too and the
 report names it (`compressed_path`), so a CPU number can never wear the
 fused label.
 
+THE SPECULATION PASS (spec_pass.py, arms.py's on this lane): after the stock
+and the compressed arm's plain timings, each times decode with the
+checkpoint's MTP head proposing, as `drinkme serve --spec mtp` runs it —
+the arm's own MLXEngine, the head its loader loaded (serving/mtp_mlx.py:
+the pack's packed head on the compressed arm, the raw one on stock),
+greedy, spec_pass.TOKENS new tokens per rep, one untimed warm-up, then
+DECODE_REPS timed reps, timed from the first delta to the end
+(time_speculation). An arm whose engine has no head — every dense Qwen3 —
+records why (spec_pass.SKIP_NO_HEAD); `--no-spec` skips the pass.
+
 The round trip is a write-time GATE here too: a compressed engine that
 swapped zero Linears (nothing eligible got the pack's verify-at-load
 treatment) refuses the whole run rather than publish a record with an
@@ -346,10 +356,11 @@ def decode_read_bytes(model) -> dict:
     builds no lm_head when the config ties it, and engine_mlx._head runs
     the table through as_linear, so a tied head is counted here as one more
     bf16 Linear over the whole table, the module torch's tied lm_head is.
-    Norms, the unused embedding rows and the KV cache are not counted. The
-    lane serves dense Qwen3 text models only (runtimes.
-    MLX_SUPPORTED_MODEL_TYPES), so there is no vision tower to skip and no
-    `skipped` key.
+    Norms, the unused embedding rows and the KV cache are not counted (nor
+    the hybrid family's conv and delta-rule state, which is not a weight).
+    The lane builds no vision tower (the hybrid family's text model only,
+    engine_mlx.build_skeleton), so there is none to skip and no `skipped`
+    key.
 
     Where the radix bytes differ from torch's: the MLX GEMV takes no
     per-block schedule (torch's rx_schedule, gulp only), reads R, C, B and
@@ -397,10 +408,104 @@ def _decode_reads(model):
         yield "bf16", model.model.embed_tokens.weight.nbytes
 
 
+def _spec_rep(engine, text: str, n_tokens: int) -> dict:
+    """One greedy request through the MLX engine, timed as arms._spec_rep
+    times it: decode tok/s is the tokens after the first over the time from
+    the first delta to the end, so the prompt's prefill is not in it. The
+    engine's own Speculator.stats() (engine.last_spec_stats) must say the
+    head proposed; a request served any other way is refused rather than
+    recorded as a speculation sample."""
+    import mlx.core as mx
+
+    from . import spec_pass
+    from .serving.engine import GenerationRequest, SampleParams, complete
+
+    first = None
+
+    def on_delta(_text):
+        nonlocal first
+        if first is None:
+            first = time.perf_counter()
+        return True
+
+    req = GenerationRequest([{"role": "user", "content": text}],
+                            SampleParams(temperature=0.0, max_tokens=n_tokens))
+    mx.synchronize()
+    r = complete(engine, req, on_delta)
+    mx.synchronize()
+    end = time.perf_counter()
+    stats = engine.last_spec_stats
+    if not stats or stats.get("mode") != spec_pass.MODE:
+        raise ValueError(f"the speculation pass asked for {spec_pass.MODE!r} and the engine "
+                         f"served {(stats or {}).get('mode', 'serially')!r}")
+    if r.completion_tokens < 2 or first is None or end <= first:
+        raise ValueError(f"the speculation pass decoded {r.completion_tokens} token(s): "
+                         "no decode rate to time")
+    return {"tok_s": round((r.completion_tokens - 1) / (end - first), 2),
+            "prompt_tokens": r.prompt_tokens, "tokens": r.completion_tokens,
+            "cycles": stats["cycles"], "accepted": stats["accepted"]}
+
+
+def time_speculation(engine, arm: str, reps: int = DECODE_REPS) -> dict:
+    """The speculation pass over one arm's loaded MLX engine (module
+    docstring; arms.time_speculation's protocol and return shape): under
+    DRINKME_SPEC=mtp, thinking off (the template ngram_gpu_ab measured
+    with), each of spec_pass.BENCH_PROMPTS for one untimed and `reps` timed
+    requests. {"skipped": spec_pass.SKIP_NO_HEAD} when the engine holds no
+    head, else {"ctx", "prompts": {name: {sha256, tokens}}, "timed": {name:
+    {samples, accepted_per_step}}}."""
+    from . import spec_pass
+
+    if getattr(engine, "mtp_head", None) is None:
+        return {"skipped": spec_pass.SKIP_NO_HEAD}
+    t0 = time.perf_counter()
+    kwargs = engine.template_kwargs
+    try:
+        with spec_pass.spec_mode(spec_pass.MODE):
+            engine._spec_plan = None  # the plan is read under the pass's mode
+            plan = engine.spec_plan()
+            if plan.mode != spec_pass.MODE:
+                return {"skipped": spec_pass.SKIP_NO_HEAD}
+            engine.template_kwargs = {**(kwargs or {}), "enable_thinking": False}
+            print(f"  {arm} arm: speculation pass ({spec_pass.MODE}, depth {plan.depth}, "
+                  f"ctx {engine.ctx}): {len(spec_pass.BENCH_PROMPTS)} prompts x {reps} timed "
+                  f"reps{' after one untimed' if WARMUP_REP else ''}, {spec_pass.TOKENS} "
+                  "tokens each", flush=True)
+            prompts, timed = {}, {}
+            for name, key in spec_pass.BENCH_PROMPTS.items():
+                text = spec_pass.PROMPTS[key]
+                if WARMUP_REP:
+                    _spec_rep(engine, text, spec_pass.TOKENS)  # untimed: kernels, first-touch
+                runs = [_spec_rep(engine, text, spec_pass.TOKENS) for _ in range(reps)]
+                cycles = sum(r["cycles"] for r in runs)
+                prompts[name] = {"sha256": spec_pass.sha256(text), "tokens": runs[0]["prompt_tokens"]}
+                timed[name] = {"samples": [r["tok_s"] for r in runs],
+                               "accepted_per_step": (round(sum(r["accepted"] for r in runs) / cycles, 3)
+                                                     if cycles else 0.0)}
+                print(f"  {arm} speculation {name}: {timed[name]['samples']} tok/s, "
+                      f"{timed[name]['accepted_per_step']} accepted/step "
+                      f"({prompts[name]['tokens']}-token prompt)", flush=True)
+    finally:
+        engine.template_kwargs = kwargs
+        engine._spec_plan = None
+    print(f"  {arm} arm: speculation pass took {time.perf_counter() - t0:.0f} s", flush=True)
+    return {"ctx": engine.ctx, "prompts": prompts, "timed": timed}
+
+
+class _no_mode:
+    """run_arms' loader scope without the pass: the caller's environment."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 def run_arms(model_id: str, revision: str | None, prompt: str,
              pack_dir: str | None = None, fused: bool | None = None,
              n_new: int = N_NEW, reps: int = DECODE_REPS,
-             prefill_len: int = PREFILL_LEN) -> dict:
+             prefill_len: int = PREFILL_LEN, spec: bool = True) -> dict:
     """The full three-pass measurement on the MLX engine. Returns arms.run_arms's
     field names where the quantity exists here, plus the min/drift table.
 
@@ -410,9 +515,14 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
     `prefill_len` defaults to arms.py's fixed 512; it is a parameter
     only so a toy model with a small max_position_embeddings (tests) can
     override it — production callers should leave it at the default so the
-    number is comparable across machines."""
+    number is comparable across machines. `spec` runs the speculation pass
+    after the stock and compressed arms' plain timings (module docstring;
+    False is --no-spec): those arms then load under DRINKME_SPEC=mtp, so
+    each engine loads the head `drinkme serve --spec mtp` would, and
+    report["spec"] is spec_pass.assemble's."""
     import mlx.core as mx
 
+    from . import spec_pass
     from .codec.pack import bpw_of_pack_dir, default_pack_dir, pack_record_fields
     from .probe import load1, record_host_load
     from .serving import checkpoint
@@ -440,8 +550,12 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
     report["warmup_rep"] = WARMUP_REP  # one untimed rep per timed shape; False = DRINKME_BENCH_WARMUP=0
     report["bandwidth"] = measure_bandwidth()  # BEFORE any load: empty device
 
+    spec_results: dict = {}
+    loading = (lambda: spec_pass.spec_mode(spec_pass.MODE)) if spec else _no_mode
+
     # --- pass 1: stock bf16 (mlx-lm's own model) ---
-    eng = load_stock_mlx(model_id, revision, snap=snap)
+    with loading():
+        eng = load_stock_mlx(model_id, revision, snap=snap)
     # vram_* on this lane is the ENGINE'S resident-bytes accounting (weights
     # the engine holds, packed or raw — MLXEngine.resident_bytes), not an
     # allocator's view; bytes here, decimal GB at the record boundary.
@@ -465,6 +579,8 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
     report["stock_ttft_s"] = round(float(np.median(s_stock_ttft)), 4)
     report["stock_ttft_samples"] = s_stock_ttft
     record_host_load(report, "stock", load0)
+    if spec:
+        spec_results["stock"] = time_speculation(eng, "stock", reps)
     del eng
     _return_cache(mx)  # the arm's weights out of MLX's cache before the next fit check and load
 
@@ -498,8 +614,9 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
     _return_cache(mx)
 
     # --- pass 3: resident-compressed, the fused kernel ---
-    eng = load_compressed_mlx(model_id, revision, pack_dir,
-                              path="fused" if fused else "reference", snap=snap)
+    with loading():
+        eng = load_compressed_mlx(model_id, revision, pack_dir,
+                                  path="fused" if fused else "reference", snap=snap)
     report["vram_compressed_bytes"] = int(eng.resident_bytes)
     if hasattr(eng.model, "named_modules"):
         # the compressed arm's bandwidth bound: read_gb_s / compressed_decode_read_gb
@@ -533,8 +650,12 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
     report["compressed_ttft_s"] = round(float(np.median(s_comp_ttft)), 4)
     report["compressed_ttft_samples"] = s_comp_ttft
     record_host_load(report, "compressed", load0)
+    if spec:
+        spec_results["compressed"] = time_speculation(eng, "compressed", reps)
     del eng
     _return_cache(mx)
+    report["spec"] = (spec_pass.assemble(spec_results, reps) if spec
+                      else {"skipped": spec_pass.SKIP_FLAG})
 
     # the headline on the MINIMA (least-throttled samples), beside the medians
     report["ratio_min_of_n"] = round(_stats(s_comp)["min"] / _stats(s_stock)["min"], 3)
@@ -543,14 +664,11 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
 
 
 def _packed_modules(model):
+    """Every packed Linear of the trunk, whichever family's layers hold it
+    (attention, GatedDeltaNet, MLP, the output head); the MTP head is not
+    in the trunk's tree."""
     from .serving.engine_mlx import RadixLinear, RawLinear
 
-    packed = (RadixLinear, RawLinear)
-    for layer in model.model.layers:
-        for sub in (layer.self_attn, layer.mlp):
-            for name in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
-                m = getattr(sub, name, None)
-                if isinstance(m, packed):
-                    yield m
-    if isinstance(getattr(model, "lm_head", None), packed):
-        yield model.lm_head
+    for _name, m in model.named_modules():
+        if isinstance(m, (RadixLinear, RawLinear)):
+            yield m

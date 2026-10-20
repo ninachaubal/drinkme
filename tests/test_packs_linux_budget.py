@@ -132,3 +132,20 @@ def test_amd_dgpu_without_the_used_file_is_unread(monkeypatch, tmp_path):
     (card / "mem_info_vram_total").write_text(str(16 * GIB))
     monkeypatch.setattr(detect, "_amd_card_dirs", lambda: [str(card)])
     assert detect.live_free_bytes(amd_dgpu()) == (None, "free VRAM unread")
+
+
+def test_the_picker_and_the_bench_fit_check_read_the_same_free_memory_on_unified(monkeypatch, tmp_path):
+    """On an APU the picker's budget and the bench's live fit check
+    (arms.live_available_bytes, before each arm's load) are one reading,
+    MemAvailable off the same file: the picker offers a model only if the
+    fit check would admit it against the same number."""
+    from drinkme import arms
+
+    p = tmp_path / "meminfo"
+    p.write_text("MemTotal:       131072000 kB\nMemAvailable:    64000000 kB\n")
+    monkeypatch.setattr(detect, "_MEMINFO", str(p))
+    picker, _ = detect.live_free_bytes(apu())
+    assert arms.live_available_bytes("unified") == picker == 64000000 * 1024
+    monkeypatch.setattr(detect, "detect", lambda: apu(124.0))
+    gib, source = packs.hardware_budget()
+    assert gib * GIB == pytest.approx(picker) and source.startswith("MemAvailable 61.0 GiB")

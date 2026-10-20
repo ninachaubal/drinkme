@@ -13,9 +13,9 @@ ACCEPTANCE, and the only two numbers that matter are:
              HELD-OUT prompts (never the ones the subset was built from —
              evaluating on your own training set is not a measurement).
   READ CUT   how far the projection's latency actually falls with K/R.
-             (no codec has a row-selected kernel that reads K/R of the
-             bytes — codec/registry.py's ROW_SUBSET rows; the subset file
-             still measures coverage, and such a kernel would use it)
+             (a radix-packed head on a GPU reads K/R of its bytes through
+             radix_ops.gemv_rows — codec/registry.py's row_subset row;
+             bench/verify_rows_linear.py --subset times it)
 
 Two modes:
 

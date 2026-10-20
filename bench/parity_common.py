@@ -124,7 +124,8 @@ def to_runtime(p: dict, device="cuda") -> dict:
     return rt
 
 
-def with_launch(rt: dict, tiles: int, warps: int, mc_tiles: int | None = None, mc_warps: int | None = None) -> dict:
+def with_launch(rt: dict, tiles: int, warps: int, mc_tiles: int | None = None, mc_warps: int | None = None,
+                mc_scalar: bool | None = None) -> dict:
     """A shallow copy of the runtime dict at another launch schedule (the
     device buffers are shared; only rx_launch differs)."""
     out = dict(rt)
@@ -134,6 +135,8 @@ def with_launch(rt: dict, tiles: int, warps: int, mc_tiles: int | None = None, m
         base["mc_tiles"] = int(mc_tiles)
     if mc_warps is not None:
         base["mc_warps"] = int(mc_warps)
+    if mc_scalar is not None:
+        base["mc_scalar"] = bool(mc_scalar)
     out["rx_launch"] = base
     return out
 

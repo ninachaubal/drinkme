@@ -602,6 +602,177 @@ _gemv_kernel = mx.fast.metal_kernel(
     source=_GEMV,
 )
 
+# THE MULTI-COLUMN GEMV: Y = X @ W.T for MC rows of X (2..MC_MAX), the
+# speculative verify's batch (serving/mtp_mlx.py). _GEMV's program with each
+# decoded chunk multiplied into MC columns' accumulators instead of one: the
+# weights are read and decoded ONCE for the whole batch, which is what makes
+# a verify of k + 1 rows cost about one decode step on the compressed arm
+# instead of a transient bf16 plane per Linear (the dense arm). Column j's
+# products go into ITS four accumulators in the same chunk order, folded by
+# the same tree, so each column's sum is the M = 1 kernel's over that row,
+# bit for bit (bench/radix_bitpin_mlx.py --mc pins it; so does
+# tests/test_metal_radix.py). Its own kernel, so the decode step's _GEMV is
+# untouched. X is bf16 bits, row j at x + j * C: C a multiple of 8 keeps
+# every row's 64-byte chunk loads aligned (gemv_radix_mc refuses otherwise).
+# No bias, no split-K: the engine's Linears that have either take the dense arm.
+_GEMV_MC = r"""
+    const uint R = params[0];
+    const uint C = params[1];
+    const uint B = params[2];
+    const uint NB = params[3];
+    const uint BPS = 32u / (uint)TPB;                    // blocks per SIMD step
+    ushort lane = thread_index_in_simdgroup;
+    uint sg = (uint)simdgroup_index_in_threadgroup;
+    uint lw[8];
+    uint ex[32];
+    uint amask;
+    float wv[32];
+    if (PAIR) {
+        uint g = threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32u) + sg;
+        uint rA = 2u * g, rB = rA + 1u;
+        uint ra = rA < R ? rA : R - 1u, rb = rB < R ? rB : R - 1u;  // past the end: a real row, stored nowhere
+        float aA[MC][4], aB[MC][4];
+        #pragma unroll
+        for (uint j = 0u; j < (uint)MC; ++j) {
+            #pragma unroll
+            for (uint q = 0u; q < 4u; ++q) { aA[j][q] = 0.0f; aB[j][q] = 0.0f; }
+        }
+        const uint F = NB - 1u;                          // full blocks per row
+        bool hb = lane >= 16;
+        for (uint t = 0u; t < 2u * F + 1u; ++t) {
+            uint blk, gb, n, sub, seg;
+            bool rot, onb;
+            if (t < F) {
+                blk = t; gb = ra * NB + t; n = B; sub = (uint)lane; seg = 32u; rot = false; onb = false;
+            } else if (t < 2u * F) {
+                blk = t - F; gb = rb * NB + blk; n = B; sub = (uint)lane ^ 16u; seg = 32u; rot = true; onb = true;
+            } else {
+                blk = F; gb = (hb ? rb : ra) * NB + F; n = C - F * B; sub = (uint)lane & 15u; seg = 16u; rot = false; onb = hb;
+            }
+            rx_decode_chunk<NT, W0, W1, W2, TPB, true>(data, offsets, palette, gb, n, sub, lane, lw, ex, amask, seg, rot);
+            rx_wf32(lw, ex, amask, wv);
+            #pragma unroll
+            for (uint j = 0u; j < (uint)MC; ++j) {
+                float t0 = onb ? aB[j][0] : aA[j][0], t1 = onb ? aB[j][1] : aA[j][1];
+                float t2 = onb ? aB[j][2] : aA[j][2], t3 = onb ? aB[j][3] : aA[j][3];
+                rx_acc_w(x + j * C, blk * B + sub * LPT_, wv, amask, t0, t1, t2, t3);
+                if (onb) { aB[j][0] = t0; aB[j][1] = t1; aB[j][2] = t2; aB[j][3] = t3; }
+                else { aA[j][0] = t0; aA[j][1] = t1; aA[j][2] = t2; aA[j][3] = t3; }
+            }
+        }
+        #pragma unroll
+        for (uint j = 0u; j < (uint)MC; ++j) {
+            float accA = (aA[j][0] + aA[j][1]) + (aA[j][2] + aA[j][3]);
+            float accB = simd_shuffle_xor((aB[j][0] + aB[j][1]) + (aB[j][2] + aB[j][3]), (ushort)16);
+            for (uint off = 16u; off > 0u; off >>= 1u) {
+                accA += simd_shuffle_down(accA, off);
+                accB += simd_shuffle_down(accB, off);
+            }
+            if (lane == 0) {
+                if (rA < R) { ((device ushort*)y)[j * R + rA] = (ushort)rx_bf16_bits(accA); }
+                if (rB < R) { ((device ushort*)y)[j * R + rB] = (ushort)rx_bf16_bits(accB); }
+            }
+        }
+        return;
+    }
+    uint r = threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32u) + sg;
+    bool live = r < R;
+    uint rr = live ? r : R - 1u;                         // a tail SIMD group computes a real row, stores nothing
+    uint slot = (uint)lane / (uint)TPB;
+    uint sub = (uint)lane % (uint)TPB;
+    float a[MC][4];
+    #pragma unroll
+    for (uint j = 0u; j < (uint)MC; ++j) {
+        #pragma unroll
+        for (uint q = 0u; q < 4u; ++q) { a[j][q] = 0.0f; }
+    }
+    for (uint s = 0u; s < NB; s += BPS) {
+        uint b = s + slot;
+        bool valid = b < NB;
+        uint bb = valid ? b : NB - 1u;
+        uint n = valid ? min(B, C - bb * B) : 0u;
+        rx_decode_chunk<NT, W0, W1, W2, TPB>(data, offsets, palette, rr * NB + bb, n, sub, lane, lw, ex, amask);
+        uint col0 = bb * B + sub * LPT_;
+        rx_wf32(lw, ex, amask, wv);
+        #pragma unroll
+        for (uint j = 0u; j < (uint)MC; ++j) {
+            rx_acc_w(x + j * C, col0, wv, amask, a[j][0], a[j][1], a[j][2], a[j][3]);
+        }
+    }
+    #pragma unroll
+    for (uint j = 0u; j < (uint)MC; ++j) {
+        float acc = (a[j][0] + a[j][1]) + (a[j][2] + a[j][3]);
+        for (uint off = 16u; off > 0u; off >>= 1u) { acc += simd_shuffle_down(acc, off); }
+        if (lane == 0 && live) { ((device ushort*)y)[j * R + r] = (ushort)rx_bf16_bits(acc); }
+    }
+"""
+
+# The multi-column kernel's own helpers, after _HEADER (the decode step's
+# kernel does not see them): the chunk's 32 weights widened to fp32 ONCE
+# (rx_wf32), then rx_acc's products over them for each column (rx_acc_w) —
+# the same products in the same order into the same four accumulators, so a
+# column's sum is rx_acc's. Past two rows the batch is ALU-bound, not
+# bandwidth-bound: on the M6 at full clocks, Qwen3.5-9B's MLP tensors and
+# lm_head cost 1.0x a decode step at two rows, 1.2x at three, 1.4x at
+# four, 1.65x at five and 2.5x at eight. Rebuilding each weight per column
+# (rx_acc per column) cost a fifth more at five rows; widening x to fp32
+# outside the kernel bought nothing measurable and cost a dispatch per
+# Linear, so x stays bf16 bits.
+_HEADER_MC = _HEADER + r"""
+inline void rx_wf32(thread uint (&lw)[8], thread uint (&ex)[32], uint amask, thread float (&wv)[32]) {
+    #pragma unroll
+    for (uint i = 0u; i < 32u; ++i) { wv[i] = ((amask >> i) & 1u) ? RX_F32_(lw, ex, i) : 0.0f; }
+}
+
+template <typename XT>
+inline void rx_acc_w(const device XT* x, uint col0, thread float (&wv)[32], uint amask,
+                     thread float& a0, thread float& a1, thread float& a2, thread float& a3) {
+    if (amask == 0xFFFFFFFFu) {
+        const device uint4* x4 = ((const device uint4*)x) + (col0 >> 3);
+        #pragma unroll
+        for (uint q = 0u; q < 4u; ++q) {
+            uint4 w = x4[q];
+            uint i = 8u * q;
+            a0 += wv[i] * as_type<float>(w.x << 16);
+            a1 += wv[i + 1u] * as_type<float>(w.x & 0xFFFF0000u);
+            a2 += wv[i + 2u] * as_type<float>(w.y << 16);
+            a3 += wv[i + 3u] * as_type<float>(w.y & 0xFFFF0000u);
+            a0 += wv[i + 4u] * as_type<float>(w.z << 16);
+            a1 += wv[i + 5u] * as_type<float>(w.z & 0xFFFF0000u);
+            a2 += wv[i + 6u] * as_type<float>(w.w << 16);
+            a3 += wv[i + 7u] * as_type<float>(w.w & 0xFFFF0000u);
+        }
+    } else if (amask != 0u) {
+        #pragma unroll
+        for (uint i = 0u; i < 32u; i += 4u) {
+            float xv[4];
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                bool on = ((amask >> (i + j)) & 1u) != 0u;
+                xv[j] = on ? as_type<float>(((uint)((const device ushort*)x)[col0 + i + j]) << 16) : 0.0f;
+            }
+            a0 += wv[i] * xv[0];
+            a1 += wv[i + 1u] * xv[1];
+            a2 += wv[i + 2u] * xv[2];
+            a3 += wv[i + 3u] * xv[3];
+        }
+    }
+}
+"""
+
+# The widest batch the multi-column kernel takes: verify batches of 2..MC_MAX
+# rows (the torch arm's codec/ops.MC_MAX is the same 8). A depth of
+# MC_MAX - 1 drafts is the deepest whose verify stays on it.
+MC_MAX = 8
+
+_gemv_mc_kernel = mx.fast.metal_kernel(
+    name="drinkme_radix_gemv_mc",
+    input_names=["data", "offsets", "palette", "params", "x"],
+    output_names=["y"],
+    header=_HEADER_MC,
+    source=_GEMV_MC,
+)
+
 
 def _bound(arr: mx.array) -> mx.array:
     """Every input a real device buffer: zero-pad anything under MIN_BOUND
@@ -792,6 +963,42 @@ def gemv_radix_step(res: dict, x: mx.array, out_shape: tuple) -> mx.array:
     (y,) = _gemv_kernel(inputs=[*ins, x, res["params"]], template=template,
                         output_shapes=[out_shape], output_dtypes=[mx.bfloat16],
                         grid=grid, threadgroup=tg3)
+    return y
+
+
+def mc_supported(res: dict, m: int) -> bool:
+    """Whether `m` bf16 rows go through the multi-column kernel for this
+    tensor: 2 <= m <= MC_MAX and C a multiple of 8 (the rows' chunk loads
+    stay 16-byte aligned) and big enough to bind (MIN_BOUND)."""
+    return 2 <= m <= MC_MAX and res["C"] % 8 == 0 and res["C"] >= MIN_BOUND
+
+
+def gemv_radix_mc(res: dict, x: mx.array, m: int, out_shape: tuple) -> mx.array:
+    """Y = X @ W.T over `m` rows (2..MC_MAX, mc_supported) from a resident()
+    dict: `x` a bf16 array holding m rows of C, read as bits, the result bf16
+    in `out_shape` (m * R elements). One dispatch for the batch, the weights
+    decoded once; column j bitwise gemv_radix_step over row j. The template,
+    grid and inputs are built once per (tensor, m) and kept on `res`."""
+    if not mc_supported(res, m):
+        raise ValueError(f"radix gemv_mc: {m} rows of C = {res['C']} is not a "
+                         f"multi-column batch (2..{MC_MAX} rows, C a multiple of 8)")
+    if x.dtype != mx.bfloat16 or x.size != m * res["C"]:
+        raise ValueError(f"radix gemv_mc: x is {x.dtype} {x.shape}, want {m} bf16 rows of {res['C']}")
+    cache = res.setdefault("_mc", {})
+    key = (m, ROWS_PER_TG, pairs_tails(res))
+    k = cache.get(key)
+    if k is None:
+        _, rpt, pair = key
+        tg = SIMD * rpt
+        units = -(-res["R"] // 2) if pair else res["R"]
+        template = _template(res, has_bias=False, xbf=True, out32=False, spr=1, rpt=rpt, pair=pair)
+        k = cache[key] = ([res["data"], res["offsets"], res["palette"], res["params"]],
+                          [*template, ("MC", int(m))],
+                          (-(-units // rpt) * tg, 1, 1), (tg, 1, 1))
+    ins, template, grid, tg3 = k
+    (y,) = _gemv_mc_kernel(inputs=[*ins, x], template=template,
+                           output_shapes=[out_shape], output_dtypes=[mx.bfloat16],
+                           grid=grid, threadgroup=tg3)
     return y
 
 

@@ -9,8 +9,12 @@ TOKENS new tokens per rep, one untimed warm-up per arm and prompt, then as
 many timed reps as the plain decode (arms.DECODE_REPS). It runs on each
 measured stock and compressed arm, on the arm's own loaded model after its
 plain timings, and only when the engine loaded a head
-(engines._mtp_head, the decision `drinkme serve` makes). The mlx engine does
-not speculate (serving/engine_mlx.py), so a metal record carries none.
+(engines._mtp_head, the decision `drinkme serve` makes). On the mlx runtime
+the same pass runs over the MLX engine (arms_mlx.time_speculation; the head
+is serving/mtp_mlx.py's, loaded with the arm as `drinkme serve` loads it), so
+a metal record carries raw.spec too; its `<arm>_spec_decode_tok_s_<prompt>`
+metrics stay torch-only (bench.py) until the lexicon's metrics description
+names the mlx runtime, a minor (docs/versioning.md).
 
 The prompts are shared with bench/ngram_gpu_ab.py, whose runs fed the
 results site's speculation ranges before bench measured them. The classes
@@ -24,6 +28,7 @@ repetitive one is ngram_gpu_ab's alone.
 from __future__ import annotations
 
 import hashlib
+import os
 import statistics
 
 # Agent-shaped: a tool result re-sent verbatim, which is what n-gram speculation exists for.
@@ -62,6 +67,26 @@ ARMS = ("stock", "compressed")  # the twin is a diagnostic of the weight read; n
 SKIP_NO_HEAD = "no MTP head"
 SKIP_RUNTIME = "runtime does not speculate"
 SKIP_FLAG = "--no-spec"
+
+
+class spec_mode:
+    """DRINKME_SPEC set to `mode` for the pass, the caller's value (or its
+    absence) back afterwards: `drinkme serve --spec` writes the same
+    variable, and the head load (ngram.wants_head) and the engine's first
+    request (the speculation plan) both read it."""
+
+    def __init__(self, mode: str):
+        self.mode = mode
+
+    def __enter__(self):
+        self.before = os.environ.get("DRINKME_SPEC")
+        os.environ["DRINKME_SPEC"] = self.mode
+
+    def __exit__(self, *exc):
+        if self.before is None:
+            os.environ.pop("DRINKME_SPEC", None)
+        else:
+            os.environ["DRINKME_SPEC"] = self.before
 
 
 def metric_name(arm: str, prompt: str) -> str:

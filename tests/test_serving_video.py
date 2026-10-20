@@ -62,10 +62,26 @@ QWEN38_VIDEO = {"size": {"longest_edge": 25165824, "shortest_edge": 4096}, "patc
 QWEN38 = ("Qwen/Qwen3.8-27B", "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0")
 
 
+_CLIPS: dict[tuple, bytes] = {}
+
+
 def clip(frames: int = 25, fps=10, w: int = 64, h: int = 48, *, codec: str = "libx264",
          fmt: str = "mp4", seed: int = 0, times=None) -> bytes:
     """A synthetic clip made with PyAV: `frames` frames of noise (distinct
-    per seed) at `fps`, or at the presentation `times` (seconds) given."""
+    per seed) at `fps`, or at the presentation `times` (seconds) given.
+    Encoded once per arguments and the bytes reused: libx264 does not
+    always encode the same frames to the same bytes (under a loaded CPU, 42
+    of 24,000 encodes of the 24x16 seed-3 clip came out different, one
+    frame's right-edge macroblock moved), so a test that builds "the same
+    clip" twice must be handed one video. Decoding one encoding is stable
+    (24,000 of 24,000 alike under the same load)."""
+    key = (frames, fps, w, h, codec, fmt, seed, None if times is None else tuple(times))
+    if key not in _CLIPS:
+        _CLIPS[key] = _encode(frames, fps, w, h, codec, fmt, seed, times)
+    return _CLIPS[key]
+
+
+def _encode(frames, fps, w, h, codec, fmt, seed, times) -> bytes:
     import av
 
     rng = np.random.default_rng(seed)
@@ -131,13 +147,15 @@ def _tv_resize(image, size, interpolation=_Interpolation.BILINEAR, antialias=Tru
     return out.reshape(shape[:-3] + (c, *size))
 
 
-def _tv_normalize(t, mean, std):
-    """torchvision's normalize on a float tensor: (t - mean) / std."""
+def _tv_normalize(t, mean, std, inplace=False):
+    """torchvision's normalize on a float tensor: (t - mean) / std, into `t`
+    itself when `inplace` (transformers 5.19 asks for that on its own
+    float32 copy; the arithmetic is the same either way)."""
     import torch
 
     mean = torch.as_tensor(mean, dtype=t.dtype)[:, None, None]
     std = torch.as_tensor(std, dtype=t.dtype)[:, None, None]
-    return t.sub(mean).div(std)
+    return t.sub_(mean).div_(std) if inplace else t.sub(mean).div(std)
 
 
 @pytest.fixture

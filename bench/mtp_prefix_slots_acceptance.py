@@ -191,10 +191,12 @@ def _build_toy():
     from drinkme.serving import mtp
     from drinkme.serving.engines import HFEngine
 
-    # DeltaNet prefill's chunk kernel is triton-only (fla); swap in the pure
-    # torch reference for CPU, same as tests/test_serving_mtp.py.
-    fn = mod.torch_chunk_gated_delta_rule
-    mod.torch_chunk_gated_delta_rule = getattr(fn, "__wrapped__", fn)
+    # DeltaNet prefill's chunk kernel and decode's fused recurrent kernel are
+    # triton-only (fla); swap in the pure torch references for CPU, same as
+    # tests/test_serving_mtp.py.
+    for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule"):
+        fn = getattr(mod, name)
+        setattr(mod, name, getattr(fn, "__wrapped__", fn))
 
     cfg = Qwen3_5TextConfig(
         vocab_size=128, hidden_size=64, intermediate_size=128,

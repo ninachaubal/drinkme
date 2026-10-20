@@ -1590,20 +1590,20 @@ def glimmer_patch_embed(module, pixel_values, grid_thw=None, **kwargs):
     operation, with the dtype read off the position table, which a served
     tree holds in the same dtype (bf16). Pinned equal to the stock forward
     and, packed, to transformers' get_image_features
-    (tests/test_serving_glimmer_vision.py)."""
-    from transformers.models.muse_glimmer.modeling_muse_glimmer import (
-        get_vision_bilinear_indices_and_weights)
+    (tests/test_serving_glimmer_vision.py). transformers 5.19's forward:
+    the position table resampled through vision_utils' shared
+    interpolation helper (taps on axis 1, the module's own mode, corners
+    and padding)."""
+    from transformers.vision_utils import get_vision_interpolation_indices_and_weights
 
-    batch_sequence_len = pixel_values.shape[0]
     target_dtype = module.position_embedding_table.weight.dtype
-    patch_embeds = module.patch_embedding(pixel_values.to(dtype=target_dtype))
-    embeddings = patch_embeds.flatten(-2).squeeze(-1)
-    embeddings = embeddings.reshape(batch_sequence_len, -1)
-    bilinear_indices, bilinear_weights = get_vision_bilinear_indices_and_weights(
-        grid_thw, num_grid_per_side=module.num_grid_per_side, spatial_merge_size=1,
-        kwargs=kwargs)
-    pos_embeds = (module.position_embedding_table(bilinear_indices)
-                  * bilinear_weights[:, :, None]).sum(0)
+    embeddings = module.patch_embedding(pixel_values.to(dtype=target_dtype))
+    interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
+        grid_thw, num_grid_per_side=module.num_grid_per_side, mode=module.interpolation_mode,
+        align_corners=module.interpolation_align_corners, spatial_merge_size=1,
+        padding=module.interpolation_padding, kwargs=kwargs)
+    pos_embeds = (module.position_embedding_table(interp_indices)
+                  * interp_weights[:, :, None]).sum(1)
     return embeddings + pos_embeds.to(embeddings.dtype)
 
 

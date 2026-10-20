@@ -10,7 +10,7 @@ the two apart.
 
 import torch
 
-from spec_agree import (assert_agrees_or_forks_at_a_near_tie, first_fork,
+from spec_agree import (assert_agrees_or_forks_at_a_near_tie, capture, first_fork,
                         ordered_ids, top2_margin_ulps)
 
 
@@ -75,3 +75,32 @@ def test_top2_margin_ulps_is_small_for_a_tie_and_large_for_a_blowout():
     tie = top2_margin_ulps(_row(1.0, 1.0 + 2 ** -20))
     blowout = top2_margin_ulps(_row(10.0, -10.0))
     assert tie < 100 < blowout
+
+
+def test_decided_rows_show_the_near_tie_a_penalty_makes():
+    """capture(decided=True) records the row the greedy pick is made on. A
+    repetition penalty on a seen token 0 brings it within a near-tie of
+    token 1: the raw row's top two are a blowout apart, the decided row's
+    are a near-tie (the kind of fork test_serving_speculative's penalties
+    test meets on transformers 5.19's toy), and the raw row is left as it
+    was."""
+    import types
+
+    from drinkme.serving import sampling
+    from drinkme.serving.engine import SampleParams
+
+    raw = _row(2.0, 1.0)
+    raw[2] = -1.0
+    # 2.0 / rp == 1.0 + 2**-20, a handful of ULPs above token 1
+    params = SampleParams(temperature=0.0, repetition_penalty=2.0 / (1.0 + 2 ** -20))
+    seam = types.SimpleNamespace(sample_next=sampling.sample_next)
+    for decided in (False, True):
+        picks, rows, restore = capture(seam, decided=decided)
+        try:
+            seam.sample_next(raw, params, prev_ids=[0], gen_ids=[])
+        finally:
+            restore()
+        margin = top2_margin_ulps(rows[0])
+        assert picks[0] == 0
+        assert (margin < 100) if decided else (margin > 1e6), (decided, margin)
+    assert torch.equal(raw, _row(2.0, 1.0).index_fill_(0, torch.tensor([2]), -1.0))

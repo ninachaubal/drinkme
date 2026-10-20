@@ -3,7 +3,10 @@
 Every code change runs the [CPU suite](../AGENTS.md#cpu-tests) plus the checks
 in its row below. Device tests skip in the isolated CPU run, so a change to
 device execution also needs hardware acceptance
-([developer instruments](../bench/README.md)). Read each gate's printed
+([developer instruments](../bench/README.md)). A release, and a change in the
+serving loop, kernel or image-input rows, also runs the
+[GPU lane](testing.md#the-gpu-lane): the same suite with the accelerator
+visible. Read each gate's printed
 verdict, because the process exit status can be misleading
 ([known behavior](dev-environment.md#known-behavior)). Gates that compare two
 runs' output through `bench/agreement.py` report where the runs part and the
@@ -23,10 +26,10 @@ minor or major version, and what they do to packs and published records.
 |---|---|---|---|---|
 | [Codec / pack format](#codec--pack-format) | `codec/radix.py`, `radix_pack.py`, `radix_native.cpp`, `pack.py`, `identity.py`, the module classes in `swap.py` | `test_radix.py`, `test_radix_pack.py`, `test_radix_bounds.py`, `test_pack.py`, `test_pack_*.py`, `test_codec_registry.py`, `test_bits_per_weight.py`, `test_bench_arm_wiring.py`, `test_unsupported_format.py`, `test_stream_compressed_arms.py`, `test_serving_pack_iter.py` | Required | `radix_gemv_bitpin.py`, `radix_mc_bitpin.py`, `radix_schedule_bitpin.py`; `radix_bitpin_mlx.py` on Metal |
 | [Kernel / launch schedule](#kernel--launch-schedule) | `codec/radix_kernel_gpu.py`, `radix_gpu.py`, `radix_ops.py`, `ops.py`, `radix_schedule.py`, `decode.py` (the narrow GEMV) | `test_codec_mc.py`, `test_codec_bias_rounding.py`, `test_radix_twin.py`, `test_radix_bounds.py`, `test_radix_schedule.py`, `test_swap_prefill_dense.py`, `test_hotloop_equivalence.py` (the kernel-dispatching parts skip) | Required | the codec gates, `parity_rotation.py`, `hotloop_gpu_acceptance.py`, `greedy_ab_smoke.sh`, `logits_row_identity.py` |
-| [Serving loop](#serving-loop) | `serving/engines.py`, `kvcache.py`, `slotstore.py`, `ctx_checkpoints.py`, `sleep.py`, `mtp.py`, `ngram.py`, `speculative.py`, `sampling.py`, `template.py`, `think.py`, `prefill.py`, `segmented_attention.py`, `suffix_attention.py`, `cudagraph.py`, `deltanet.py`, `deltanet_conv.py`, `kernel_route.py`, `draft_vocab.py` | `test_serving_engines.py`, `test_serving_kvcache.py`, `test_serving_prefix_slots.py`, `test_serving_ctx_checkpoints.py`, `test_serving_slotstore.py`, `test_serving_sleep.py`, `test_serving_mtp*.py`, `test_serving_ngram.py`, `test_serving_speculative.py`, `test_serving_gemma_spec.py`, `test_spec_agree.py`, `test_serving_sampling*.py`, `test_serving_template.py`, `test_serving_think.py`, `test_hotloop_equivalence.py`, `test_serving_prefill_chunk.py`, `test_serving_prefill_bound.py`, `test_serving_suffix_attention.py`, `test_serving_deltanet*.py`, `test_cudagraph_policy.py` | Cache, speculation and sleep changes | one per feature (below) |
+| [Serving loop](#serving-loop) | `serving/engines.py`, `kvcache.py`, `slotstore.py`, `ctx_checkpoints.py`, `suffix_cache.py`, `sleep.py`, `mtp.py`, `spec_env.py`, `ngram.py`, `speculative.py`, `sampling.py`, `template.py`, `think.py`, `prefill.py`, `segmented_attention.py`, `suffix_attention.py`, `cudagraph.py`, `deltanet.py`, `deltanet_conv.py`, `kernel_route.py`, `draft_vocab.py` | `test_serving_engines.py`, `test_serving_kvcache.py`, `test_serving_prefix_slots.py`, `test_serving_ctx_checkpoints.py`, `test_serving_suffix_cache.py`, `test_serving_slotstore.py`, `test_serving_sleep.py`, `test_serving_mtp*.py`, `test_serving_ngram.py`, `test_serving_speculative.py`, `test_serving_gemma_spec.py`, `test_spec_agree.py`, `test_serving_sampling*.py`, `test_serving_template.py`, `test_serving_think.py`, `test_hotloop_equivalence.py`, `test_serving_prefill_chunk.py`, `test_serving_prefill_bound.py`, `test_serving_suffix_attention.py`, `test_serving_deltanet*.py`, `test_cudagraph_policy.py` | Cache, speculation and sleep changes | one per feature (below) |
 | [Image input](#image-input) | `serving/vision.py`, `video.py`, `image_prompt.py`, `tower_cache.py`, `mrope.py`, the tower tables in `arms.py`, the image paths of `serving/engines.py`, `prefill.py`, `mtp.py` and the dialects | `test_serving_vision.py`, `test_serving_vision_urls.py`, `test_serving_vision_tower.py`, `test_serving_vision_attention.py`, `test_serving_image_prompt.py`, `test_serving_video.py`, `test_serving_video_prompt.py`, `test_serving_media_reuse.py`, `test_serving_tower_cache.py`, `test_serving_mrope.py`, `test_serving_gemma_vision.py`, `test_serving_glimmer_vision.py`, `test_serving_head_logits.py` | Tower, attention, patch-embedding, prefill and cache changes | `vision_dispatch.py`, `vision_attention_check.py`, `vision_selftest.py`, `vision_bitpin.py`, `gemma_vision_gate.py`, `glimmer_vision_gate.py`, `vision_smoke.py` |
 | [HTTP adapter](#http-adapter) | `serving/http.py`, `responses.py`, `messages.py`, `tools.py`, `tool_formats.py`, `constrain.py`, `detok.py`, `control.py`, `capability.py` | `test_serving_http.py`, `test_serving_responses.py`, `test_serving_messages.py`, `test_serving_tools.py`, `test_serving_tool_formats.py`, `test_serving_glimmer_channel.py`, `test_serving_constrain.py`, `test_serving_detok.py`, `test_serving_control.py`, `test_serving_capability.py`, `test_serving_advertised_ctx.py`, `test_serving_overflow_wording.py`, `test_serving_wiring.py` | Not for protocol structure and validation | `serve_dialect_smoke.py` for a dialect change; the real-client smokes |
-| [MLX runtime](#mlx-runtime) | `serving/engine_mlx.py`, `arms_mlx.py`, `metal/gemv_radix.py`, `metal/dense_radix.py`, `metal/twin_radix.py` | Linux: `test_radix_mlx_toy_reference.py`, `test_serving_engine_mlx_fit_check.py`, `test_twin_radix.py`. Mac: `test_serving_engine_mlx.py`, `test_metal_radix.py`, the mlx halves of `test_identity_torch_free.py` and `test_pack_identity.py` | Required, on a Mac | `radix_bitpin_mlx.py --fixture`, `radix_metal_timing.py`, `serve_dialect_smoke.py` |
+| [MLX runtime](#mlx-runtime) | `serving/engine_mlx.py`, `mtp_mlx.py`, `speculator_np.py`, `sampling_np.py`, `arms_mlx.py`, `metal/gemv_radix.py`, `metal/dense_radix.py`, `metal/twin_radix.py` | Linux: `test_radix_mlx_toy_reference.py`, `test_serving_engine_mlx_fit_check.py`, `test_serving_engine_mlx_eval_mode.py`, `test_twin_radix.py`, `test_speculator_np.py`. Mac: `test_serving_engine_mlx.py`, `test_mtp_mlx.py`, `test_metal_radix.py`, the mlx halves of `test_identity_torch_free.py` and `test_pack_identity.py` | Required, on a Mac | `radix_bitpin_mlx.py --fixture`, `radix_metal_timing.py`, `serve_dialect_smoke.py` |
 | [Benchmarking and publishing](#benchmarking-and-publishing) | `bench.py`, the timing half of `arms.py`, `fit.py`, `detect.py`, `suggest.py`, `probe.py`, `publish/`, `lexicons/` | `test_bench*.py`, `test_fit.py`, `test_detect.py`, `test_suggest.py`, `test_arms_*.py`, `test_publish_*.py`, `test_modal_sweep.py`, `test_bench_script_references.py` | When measured values change | `drinkme bench --dry-run`, a real `drinkme bench`, `publish_e2e.py`, `fit72b_acceptance.sh`, `modal_fresh_box.py` |
 | [Bootstrap, CLI, selection](#bootstrap-cli-selection) | `bootstrap.py`, `bootstrap_selftest.py`, `cli.py`, `packs.py`, `check.py`, `serve.py` input validation, `serving/checkpoint.py` | `test_bootstrap.py`, `test_cli_entry.py`, `test_cli_serve_no_model.py`, `test_packs.py`, `test_check.py`, `test_unsupported_format.py`, `test_serving_checkpoint.py`, `test_serving_wiring.py` | When what gets installed changes | `drinkme bootstrap --dry-run` and `--detect-only` |
 | [Docs](#docs) | `docs/`, `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `bench/README.md` | none | No | links, names and numbers (below) |
@@ -69,9 +72,13 @@ still present.
 - A change to the lean sip decoder (`radix_kernel_gpu._decode_sip_lean`)
   runs `bench/radix_lean_gate.py` on a real sip pack (its bits and GEMVs
   against the scheduled decoder's, bitwise) with the codec gates, the
-  twin gate above on an NVIDIA card, and `bench/radix_lean_interp.py` on
-  the CPU first; `bench/radix_sass_count.py` compares its instruction
-  count per weight.
+  twin gate above on an NVIDIA card and on a ROCm machine (it is the
+  default on both), and `bench/radix_lean_interp.py` on the CPU first;
+  `bench/radix_sass_count.py` compares its instruction count per weight.
+- A change to the draft's row-subset GEMV (`radix_ops._gemv_rows`, the
+  registry's row-subset row) runs `bench/radix_subset_bitpin.py` (its rows
+  against the M=1 GEMV's, bitwise, at every launch-table row; `--selftest`
+  must FAIL) with the codec gates.
 - A change to the lean gulp decoder (`radix_kernel_gpu._decode_gulp_lean`)
   runs the same gates on a ROCm machine: `bench/radix_lean_interp.py
   --profile gulp --decoders 2,4` on the CPU first, then
@@ -119,6 +126,20 @@ affected token IDs.
   checkpoint's bytes per menu model against the fit formula), and on the
   device `bench/vision_smoke.py`'s cache and agent phases, whose re-rendered
   turns reuse the previous prompt.
+- Suffix cache (`serving/suffix_cache.py`): `bench/suffix_cache_gate.py
+  --probe MODEL_DIR` and `bench/suffix_cache_probe.py` (CPU, the real
+  tokenizer and template: where conversations part from the slot and what
+  the suffix cache would reuse at its price of a forward),
+  `bench/suffix_cache_agreement.py` (CPU, a real small model: a moved span's
+  first layer against a full recompute, and how far answers move), then
+  `bench/suffix_cache_gate.py` on the device: synthetic mid-context edits
+  (an agent's early tool result truncated or replaced, a memory block
+  rewritten, a rule added, a first message corrected and early turns
+  compacted under a conversation key), each served by a server without
+  `--suffix-cache` and one with it, on a test port. Its verdict is the
+  mechanics; it reports the time to first token saved and how many answers
+  each server got right, never asking for identical text. With the flag off
+  the serve path is unchanged: the CPU suite and the gates above.
 - Sleep/wake: `bench/sleep_wake_verify.py` (memory freed, logits
   bit-identical after wake).
 - MTP: `bench/mtp_gpu_acceptance.py`, `bench/mtp_prefix_slots_acceptance.py`,
@@ -235,10 +256,12 @@ They suffice for protocol structure and validation.
 ## MLX runtime
 
 On Linux without `mlx`, `test_serving_engine_mlx_fit_check.py` stubs the mlx
-surface and the other `mlx` tests skip. On a Mac, the four mlx tests read
-`DRINKME_RADIX_MLX_TOY` for their toy (`bench/radix_mlx_toy_build.py`; the
-last two want the plain toy and the `--identity` toy respectively), and none of
-the four needs torch at collection or in-process to reach it.
+surface (`test_serving_engine_mlx_eval_mode.py` uses its stub, with stand-ins
+for mlx-lm's two model modules) and the other `mlx` tests skip. On a Mac, the
+four mlx tests read `DRINKME_RADIX_MLX_TOY` for their toy
+(`bench/radix_mlx_toy_build.py`; the last two want the plain toy and the
+`--identity` toy respectively), and none of the four needs torch at
+collection or in-process to reach it.
 
 - `bench/radix_bitpin_mlx.py --fixture` on the Mac (`--selftest` must FAIL; it
   checks that the gate can fail).

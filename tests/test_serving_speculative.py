@@ -427,7 +427,8 @@ def _spy_speculator(monkeypatch):
     return box
 
 
-NEAR_GREEDY = 1e-4  # every transformed row is one-hot on the toy, so the
+NEAR_GREEDY = 1e-4  # a transformed row is one-hot on the toy unless its
+                    # top two (penalties applied) sit within ~1e-4, so the
                     # sampled cycle's accept rule degenerates to the greedy
                     # compare — it then agrees with the greedy transcript
                     # except at a genuine near-tie (spec_agree), the same bar
@@ -595,7 +596,10 @@ def test_near_greedy_sampling_agrees_with_the_greedy_stream(toy, monkeypatch, i)
 def test_near_greedy_sampling_with_penalties_agrees_with_the_greedy_stream(toy, monkeypatch):
     """Penalties over speculative positions: p_i is built with the id history
     the serial loop would have had, so greedy-with-penalties agrees except
-    at a genuine near-tie."""
+    at a genuine near-tie — read off the penalized row the greedy pick was
+    made on (spec_agree.capture's `decided`): on transformers 5.19's toy
+    (A_log drawn from uniform(0.01, 16)) the penalties bring tokens 83 and
+    66 within 7.3e-5 at position 43, a tie the raw row does not show."""
     from drinkme.serving import engines
     from spec_agree import (assert_agrees_or_forks_at_a_near_tie, capture,
                             capture_sampled, ordered_ids)
@@ -604,7 +608,7 @@ def test_near_greedy_sampling_with_penalties_agrees_with_the_greedy_stream(toy, 
     pen = dict(repetition_penalty=1.35, presence_penalty=0.4, frequency_penalty=0.3,
                max_tokens=48)
     p = PROMPTS[6]
-    picks_ref, rows_ref, restore = capture(engines)
+    picks_ref, rows_ref, restore = capture(engines, decided=True)
     try:
         ref, _ = _run(_engine(toy, False), _msgs(p), SampleParams(temperature=0.0, **pen))
     finally:

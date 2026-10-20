@@ -229,12 +229,23 @@ class ImagePrompt:
         """Does the text model take this prompt's positions explicitly?"""
         return self.pos4 is not None
 
-    def begin(self, lcp: int) -> None:
-        """The prefix cache has answered: rows below `lcp` are in the slot.
-        Every image whose runs all end there never needs the tower, so its
-        pixel_values go now."""
+    def begin(self, lcp: int, reused=()) -> None:
+        """The prefix cache has answered: rows below `lcp` are in the slot,
+        and so are the [s, e) ranges in `reused` (the spans the suffix cache
+        moved there, serving/suffix_cache.py). Every image whose runs all
+        lie there never needs the tower, so its pixel_values go now."""
+        held = sorted([(0, lcp), *reused])
+
+        def covered(s: int, e: int) -> bool:
+            for a, b in held:
+                if a <= s < b:
+                    s = b
+            return s >= e
+
         for d, end in self._last.items():
-            if end <= lcp:
+            inside = end <= lcp or reused and all(
+                covered(s, e) for s, e, img in self.runs if img.digest == d)
+            if inside:
                 self.skipped += 1
                 for _s, _e, img in self.runs:
                     if img.digest == d:

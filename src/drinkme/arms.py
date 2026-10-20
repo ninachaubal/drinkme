@@ -72,7 +72,8 @@ from . import exitcodes
 from .codec.pack import (UnsupportedCheckpoint, pack_record_fields, refuse_checkpoint,
                          source_dtype_refusal_reason, weighted_bpw)
 from .codec.swap import make_compressed, make_twin
-from .probe import WARMUP_REP, ceiling_tok_s, load1, measure_bandwidth, record_host_load
+from .probe import (WARMUP_REP, ceiling_tok_s, gpu_state, host_cpu, load1, measure_bandwidth, record_gpu_state,
+                    record_host_load)
 from .serving.kernel_route import describe as describe_route, route_kernels
 
 DECODE_REPS = 3
@@ -106,6 +107,18 @@ def free_all() -> None:
 
     gc.collect()
     torch.cuda.empty_cache()
+
+
+def _gpu_uuid() -> str | None:
+    """nvidia-smi's `-i` name for the device the arms run on (GPU-<uuid>),
+    so probe.gpu_state reads that card on a multi-GPU host; None on a ROCm
+    build or without a device."""
+    try:
+        if getattr(torch.version, "hip", None) or not torch.cuda.is_available():
+            return None
+        return f"GPU-{torch.cuda.get_device_properties(0).uuid}"
+    except Exception:  # noqa: BLE001 — the state is a diagnostic, never a gate
+        return None
 
 
 def load_cpu(model_id: str, revision: str | None = None, config=None,
@@ -1231,6 +1244,10 @@ def run_arms(model_id: str, revision: str | None, prompt: str, run_stock: bool =
         "prefill_prompt_len": prefill_ids.shape[1],
     }
     report["warmup_rep"] = WARMUP_REP  # one untimed rep per timed shape; False = DRINKME_BENCH_WARMUP=0
+    # the host CPU and, around each arm's timed passes, the GPU's clocks
+    # (probe.py: an eager step on an HBM card is host-bound)
+    report["host_cpu"] = host_cpu()
+    uuid = _gpu_uuid()
     # no pack_dir in raw: a record is published as written, and a local path
     # names the operator's home. That the arm ran off a pack on disk is
     # already in the record (compression.packedBytes, raw.pack).
@@ -1290,7 +1307,7 @@ def run_arms(model_id: str, revision: str | None, prompt: str, run_stock: bool =
                 report["bandwidth"]["total_param_bytes_bf16"] = pbytes
                 report["bandwidth"]["ceiling_tok_s_bf16"] = ceiling_tok_s(
                     report["bandwidth"]["read_bytes_s"], pbytes)
-                load0 = load1()
+                load0, gpu0 = load1(), gpu_state(uuid)
                 ran: dict = {}
                 _, s_stock = timed_decode(model, ids, step=decode_step(model), ran=ran)
                 report["stock_decode_step"] = ran.get("step", "eager")
@@ -1303,6 +1320,7 @@ def run_arms(model_id: str, revision: str | None, prompt: str, run_stock: bool =
                 report["stock_ttft_s"] = _median(s_stock_ttft, 4)
                 report["stock_ttft_samples"] = s_stock_ttft
                 record_host_load(report, "stock", load0)
+                record_gpu_state(report, "stock", gpu0, uuid)
             except BaseException as e:  # noqa: BLE001 — re-raised unless it is a load failure
                 if not stock_load_failure(e):
                     raise
@@ -1317,6 +1335,7 @@ def run_arms(model_id: str, revision: str | None, prompt: str, run_stock: bool =
                           or k == "vram_bf16_bytes"]:
                     del report[k]
                 report.get("host_load", {}).get("load1", {}).pop("stock", None)
+                report.get("gpu_state", {}).pop("stock", None)
                 routes.pop("stock", None)  # no stock arm ran: nothing to hold the others to
                 report["stock_outcome"] = "failed_load"
                 report["stock_error"] = f"{type(e).__name__}: {e}"
@@ -1385,7 +1404,7 @@ def run_arms(model_id: str, revision: str | None, prompt: str, run_stock: bool =
             # plainly whether its weights/resident/bpw figures include the
             # tower rather than leaving a reader to infer it.
             report["vision_tower_included"] = tower_included(model, snap)
-        load0 = load1()
+        load0, gpu0 = load1(), gpu_state(uuid)
         ran = {}
         _, s_comp = timed_decode(model, ids, step=decode_step(model), ran=ran)
         report["compressed_decode_step"] = ran.get("step", "eager")
@@ -1398,6 +1417,7 @@ def run_arms(model_id: str, revision: str | None, prompt: str, run_stock: bool =
         report["compressed_ttft_s"] = _median(s_comp_ttft, 4)
         report["compressed_ttft_samples"] = s_comp_ttft
         record_host_load(report, "compressed", load0)
+        record_gpu_state(report, "compressed", gpu0, uuid)
         if spec:
             _speculate(spec_results, model, "compressed", model_id, tok, snap, pack_dir)
         model = None
@@ -1434,11 +1454,12 @@ def run_arms(model_id: str, revision: str | None, prompt: str, run_stock: bool =
                 # the twin's bandwidth bound: read_gb_s / twin_decode_read_gb
                 report["twin_bytes_per_token"] = decode_read_bytes(model, tower_paths(model, snap))
             free_all()
-            load0 = load1()
+            load0, gpu0 = load1(), gpu_state(uuid)
             ran = {}
             _, s_twin = timed_decode(model, ids, step=decode_step(model), ran=ran)
             report["twin_decode_step"] = ran.get("step", "eager")
             record_host_load(report, "twin", load0)
+            record_gpu_state(report, "twin", gpu0, uuid)
             report["twin_decode_tok_s"] = _median(s_twin)
             report["twin_decode_samples"] = s_twin
             report["twin_outcome"] = "measured"
@@ -1468,24 +1489,8 @@ def run_arms(model_id: str, revision: str | None, prompt: str, run_stock: bool =
 # ---------------- the speculation pass (spec_pass.py: what it is and why) ----
 
 
-class _spec_env:
-    """DRINKME_SPEC set to `mode` for the pass, the caller's value (or its
-    absence) back afterwards: `drinkme serve --spec` writes the same
-    variable, and the head load (ngram.wants_head) and the engine's first
-    request (mtp.spec_plan) both read it."""
-
-    def __init__(self, mode: str):
-        self.mode = mode
-
-    def __enter__(self):
-        self.before = os.environ.get("DRINKME_SPEC")
-        os.environ["DRINKME_SPEC"] = self.mode
-
-    def __exit__(self, *exc):
-        if self.before is None:
-            os.environ.pop("DRINKME_SPEC", None)
-        else:
-            os.environ["DRINKME_SPEC"] = self.before
+# DRINKME_SPEC for the pass (spec_pass.spec_mode, shared with the mlx lane's arms)
+from .spec_pass import spec_mode as _spec_env  # noqa: E402
 
 
 def _diet_in_memory(head, device: str) -> int:
@@ -1585,7 +1590,11 @@ def time_speculation(model, arm: str, model_id: str, tok, snap: str,
                                   ctx=engines._ctx(model.config, None),
                                   template_kwargs={"enable_thinking": False},
                                   mtp_head=head, prefix_slots=0,
-                                  gen_defaults=gen_config.load(model, snap))
+                                  gen_defaults=gen_config.load(model, snap),
+                                  # records use the default config, so never
+                                  # the suffix cache, whatever the
+                                  # environment says (serving/suffix_cache.py)
+                                  suffix_reuse=False)
         print(f"  {arm} arm: speculation pass ({spec_pass.MODE}, ctx {engine.ctx}): "
               f"{len(spec_pass.BENCH_PROMPTS)} prompts x {reps} timed reps"
               f"{' after one untimed' if WARMUP_REP else ''}, {spec_pass.TOKENS} tokens each",

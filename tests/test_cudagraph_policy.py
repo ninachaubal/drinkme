@@ -275,9 +275,11 @@ def test_a_cache_the_step_cannot_take_is_refused_by_name():
         cudagraph.mask_mapping(sliding, "m")
 
 
-def test_a_failed_capture_decodes_eager_once_said_and_leaves_the_cache(said, capsys):
-    """On this CPU the capture itself fails (no CUDA stream): decode_step
-    says so once, remembers it on the cache, and the cache is as it was."""
+def test_a_cache_off_the_device_decodes_eager_once_said_and_leaves_the_cache(said, capsys):
+    """A cache in host memory is never captured, whether or not a GPU is
+    visible (with one, the capture of a CPU forward succeeds and records no
+    kernel): decode_step says so once, remembers it on the cache, and the
+    cache is as it was."""
     model = toy_qwen3()
     ids = torch.randint(0, 128, (1, 9), generator=torch.Generator().manual_seed(5))
     with torch.inference_mode():
@@ -287,8 +289,28 @@ def test_a_failed_capture_decodes_eager_once_said_and_leaves_the_cache(said, cap
         cache2, _ = prefilled(model, ids)
         assert cudagraph.decode_step(model, cache2) is None
     err = capsys.readouterr().err
-    assert err.count("decode step: CUDA graph capture failed") == 1 and "decoding eager" in err
+    assert err.count("decode step: eager for this cache (a cache on cpu, not a CUDA device)") == 1
     assert [layer.live for layer in cache.layers] == [int(layer.cumulative_length) for layer in cache.layers] == [9, 9]
+
+
+def test_a_failed_capture_decodes_eager_once_said(said, monkeypatch, capsys):
+    """A capture that raises: decode_step says so once, with the error,
+    and remembers it on the cache."""
+    def boom(self, shared=None):
+        raise RuntimeError("operation not permitted when stream is capturing")
+
+    monkeypatch.setattr(cudagraph.StaticStep, "capture", boom)
+    model = toy_qwen3()
+    ids = torch.randint(0, 128, (1, 9), generator=torch.Generator().manual_seed(5))
+    with torch.inference_mode():
+        cache, _ = prefilled(model, ids)
+        assert cudagraph.decode_step(model, cache) is None
+        assert cudagraph.decode_step(model, cache) is None
+        cache2, _ = prefilled(model, ids)
+        assert cudagraph.decode_step(model, cache2) is None
+    err = capsys.readouterr().err
+    assert err.count("decode step: CUDA graph capture failed (RuntimeError: operation not permitted") == 1
+    assert "decoding eager" in err
 
 
 def test_the_engine_serves_eager_when_capture_fails(said, monkeypatch, capsys):

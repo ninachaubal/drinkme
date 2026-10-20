@@ -51,6 +51,7 @@ and [clients](clients.md) for base URLs, keys, and client recipes.
 | `--auth TOKEN` | none | require `Authorization: Bearer TOKEN` on `/v1/*`; `/health` stays open |
 | `--prefix-slots N` | 1 | whole prefix-cache states retained in accelerator memory; `0` turns the prefix cache off (a per-request cache); counts that exceed the budget are rejected at load with a memory estimate |
 | `--ctx-checkpoints N` | 32 | context checkpoints kept per prefix slot (llama.cpp's flag): a prompt that parts from a slot is served up to their shared prefix; `0` keeps the extends-only rule ([context checkpoints](serve-prefix-slots.md#context-checkpoints)) |
+| `--suffix-cache` | off | when a prompt parts from a slot holding the same conversation, reuse the keys and values of the stretches of it that survive after the edit, moved to their new positions, and prefill only the edit and the new turn. The trade-off: outputs can differ from a full re-prefill. For agents that edit their context. Refused on `mlx` ([suffix cache reuse](serve.md#suffix-cache-reuse)) |
 | `--spec MODE` | auto | speculative proposer: `off`, `mtp` (the checkpoint's head), `ngram` (prompt lookup, no weights), `ngram+mtp` (chained), `auto` (mtp if the checkpoint has a head, else ngram) |
 | `--advertised-ctx N` | real ctx | report a smaller window on `/v1/messages` so Claude Code's auto-compact fires before the real one is exhausted; input-token usage is scaled; engine accounting is unchanged |
 | `--served-model-name NAME...` | none | extra ids this server also answers to, listed on `/v1/models`; a menu name given to `--model` is added automatically |
@@ -62,7 +63,12 @@ and [clients](clients.md) for base URLs, keys, and client recipes.
 | `--media-path DIR` | unset | serve `file://` image and video paths relative to this existing directory; absolute paths, `..`, and symlinks that resolve outside it are refused. Unset, `file://` is refused. A directory that does not exist is a usage error |
 
 Equivalent environment variables: `DRINKME_CTX`, `DRINKME_ROPE_SCALING`, `DRINKME_AUTH_TOKEN`,
-`DRINKME_PREFIX_SLOTS`, `DRINKME_SPEC`, `DRINKME_ADVERTISED_CTX`,
+`DRINKME_PREFIX_SLOTS`, `DRINKME_SUFFIX_CACHE` (`1` for `--suffix-cache`; anything
+but `1`/`0` warns and stays off), `DRINKME_SUFFIX_CACHE_PASS_TOKENS` (the price of
+a prefill forward in prompt tokens, default 256; [when it is used](serve.md#when-it-is-used)),
+`DRINKME_SUFFIX_CACHE_LINEAR` (`carry`, the default, or `snapshot`: how a hybrid's
+linear-attention layers take an edit; [hybrid models](serve.md#hybrid-models)),
+`DRINKME_SPEC`, `DRINKME_ADVERTISED_CTX`,
 `DRINKME_SERVED_MODEL_NAMES` (space- or comma-separated), `DRINKME_SLEEP_ON_IDLE_S`,
 `DRINKME_IMAGE_MAX_PIXELS`, `DRINKME_TOWER_CACHE_GIB`, `DRINKME_IMAGE_URLS` (`0`
 for `--no-image-urls`), `DRINKME_MEDIA_PATH`. An unparseable
@@ -210,7 +216,7 @@ Serving:
 
 | variable | default | what it does |
 |---|---|---|
-| `DRINKME_MTP_DEPTH` | unset | `k` = pin the MTP draft depth (and load the head even where the fit check would skip it); unset = 4 when the checkpoint has a head. It is not an off switch: `--spec off` / `DRINKME_SPEC=off` is |
+| `DRINKME_MTP_DEPTH` | unset | `k` = pin the MTP draft depth (and load the head even where the fit check would skip it); unset = 4 when the checkpoint has a head (2 on the mlx runtime, `engine_mlx.MTP_DEPTH`). It is not an off switch: `--spec off` / `DRINKME_SPEC=off` is |
 | `DRINKME_MTP_DIET` | on | serve the MTP head from its reduced sub-pack (~0.6 GiB); `0` serves the raw ~0.75 GiB head |
 | `DRINKME_NGRAM_TOKENS` / `_MAX` / `_MIN` | 5 / 4 / 3 | n-gram proposer settings, named after vLLM's ([serve-speculation.md](serve-speculation.md)) |
 | `DRINKME_PREFILL_CHUNK` | 4096 | tokens per prefill forward pass, which bounds how long one GPU kernel runs ([serve.md](serve.md#chunked-prefill)); `0` = the whole prompt in one pass |
@@ -258,8 +264,8 @@ BF16 codec settings (default compression profile: sip; default schedule: device 
 | variable | what it does |
 |---|---|
 | `DRINKME_COMPRESSION_PROFILE` | the compression profile `pack` uses when neither `--sip` nor `--gulp` is given (`sip` unset); a flag wins over it |
-| `DRINKME_RADIX_SCHEDULE` | `table` (default: this box class's rows) / `table=gfx1151` / `table=gfx1102` / `table=cuda` (another box class's) / `spike` / an explicit `tiles=…,warps=…` launch config / a per-class JSON object or `@file` for the decode kernels ([pack-format.md](pack-format.md#the-launch-schedule)) — an A/B instrument, never set in production |
-| `DRINKME_RADIX_DECODER` | unset (default: the lean sip decoder on CUDA for sip's whole-block rows, a lean gulp decoder for gulp's whole-block rows (`_decode_gulp_lean` on ROCm, `_decode_gulp_lean_cuda` on CUDA), the scheduled decoder otherwise) / `scheduled` / `lean` for the radix kernels' block decoder; the decoded bits are the same ([pack-format.md](pack-format.md#the-launch-schedule)) — an A/B instrument, never set in production |
+| `DRINKME_RADIX_SCHEDULE` | `table` (default: this box class's rows) / `table=gfx1151` / `table=gfx1102` / `table=cuda` (another box class's) / `spike` / an explicit `tiles=…,warps=…[,mc_tiles=…,mc_warps=…,mc_scalar=0\|1]` launch config / a per-class JSON object or `@file` for the decode kernels ([pack-format.md](pack-format.md#the-launch-schedule)) — an A/B instrument, never set in production |
+| `DRINKME_RADIX_DECODER` | unset (default: the lean sip decoder for sip's whole-block rows on CUDA and ROCm, a lean gulp decoder for gulp's whole-block rows (`_decode_gulp_lean` on ROCm, `_decode_gulp_lean_cuda` on CUDA), and on CUDA both lean decoders on ragged rows whose width is a multiple of 8; the scheduled decoder otherwise) / `scheduled` / `lean` (a lean decoder on every whole-block or 8-aligned row, either build) for the radix kernels' block decoder; the decoded bits are the same ([pack-format.md](pack-format.md#the-launch-schedule)) — an A/B instrument, never set in production |
 | `DRINKME_TWIN_SCHEDULE` | the bench's twin arm's launch rows: `twin` (default: the box class's twin rows where it has them, [pack-format.md](pack-format.md#the-launch-schedule)) or `served` (the compressed tensor's row, the order-matched-at-the-served-row twin) — an A/B instrument |
 | `DRINKME_RADIX_ENCODER` | `native` (the default; requires a C++ compiler on PATH — [install lines](../README.md)) or `numpy` (opt-in only, much slower — hours for an 8B model, and prints a line saying so). With no compiler (or one that fails to build the encoder) and no explicit `numpy`, packing refuses (exit 4) rather than silently falling back; `drinkme check` reports the same condition and exits 4 too. Both encoders write the same bytes |
 
@@ -268,6 +274,9 @@ Instrument-only variables (`DRINKME_REFERENCE`, `DRINKME_HOTLOOP_OFF`,
 `DRINKME_AB_PACK`, `DRINKME_PREFILL_DENSE_MIN`, `DRINKME_MTP_DRAFT_VOCAB`, ...)
 are developer-only controls, described in [../bench/README.md](../bench/README.md).
 `DRINKME_MTP_DRAFT_VOCAB` has MTP drafts argmax over a subset of the
-vocabulary; it acts only where the head's vocabulary projection is an
-uncompressed Linear (`--stock`, or a tied `lm_head`). A packed `lm_head` has no
-row-subset kernel, so there it keeps the full vocabulary and says so on stderr.
+vocabulary. It acts on an uncompressed vocabulary projection (`--stock`, or a
+tied `lm_head`), whose subset rows it copies, and on a radix-packed `lm_head`
+on a GPU, whose subset rows the draft reads in place; a raw-fallback head and
+the CPU route keep the full vocabulary and say so on stderr
+([speculation](serve-speculation.md#reduced-draft-vocabulary) has the
+27B's measurements).

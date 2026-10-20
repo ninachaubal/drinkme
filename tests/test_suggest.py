@@ -558,9 +558,11 @@ PICKS = [
      'Qwen3-14B', 'Qwen3-14B', 'Qwen3-14B'),
     # Changed: serve_pick with the gate open was Qwen3.8-27B, as on the
     # 48 GiB card (gemma-4-31B-it's 45.85 GB estimate now fits 51.54 GB).
+    # The no-arg pick is Qwen3.8-27B since the mlx runtime offers the
+    # Qwen3.5 / Qwen3.8 family (runtimes.MLX_NOT_OFFERED emptied 2026-10-16).
     ('Mac 64 GB', 51.54, 68.72, 'unified', 'mlx',
      ('Qwen3-14B', 'Qwen3.8-27B', None), ('Qwen3-14B', (), 'Qwen3.8-27B', None),
-     'Qwen3.8-27B', 'gemma-4-31B-it', 'Qwen3-14B'),
+     'Qwen3.8-27B', 'gemma-4-31B-it', 'Qwen3.8-27B'),
     ('Mac 96 GB', 77.31, 103.08, 'unified', 'mlx',
      ('Qwen3-32B', None, None), ('Qwen3-32B', ('gemma-4-31B-it',), None, None),
      'Qwen3-32B', 'Qwen3-32B', 'Qwen3-32B'),
@@ -570,9 +572,10 @@ PICKS = [
     ('Mac 192 GB', 154.62, 206.16, 'unified', 'mlx',
      ('Qwen3-32B', 'Qwen2.5-72B', None), ('Qwen3-32B', ('gemma-4-31B-it',), 'Qwen2.5-72B', None),
      'Qwen2.5-72B', 'Qwen2.5-72B', 'Qwen3-32B'),
+    # Changed: the no-arg pick, as on the Mac 64 GB row above.
     ("Mac 64 GB (tests' 48 budget)", 48.0, 64.0, 'unified', 'mlx',
      ('Qwen3-14B', 'Qwen3.8-27B', None), ('Qwen3-14B', (), 'Qwen3.8-27B', None),
-     'Qwen3.8-27B', 'Qwen3.8-27B', 'Qwen3-14B'),
+     'Qwen3.8-27B', 'Qwen3.8-27B', 'Qwen3.8-27B'),
     ('Strix Halo 128 GiB (GTT 124 GiB)', 133.14, 137.44, 'unified', 'torch',
      ('Qwen3-32B', 'Qwen2.5-72B', None), ('Qwen3-32B', ('gemma-4-31B-it',), 'Qwen2.5-72B', None),
      'Qwen2.5-72B', 'Qwen2.5-72B', 'Qwen2.5-72B'),

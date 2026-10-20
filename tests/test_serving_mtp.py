@@ -22,14 +22,15 @@ weights, so it is forced with an oracle draft instead: same machinery, both
 extremes, deterministically.
 
 CPU CAVEAT, load-bearing: gated-DeltaNet PREFILL goes through
-`torch_chunk_gated_delta_rule`, which resolves to fla's triton kernel and dies
-on a CPU tensor. The pure-torch reference is still there as `__wrapped__`, and
-these tests swap it in. DECODE does not need the swap — transformers looks up
-`fla.ops.gated_delta_rule.recurrent_gated_delta_rule`, fla only exports
-`fused_recurrent_gated_delta_rule`, so the name as transformers ships it is
-the torch loop; the engine loaders rebind it to fla's fused kernel on an
-accelerator (serving/deltanet.py), and these tests
-build their engines directly, so here it stays torch. That is why the
+`torch_chunk_gated_delta_rule` and DECODE through
+`torch_recurrent_gated_delta_rule`, and transformers' hub decorator binds both
+to fla's triton kernels at import (`chunk_gated_delta_rule`, and since
+transformers 5.16 `fused_recurrent_gated_delta_rule`), which die on a CPU
+tensor. The pure-torch references are still there as `__wrapped__`, and these
+tests swap both in. The engine loaders bind the decode rule themselves
+(serving/deltanet.py: the torch reference on the CPU, fla's fused kernel on an
+accelerator once it passes its probe); these tests build their engines
+directly, so the swap is what keeps decode on torch here. That is why the
 per-position replay in serving/mtp.py is testable here at all.
 """
 
@@ -74,25 +75,30 @@ def _cfg():
         tie_word_embeddings=False, eos_token_id=None, pad_token_id=None)
 
 
+DELTA_RULES = ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule")
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _torch_chunk_on_cpu():
-    """Module docstring: fla's chunk kernel is triton-only. Assert we really
-    got the pure-torch reference — if a transformers bump changes the
-    decorator shape, this fails here instead of somewhere baffling."""
+    """Module docstring: fla's chunk and fused recurrent kernels are
+    triton-only. Assert we really got the pure-torch references — if a
+    transformers bump changes the decorator shape, this fails here instead
+    of somewhere baffling."""
     from transformers.models.qwen3_5 import modeling_qwen3_5 as mod
 
     # Two venv-dependent shapes exist for the same substance: the kernels-hub
     # decorator wraps the torch reference (worktree venv, __wrapped__ present)
     # or the name IS already the bare reference (main venv, no wrapper).
     # Assert the INTENT — we run the torch reference — not the wrapping.
-    fn = mod.torch_chunk_gated_delta_rule
-    ref = getattr(fn, "__wrapped__", fn)
-    assert ref.__name__ == "torch_chunk_gated_delta_rule"
-    assert ref.__module__.endswith("modeling_qwen3_5")
-    kernelized = mod.torch_chunk_gated_delta_rule
-    mod.torch_chunk_gated_delta_rule = ref
+    kernelized = {name: getattr(mod, name) for name in DELTA_RULES}
+    for name, fn in kernelized.items():
+        ref = getattr(fn, "__wrapped__", fn)
+        assert ref.__name__ == name
+        assert ref.__module__.endswith("modeling_qwen3_5")
+        setattr(mod, name, ref)
     yield
-    mod.torch_chunk_gated_delta_rule = kernelized
+    for name, fn in kernelized.items():
+        setattr(mod, name, fn)
 
 
 def _fill_random(module, seed: int, scale: float = 0.08):

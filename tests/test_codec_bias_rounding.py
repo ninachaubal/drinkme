@@ -132,16 +132,22 @@ def test_the_order_matched_twin_matches_stock(way, rows):
 
 @gpu_gate
 @pytest.mark.parametrize("way", ("sip", "raw"))
-def test_a_biased_draft_subset_is_the_full_head_since_no_codec_has_the_kernel(way):
-    """The reduced-vocab draft projection over a packed head: the registry
-    says no tensor kind has a row-subset kernel, so make_projection hands
-    back (None, why) and the draft keeps the full head — whose biased rows
-    are stock's."""
+def test_a_biased_draft_subset_rounds_once_and_is_the_full_heads_rows(way):
+    """The reduced-vocab draft projection over a packed head. A radix head
+    gets the row-subset kernel (SubsetRadix: the bias gathered in subset
+    order, added in fp32, one rounding), whose rows are the full head's
+    bit for bit and so stock's; the raw fallback has no row-subset kernel,
+    make_projection hands back (None, why) and the draft keeps the full
+    head, whose biased rows are stock's."""
     w, b = _cancellation()
     m = _module(way, w, b)
     proj, note = make_projection(m, torch.tensor([0, 2], dtype=torch.long))
-    assert proj is None and "no triton kernel" in note, note
     x = _rows(1)
+    if way == "raw":
+        assert proj is None and "no triton kernel" in note, note
+    else:
+        assert proj is not None, note
+        assert torch.equal(proj(x), m(x)[:, [0, 2]])
     assert torch.equal(m(x)[:, [0, 2]], _stock(x, w, b)[:, [0, 2]])
 
 

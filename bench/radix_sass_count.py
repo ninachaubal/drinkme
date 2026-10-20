@@ -129,7 +129,7 @@ def _compile_job(job: tuple) -> dict:
         sig = {"out": "*fp32", "x": f"*{xdt}", "data": "*u32", "offsets": "*u32",
                "palette": "*u32", "schedule": "*u16", "scale": "*u32"}
         const = dict(C=C, M=MANT, E=EXP, WIDTHS=widths, B=BLOCK, DECODER=decoder, TILES=tiles, SPLITS=splits,
-                     MC=mc, RAW=False)
+                     MC=mc, RAW=False, SCALAR=False)
     attrs = {(i,): [["tt.divisibility", 16]] for i in range(len(sig))}
     for k in const:
         sig[k] = "constexpr"

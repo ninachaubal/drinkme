@@ -685,6 +685,24 @@ def test_the_host_load_rides_in_raw_and_the_summary(monkeypatch, capsys):
     assert "-> 1.500x over stock, 1.250x over the twin" in out  # compressed / stock first
 
 
+def test_the_host_cpu_and_gpu_clocks_ride_in_raw_and_the_summary(monkeypatch, capsys):
+    """raw.host_cpu and raw.gpu_state (probe.host_cpu / gpu_state) are kept as
+    run_arms wrote them and the summary names the host CPU and each arm's SM
+    clock: an eager arm on an HBM card is host-bound, so they say which host
+    and which clocks a ratio was measured on."""
+    raw = _fake_raw()
+    raw["host_cpu"] = {"vendor": "AuthenticAMD", "family": 25, "model": 1, "stepping": 1, "model_name": "unknown",
+                       "cpu_count": 21}
+    raw["gpu_state"] = {"stock": [{"clocks.sm": 1410}, {"clocks.sm": 1410, "power.draw": 250.5,
+                                                         "clocks_event_reasons.active": 0}]}
+    monkeypatch.setattr("test_bench_record_shape._fake_raw", lambda: raw)
+    r = _build_record(monkeypatch)
+    assert r["raw"]["host_cpu"] == raw["host_cpu"] and r["raw"]["gpu_state"] == raw["gpu_state"]
+    out = capsys.readouterr().out
+    assert "AuthenticAMD family 25 model 1 stepping 1 ('unknown'), 21 CPUs" in out
+    assert "GPU after each arm's timed passes: stock 1410 MHz 250.5 W" in out
+
+
 def test_a_busy_host_is_warned_about_never_refused(monkeypatch, capsys):
     raw = _fake_raw()
     raw["host_load"] = {"cpu_count": 32, "load1": {"stock": [2.0, 2.1], "compressed": [5.6, 8.2],

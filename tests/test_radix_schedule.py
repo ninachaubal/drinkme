@@ -63,8 +63,9 @@ def test_the_table_is_box_class_x_family_x_class():
     """Every box class — the two AMD gfx targets with their own rows and
     cuda — carries both families over every class, every row a valid
     launch; the gfx1151 and cuda sip rows are whole-row at one and four warps,
-    their scheduled rows one block at one warp, mc t1/w1 (the gfx1102 rows
-    are pinned by their own test below)."""
+    their scheduled rows one block at one warp; mc is t1/w1 with vector
+    accumulators except gfx1151 sip's, the whole row at one warp with
+    scalar ones (the gfx1102 rows are pinned by their own test below)."""
     assert set(rs.TABLES) == set(rs.BOX_CLASSES) == {"gfx1151", "gfx1102", "cuda"}
     assert set(rs.BACKEND_FAMILIES) == {"rocm", "cuda"}
     for box, table in rs.TABLES.items():
@@ -76,7 +77,10 @@ def test_the_table_is_box_class_x_family_x_class():
                 rs._validate(row)
                 if box == "gfx1102":
                     continue
-                assert (row["mc_tiles"], row["mc_warps"]) == (1, 1)
+                if (box, fam) == ("gfx1151", "sip"):
+                    assert (row["mc_tiles"], row["mc_warps"], row["mc_scalar"]) == (0, 1, True)
+                else:
+                    assert (row["mc_tiles"], row["mc_warps"], row["mc_scalar"]) == (1, 1, False)
                 if fam == "sip":
                     assert row["gemv_tiles"] == 0
                     assert row["gemv_warps"] == (1 if box == "gfx1151" else 4)
@@ -87,16 +91,18 @@ def test_the_table_is_box_class_x_family_x_class():
 def test_gfx1151_sip_is_the_row_program_and_scheduled_is_one_block(gfx1151):
     """The gfx1151 rotation sweep: the whole-row program at one warp wins every class
     for sip and loses 1.3-2.3x for the profiles that carry the schedule
-    header; the mc arm is one block per program at one warp for both."""
+    header; the mc arm is the whole row at one warp with scalar
+    accumulators for sip (the Qwen3.8-27B kernel arms) and one block per
+    program at one warp for the scheduled family."""
     for R, C in QWEN3_8B:
         sip = rs.select(R, C, 1024, (3, 8))
         assert (sip.family, sip.box_class, sip.source) == ("sip", "gfx1151", "table")
-        assert (sip.gemv_tiles, sip.gemv_warps, sip.mc_tiles, sip.mc_warps) == (0, 1, 1, 1)
+        assert (sip.gemv_tiles, sip.gemv_warps, sip.mc_tiles, sip.mc_warps, sip.mc_scalar) == (0, 1, 0, 1, True)
         for widths in ((2, 3, 8), (2, 2, 4, 8)):
             sch = rs.select(R, C, 1024, widths)
             assert (sch.family, sch.box_class, sch.source) == ("scheduled", "gfx1151", "table")
-            assert (sch.gemv_tiles, sch.gemv_warps, sch.mc_tiles, sch.mc_warps) == (1, 1, 1, 1)
-    assert sip.describe() == "gemv row/w1 mc 1/w1"
+            assert (sch.gemv_tiles, sch.gemv_warps, sch.mc_tiles, sch.mc_warps, sch.mc_scalar) == (1, 1, 1, 1, False)
+    assert sip.describe() == "gemv row/w1 mc row/w1 scalar"
     assert sch.describe() == "gemv 1/w1 mc 1/w1"
 
 
@@ -133,7 +139,8 @@ def test_gfx1102_is_its_own_box_class(gfx1102):
     assert rs.select(4096, 4096).describe() == "gemv 1/w1 mc 1/w1"
     assert rs.select(1024, 4096).describe() == "gemv row/w2 mc 1/w1"
     assert rs.select(4096, 4096, 1024, (2, 2, 4, 8)).describe() == "gemv 1/w2 mc 1/w1"
-    assert rs.TABLES["gfx1102"]["sip"]["narrow"] == dict(gemv_tiles=0, gemv_warps=2, mc_tiles=1, mc_warps=1)
+    assert rs.TABLES["gfx1102"]["sip"]["narrow"] == dict(gemv_tiles=0, gemv_warps=2, mc_tiles=1, mc_warps=1,
+                                                         mc_scalar=False)
 
 
 @pytest.mark.parametrize("build", ["rocm", "cuda"])
@@ -240,6 +247,21 @@ def test_explicit_override_parses_row_and_partial_keys(gfx1151, monkeypatch):
     assert (l.gemv_tiles, l.gemv_warps, l.mc_tiles, l.mc_warps) == (2, 4, 1, 2)
 
 
+def test_mc_scalar_overrides_and_is_validated(gfx1151):
+    l = rs.select(4096, 4096, 1024, (2, 2, 4, 8), override="mc_tiles=row,mc_scalar=1")
+    assert (l.mc_tiles, l.mc_warps, l.mc_scalar) == (0, 1, True)
+    assert l.describe() == "gemv 1/w1 mc row/w1 scalar"
+    l = rs.select(4096, 4096, 1024, (3, 8), override="mc_tiles=1,mc_scalar=false")
+    assert (l.mc_tiles, l.mc_scalar) == (1, False) and l.describe() == "gemv row/w1 mc 1/w1"
+    with pytest.raises(ValueError, match="mc_scalar is 0 or 1"):
+        rs.select(4096, 4096, override="mc_scalar=yes")
+    with pytest.raises(ValueError, match="mc_scalar must be a bool"):
+        rs._validate({**rs.SPIKE, "mc_scalar": 1})
+    # the twin's mc fields are the compressed tensor's, the accumulator included
+    t = rs.select_twin(4096, 4096, 1024, (3, 8))
+    assert (t.mc_tiles, t.mc_warps, t.mc_scalar) == (0, 1, True)
+
+
 def test_override_is_validated_by_name(gfx1151):
     with pytest.raises(ValueError, match="unknown key"):
         rs.select(4096, 4096, override="blocks=2")
@@ -250,11 +272,14 @@ def test_override_is_validated_by_name(gfx1151):
 
 
 def test_per_class_inline_json(gfx1151):
-    spec = json.dumps({"head": {"gemv_tiles": 2, "gemv_warps": 2}, "square": {"gemv_warps": 4, "mc_warps": 2}})
+    spec = json.dumps({"head": {"gemv_tiles": 2, "gemv_warps": 2},
+                       "square": {"gemv_warps": 4, "mc_warps": 2, "mc_tiles": 1, "mc_scalar": False}})
     head = rs.select(151936, 4096, override=spec)
-    assert (head.gemv_tiles, head.gemv_warps, head.mc_tiles, head.mc_warps, head.source) == (2, 2, 1, 1, "env")
+    assert (head.gemv_tiles, head.gemv_warps, head.mc_tiles, head.mc_warps, head.mc_scalar, head.source) == \
+        (2, 2, 0, 1, True, "env")
     square = rs.select(4096, 4096, override=spec)
-    assert (square.gemv_tiles, square.gemv_warps, square.mc_tiles, square.mc_warps) == (0, 4, 1, 2)
+    assert (square.gemv_tiles, square.gemv_warps, square.mc_tiles, square.mc_warps, square.mc_scalar) == \
+        (0, 4, 1, 2, False)
     # an unnamed class falls back to the table's row
     wide = rs.select(12288, 4096, override=spec)
     assert (wide.gemv_tiles, wide.gemv_warps) == (0, 1)

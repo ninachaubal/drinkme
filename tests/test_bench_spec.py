@@ -396,12 +396,47 @@ def test_a_stock_arm_that_was_not_measured_publishes_no_stock_spec_metric(monkey
     assert names == [n for n in NAMES if n.startswith("compressed_")]
 
 
-def test_metal_records_carry_none_and_say_the_runtime_does_not_speculate(monkeypatch):
-    from tests.test_bench_record_shape import _build_record_mlx
+def _record_mlx(monkeypatch, spec, **run_kw):
+    """tests.test_bench_record_shape._build_record_mlx with the arms' raw
+    carrying `spec` and the run_arms kwargs kept."""
+    import sys
+    import types
 
-    r = _build_record_mlx(monkeypatch)
+    from drinkme import arms_mlx
+    from tests.test_bench_record_shape import _fake_hw, _fake_raw_mlx, _fake_suggestion
+
+    fake_mx = types.SimpleNamespace(__version__="0.32.2")
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setattr(bench, "detect", _fake_hw)
+    monkeypatch.setattr(bench, "suggest", lambda *a, **k: _fake_suggestion())
+    seen = {}
+
+    def run_arms(*a, **k):
+        seen.update(k)
+        raw = _fake_raw_mlx()
+        raw["spec"] = spec
+        return raw
+
+    monkeypatch.setattr(arms_mlx, "run_arms", run_arms)
+    return bench.run(no_gemma=True, runtime="mlx", **run_kw), seen
+
+
+def test_metal_records_carry_the_pass_in_raw_and_publish_no_spec_metric(monkeypatch, capsys):
+    """The mlx lane times the pass too (arms_mlx.time_speculation: the
+    hybrid family's MTP head): bench hands run_arms --no-spec's answer,
+    keeps what it timed in raw.spec and prints the summary lines, and the
+    record publishes no <arm>_spec_* metric — the lexicon names none for
+    the mlx runtime (spec_pass.py's docstring)."""
+    r, seen = _record_mlx(monkeypatch, _full_spec())
+    assert seen["spec"] is True
+    assert r["raw"]["spec"] == _full_spec()
     assert not [m for m in r["metrics"] if "_spec_" in m["name"]]
-    assert r["raw"]["spec"] == {"skipped": "runtime does not speculate"}
+    assert "compressed speculation (mtp):" in capsys.readouterr().out
+    r, seen = _record_mlx(monkeypatch, {"skipped": spec_pass.SKIP_FLAG}, no_spec=True)
+    assert seen["spec"] is False and r["raw"]["spec"] == {"skipped": spec_pass.SKIP_FLAG}
+    r, _ = _record_mlx(monkeypatch, {"skipped": spec_pass.SKIP_NO_HEAD})
+    assert r["raw"]["spec"] == {"skipped": spec_pass.SKIP_NO_HEAD}
 
 
 def test_the_record_validates_against_the_shipped_lexicon(monkeypatch):

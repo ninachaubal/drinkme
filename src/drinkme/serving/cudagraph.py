@@ -349,6 +349,11 @@ class StaticStep:
         cache's row buffer (module docstring, MEMORY); False is the
         per-graph private pool and fresh side stream."""
         shared = SHARED if shared is None else shared
+        if self.counter.device.type != "cuda":
+            # with a GPU visible, a capture over a host cache succeeds: the
+            # graph records no kernel, and each replay would hand back the
+            # capture run's outputs
+            raise Unsupported(f"a cache on {self.counter.device}, not a CUDA device")
         pool = stream = None
         if shared:
             pool, stream = pool_for(self.cache), capture_stream(self.counter.device)

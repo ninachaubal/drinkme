@@ -1,7 +1,7 @@
 # drinkme — the bottle labeled DRINK ME: smaller, every segment still there, lossless.
 [project]
 name = "drinkme"
-version = "1.1.2"
+version = "1.2.0"
 description = "Lossless weight compression that makes local inference faster"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -10,8 +10,14 @@ license-files = ["LICENSE"]
 authors = [{ name = "Nina Chaubal" }]
 dependencies = [
     "numpy>=1.26",
-    "transformers>=5.15.1,<5.16",
-    "huggingface-hub>=0.34",
+    # 5.19: qwen4_exp (the Qwen4 preview architecture) first shipped in 5.16.0;
+    # 5.19 carries its final layer-type label. huggingface-hub's floor is
+    # transformers 5.19.0's own requirement; the <2 cap keeps the hub API
+    # drinkme calls on 1.x (2.x replaces httpx with httpx2: a migration of
+    # its own). tokenizers (never imported here) takes its floor from
+    # transformers' metadata.
+    "transformers>=5.19.0,<5.20",
+    "huggingface-hub>=1.31,<2",
     # DeltaNet fast path for hybrid models (Qwen3.5/3.8 lineage): pure-python
     # wheel (py3-none-any, MIT), kernels are Triton JIT — works on CUDA and
     # ROCm alike, safe in base deps (fla-core requires only einops; torch

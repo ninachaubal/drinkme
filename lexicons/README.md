@@ -14,7 +14,7 @@ joining separate device records.
 | `environment` | `deviceClass` (the normalized device name), memory capacity/kind, raw CPU/GPU identity, OS, `platform` (the compute platform: `cuda`, `rocm`, `metal`), and `engine` — the runtime and the kernels every arm ran, in one grammar (below) |
 | `metrics[]` | Named values, units, and samples |
 | `stock` | The stock arm's `outcome` (`measured`, `skipped_predicted_nonfit` or `failed_load`), with the `budgetBytes` a skip was judged against or the `error` a failed load raised |
-| `raw` | Benchmark diagnostics (samples, bandwidth bytes, bytes per token, pack counts, twin arm, `device_source`, the detector's working notes as `detector`, the per-arm kernel routing as `<arm>_routing`, the host's 1-minute load around each arm's timing and its CPU count as `host_load`, the speculation pass's settings, prompts and per-arm samples as `spec` (or why it did not run), `unpublishable` on a local record); excluded from aggregation |
+| `raw` | Benchmark diagnostics (samples, bandwidth bytes, bytes per token, pack counts, twin arm, `device_source`, the detector's working notes as `detector`, the per-arm kernel routing as `<arm>_routing`, the host's 1-minute load around each arm's timing and its CPU count as `host_load`, the host CPU's identity as `host_cpu`, the GPU's clocks, power and clock-event reasons around each arm's timing as `gpu_state` (NVIDIA), the speculation pass's settings, prompts and per-arm samples as `spec` (or why it did not run), `unpublishable` on a local record); excluded from aggregation |
 | `createdAt`, `version` | Timestamp and drinkme version |
 
 The canonical metrics are `stock_decode_tok_s`, `compressed_decode_tok_s`,

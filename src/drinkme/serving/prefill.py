@@ -125,7 +125,8 @@ def decoder(model):
 
 
 def run(model, ids: list[int], start: int, cache, device, chunk: int, *,
-        hidden: bool = False, on_hidden=None, image=None, stops=(), at_stop=None):
+        hidden: bool = False, on_hidden=None, image=None, stops=(), at_stop=None,
+        end: int | None = None):
     """Prefill ids[start:] into `cache`; return the last position's logits
     row [V]. With hidden=True (MTP) the trunk's hidden states of every span
     go to `on_hidden(h [1, t, H], a, b)` — the last span's too — and the
@@ -141,12 +142,18 @@ def run(model, ids: list[int], start: int, cache, device, chunk: int, *,
 
     `stops` are positions a span ends at (spans' `cuts`), and `at_stop(p)`
     is called once the cache holds ids[:p]: engines.py takes a context
-    checkpoint there (serving/ctx_checkpoints.py)."""
+    checkpoint there (serving/ctx_checkpoints.py).
+
+    `end` stops the prefill at ids[:end] and computes no logits (None for
+    the logits); None is the whole prompt. The suffix cache
+    (serving/suffix_cache.py) prefills the tokens between two reused spans
+    this way, with image runs clipped at `end`."""
     from . import mtp, segmented_attention
 
-    n = len(ids)
+    n = len(ids) if end is None else end
     todo = (spans(start, n, chunk, cuts=stops) if image is None
-            else spans(start, n, chunk, image.whole(start, chunk), cuts=stops))
+            else spans(start, n, chunk, [(s, min(e, n)) for s, e in image.whole(start, chunk)
+                                         if s < n], cuts=stops))
     base = decoder(model)
     logits = None
     for a, b in todo:
@@ -164,7 +171,7 @@ def run(model, ids: list[int], start: int, cache, device, chunk: int, *,
                              "neither is dropped silently")
         kw = {} if mask is None else {"attention_mask": mask}
         kw.update(x)
-        last = b == n
+        last = b == n and end is None
         if hidden:
             if last:
                 h, row = mtp.forward_with_hidden(model, inp, cache, cpos,

@@ -25,6 +25,31 @@ and the per-token sum over every layer of every shape.
     PYTHONPATH=src python bench/verify_rows_linear.py --model Qwen/Qwen3.8-27B \\
         --revision 1d4bf0f2ff60 --stock --json /tmp/vrl_bf16.json
 
+KERNEL ARMS (--kernel-arms, the pack only): the bare radix kernels again,
+per shape and M, at a forced decoder, launch shape and accumulator, so a
+decoder or schedule change is measured against the served one in one
+session. An arm is `<decoder>:<tiles>/w<warps>[:scalar]`:
+
+  decoder   sched (radix_ops' scheduled decoder) | lean (the lean decoder
+            radix_ops._decoder picks under DRINKME_RADIX_DECODER=lean) |
+            served (whatever this build selects)
+  tiles     t<n> blocks per program, or row (the whole row, no split-K)
+  scalar    the multi-column kernel's scalar accumulators
+            (radix_ops._gemv_mc SCALAR, launch key mc_scalar); M=1 ignores it
+
+M=1 times gemv_fused at the arm's gemv schedule, M >= 2 gemv_mc at its mc
+schedule. Each arm's fp32 output on the shape's first tensor is compared
+with the first arm's (bitwise, recorded) and with a float64 oracle over its
+first 2048 rows (2e-6 * |x|.|W| + 1e-7, bench/radix_mc_bitpin.py's bound:
+an arm outside it is a FAIL).
+
+    PYTHONPATH=src python bench/verify_rows_linear.py --pack DIR --rows 1,2,5 \\
+        --kernel-arms sched:row/w1,sched:t1/w1,lean:row/w1,lean:t1/w1,lean:row/w1:scalar
+
+SUBSET (--subset K,...): radix_ops.gemv_rows on lm_head for the K lowest
+token ids, under each kernel arm's decoder at the tensor's gemv schedule,
+timed beside gemv_fused and compared with its rows bit for bit.
+
 Verdict is in the output, never in $?: TheRock torch _exit(0)s on atexit.
 """
 
@@ -48,7 +73,71 @@ def parse():
                     help="rotations over each shape's layers (the first is dropped)")
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--json", default=None)
+    ap.add_argument("--kernel-arms", default="",
+                    help="decoder:tiles/wN[:scalar],... (module docstring, KERNEL ARMS)")
+    ap.add_argument("--subset", default="", help="K,... lowest-id lm_head subsets for gemv_rows")
+    ap.add_argument("--no-forward", action="store_true",
+                    help="skip the module-forward timing (the kernel arms only)")
     return ap.parse_args()
+
+
+def parse_arm(spec: str) -> dict:
+    """`lean:row/w1:scalar` -> {label, decoder, tiles, warps, scalar}."""
+    parts = spec.split(":")
+    if len(parts) not in (2, 3) or parts[0] not in ("sched", "lean", "served"):
+        raise SystemExit(f"--kernel-arms: {spec!r} is not decoder:tiles/wN[:scalar]")
+    t, w = parts[1].split("/")
+    if not w.startswith("w"):
+        raise SystemExit(f"--kernel-arms: {spec!r}: warps are w1, w2, w4 or w8")
+    tiles = 0 if t == "row" else int(t.lstrip("t"))
+    scalar = len(parts) == 3
+    if scalar and parts[2] != "scalar":
+        raise SystemExit(f"--kernel-arms: {spec!r}: the third field is `scalar`")
+    return {"label": spec, "decoder": parts[0], "tiles": tiles, "warps": int(w[1:]), "scalar": scalar}
+
+
+def force_decoder(name: str) -> None:
+    """Point radix_ops._decoder at an arm's decoder: the env override it
+    reads, its cache cleared (it reads the env once per widths)."""
+    from drinkme.codec import radix_ops
+
+    if name == "served":
+        os.environ.pop(radix_ops.DECODER_ENV, None)
+    else:
+        os.environ[radix_ops.DECODER_ENV] = {"sched": "scheduled", "lean": "lean"}[name]
+    radix_ops._decoder.cache_clear()
+
+
+def arm_dict(p: dict, arm: dict) -> dict:
+    """The runtime dict at the arm's launch shape: both arms' fields, so
+    M=1 and M>1 read the same (tiles, warps)."""
+    launch = dict(p.get("rx_launch") or {})
+    launch.update(gemv_tiles=arm["tiles"], gemv_warps=arm["warps"], mc_tiles=arm["tiles"],
+                  mc_warps=arm["warps"], mc_scalar=arm["scalar"])
+    return {**p, "rx_launch": launch}
+
+
+ORACLE_ROWS = 2048
+
+
+def oracle(p: dict, x):
+    """(ref, bound) over the first ORACLE_ROWS rows: ref the float64 dot of
+    the decoded weight, bound 2e-6 * |x|.|W| + 1e-7."""
+    from drinkme.codec import radix_ops
+
+    W = radix_ops.decode_weight(p)[:ORACLE_ROWS].double()
+    xd = x.double()
+    return xd @ W.T, 2e-6 * (xd.abs() @ W.abs().T) + 1e-7
+
+
+def oracle_ok(ref_bound, y):
+    """(max |y - ref| / bound, within the bound everywhere)."""
+    import torch
+
+    ref, bound = ref_bound
+    yy = y[:, :ref.shape[1]]
+    worst = float(((yy.double() - ref).abs() / bound).max())
+    return round(worst, 4), bool(worst <= 1.0 and torch.isfinite(yy).all())
 
 
 def groups(model):
@@ -123,8 +212,10 @@ def main() -> int:
                "date": time.strftime("%Y-%m-%d %H:%M %Z"), "shapes": []}
     totals = {M: 0.0 for M in rows}
     kernel_totals = {M: 0.0 for M in rows}
+    arms = [parse_arm(a) for a in args.kernel_arms.split(",") if a]
     with torch.inference_mode():
-        for (cls, R, C), named in sorted(groups(model).items(), key=lambda kv: -kv[0][1] * kv[0][2]):
+        for (cls, R, C), named in ([] if args.no_forward else
+                                   sorted(groups(model).items(), key=lambda kv: -kv[0][1] * kv[0][2])):
             mods = [m for _, m in named]
             nbytes = resident_bytes(mods[0])
             rec = {"class": cls, "R": R, "C": C, "count": len(mods),
@@ -153,6 +244,12 @@ def main() -> int:
                 f"M={M}: {v['median_ms']:.3f} ms ({v['gb_s']} GB/s)" for M, v in rec["forward"].items())
                 + (f"  | kernel " + "  ".join(f"M={M}: {v['median_ms']:.3f}" for M, v in rec["kernel"].items())
                    if rec["kernel"] else ""), flush=True)
+        if arms and radix_ops is not None:
+            receipt["kernel_arms"] = run_kernel_arms(model, arms, rows, args.rounds, dev)
+        if args.subset and radix_ops is not None:
+            receipt["subset"] = run_subset(model, [int(k) for k in args.subset.split(",")],
+                                           arms or [parse_arm("served:row/w1")], args.rounds, dev)
+    force_decoder("served")
     receipt["per_token_linear_ms"] = {M: round(v, 2) for M, v in totals.items()}
     receipt["per_token_kernel_ms"] = {M: round(v, 2) for M, v in kernel_totals.items()} if radix_ops else None
     receipt["elapsed_s"] = round(time.time() - t0, 1)
@@ -165,8 +262,111 @@ def main() -> int:
         with open(args.json, "w") as f:
             json.dump(receipt, f, indent=1)
         print(f"wrote {args.json}")
-    print("VERDICT: measured" if receipt["shapes"] else "VERDICT: nothing measured")
-    return 0
+    fails = [f for f in receipt.get("kernel_arms", {}).get("fails", [])] + \
+        [f for f in receipt.get("subset", {}).get("fails", [])]
+    for f in fails:
+        print(f"  FAIL: {f}")
+    measured = receipt["shapes"] or receipt.get("kernel_arms") or receipt.get("subset")
+    print(f"VERDICT: FAIL {len(fails)}" if fails else
+          ("VERDICT: measured" if measured else "VERDICT: nothing measured"))
+    return 1 if fails else 0
+
+
+def run_kernel_arms(model, arms, rows, rounds, dev):
+    """Every radix shape x M x arm: the bare kernel at the arm's decoder and
+    launch shape, rotation-timed; per-token totals per (arm, M); the first
+    tensor's output against the first arm's and the float64 oracle."""
+    import torch
+
+    from drinkme.codec import radix_ops
+
+    out = {"arms": [a["label"] for a in arms], "rows": rows, "shapes": [], "per_token_ms": {},
+           "fails": []}
+    totals = {(a["label"], M): 0.0 for a in arms for M in rows}
+    shapes = [(k, v) for k, v in sorted(groups(model).items(), key=lambda kv: -kv[0][1] * kv[0][2])
+              if k[0] == "RadixCompressedLinear"]
+    torch.manual_seed(1)
+    for (cls, R, C), named in shapes:
+        mods = [m for _, m in named]
+        nbytes = radix_ops.read_bytes(mods[0].p)
+        rec = {"R": R, "C": C, "count": len(mods), "example": named[0][0], "read_bytes": nbytes, "arms": {}}
+        for M in rows:
+            x = torch.randn(M, C, device=dev, dtype=torch.bfloat16)
+            force_decoder("served")
+            ref_bound = oracle(mods[0].p, x)
+            first = None
+            for a in arms:
+                force_decoder(a["decoder"])
+                ps = [arm_dict(m.p, a) for m in mods]
+                if M == 1:
+                    call = lambda p: radix_ops.gemv_fused(p, x[0], None, torch.float32)  # noqa: E731
+                else:
+                    call = lambda p: radix_ops.gemv_mc(p, x)  # noqa: E731
+                y = call(ps[0]).reshape(M, R)
+                worst, ok = oracle_ok(ref_bound, y)
+                same = None if first is None else bool(torch.equal(y.view(torch.int32), first.view(torch.int32)))
+                if first is None:
+                    first = y
+                if not ok:
+                    out["fails"].append(f"{named[0][0]} M={M} arm {a['label']}: oracle {worst}x the bound")
+                ms = time_rotation(ps, call, rounds)
+                med = st.median(ms)
+                totals[(a["label"], M)] += med * len(mods)
+                rec["arms"].setdefault(a["label"], {})[M] = {
+                    "median_ms": round(med, 4), "min_ms": round(min(ms), 4),
+                    "gb_s": round(nbytes / med / 1e6, 1), "oracle_worst": worst,
+                    "bitwise_vs_first_arm": same, "decoder": radix_ops._args(ps[0])[-1]}
+        out["shapes"].append(rec)
+        print(f"[vrl-arms] {R:6d}x{C:<6d} x{len(mods):3d}  " + "  |  ".join(
+            f"M={M}: " + " ".join(f"{a['label']}={rec['arms'][a['label']][M]['median_ms']:.3f}" for a in arms)
+            for M in rows), flush=True)
+    for a in arms:
+        out["per_token_ms"][a["label"]] = {M: round(totals[(a["label"], M)], 2) for M in rows}
+    print("=== KERNEL ARMS: PER TOKEN (sum over every radix Linear of its median call, ms) ===")
+    for a in arms:
+        print(f"  {a['label']:24s} " + "  ".join(f"M={M}: {out['per_token_ms'][a['label']][M]:.2f}" for M in rows))
+    return out
+
+
+def run_subset(model, ks, arms, rounds, dev):
+    """gemv_rows on lm_head over the K lowest ids, per decoder of `arms`
+    (at the tensor's own gemv schedule): timed against gemv_fused over the
+    whole head, and its K outputs compared bitwise with the full rows."""
+    import torch
+
+    from drinkme.codec import radix_ops
+    from drinkme.codec.swap import CompressedLinear
+
+    head = model.get_output_embeddings()
+    if not isinstance(head, CompressedLinear):
+        return {"skipped": f"lm_head is a {type(head).__name__}"}
+    p, R, C = head.p, head.R, head.C
+    out = {"R": R, "C": C, "launch": p.get("rx_launch"), "cases": [], "fails": []}
+    x = torch.randn(C, device=dev, dtype=torch.bfloat16)
+    reps = max(rounds * 4, 12)
+    for dec in dict.fromkeys(a["decoder"] for a in arms):
+        force_decoder(dec)
+        full = radix_ops.gemv_fused(p, x, None, torch.bfloat16)
+        fms = st.median(time_rotation([p] * reps, lambda q: radix_ops.gemv_fused(q, x, None, torch.bfloat16), 2))
+        for K in ks:
+            rows = torch.arange(K, device=dev, dtype=torch.int32)
+            sub = radix_ops.gemv_rows(p, x, rows, None, torch.bfloat16)
+            same = bool(torch.equal(sub.view(torch.int16), full[:, :K].view(torch.int16)))
+            # a scattered subset too: every third row, the same count
+            scat = torch.arange(0, 3 * K, 3, device=dev, dtype=torch.int32) % R
+            same_scat = bool(torch.equal(radix_ops.gemv_rows(p, x, scat, None, torch.bfloat16).view(torch.int16),
+                                         full[:, scat.long()].view(torch.int16)))
+            sms = st.median(time_rotation([p] * reps, lambda q: radix_ops.gemv_rows(q, x, rows, None,
+                                                                                    torch.bfloat16), 2))
+            case = {"decoder": dec, "K": K, "full_ms": round(fms, 4), "subset_ms": round(sms, 4),
+                    "ratio": round(sms / fms, 4), "k_over_r": round(K / R, 4),
+                    "bitwise_vs_full": same, "bitwise_vs_full_scattered": same_scat}
+            out["cases"].append(case)
+            if not (same and same_scat):
+                out["fails"].append(f"gemv_rows K={K} decoder {dec}: not the full GEMV's rows bit for bit")
+            print(f"[vrl-subset] {dec:6s} K={K:6d} ({K / R:.3f} of R)  full {fms:.3f} ms  subset {sms:.3f} ms "
+                  f"({sms / fms:.3f}x)  bitwise {same}/{same_scat}", flush=True)
+    return out
 
 
 if __name__ == "__main__":

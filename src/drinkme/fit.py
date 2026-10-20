@@ -190,8 +190,9 @@ VM_STAT_AVAILABLE = ("free", "inactive", "speculative", "purgeable")
 def parse_vm_stat(text: str) -> int | None:
     """Bytes macOS would hand a process now, from `vm_stat`'s output
     (`memory_pressure` prints the same counters under the same names): the
-    free, inactive, speculative and purgeable pages times the page size the
-    header states. None when the page size or any of the four is missing.
+    free, inactive, speculative and purgeable pages, plus the file cache
+    in the active queue, times the page size the header states. None when
+    the page size or any of the four is missing.
 
     Free pages are unused; speculative ones are read-ahead file pages; the
     purgeable ones belong to volatile objects discarded on demand; inactive
@@ -202,12 +203,27 @@ def parse_vm_stat(text: str) -> int | None:
     reach ~12 GB by compressing its neighbour's inactive pages, with no
     swap growth. Purgeable pages also sit in the active and inactive
     queues, so a purgeable inactive page counts twice; on the M4's recorded
-    outputs purgeable is 0.2-4.5% of the sum."""
+    outputs purgeable is 0.2-4.5% of the sum.
+
+    File pages read more than once move to the active queue and stay there
+    until something needs the memory, yet macOS drops them on demand (a
+    dirty one after its write-back). A model's own files are the usual
+    case: on an M4 (10-02) a 4B snapshot read three times left the fit
+    check at 10.94 GiB for 20 min, and deleting it took the sum to 15.87
+    GiB. `File-backed pages` counts
+    the file cache in all three queues (pageable pages only), and the
+    inactive and speculative ones are already in the sum, so the active
+    file cache is at least file-backed - inactive - speculative: that is
+    what is added, when vm_stat prints the line."""
     page = re.search(r"page size of (\d+)", text)
     counts = dict(re.findall(r"^Pages (free|inactive|speculative|purgeable):\s+(\d+)", text, re.M))
     if page is None or set(counts) != set(VM_STAT_AVAILABLE):
         return None
-    return int(page.group(1)) * sum(int(v) for v in counts.values())
+    pages = sum(int(v) for v in counts.values())
+    file_backed = re.search(r"^File-backed pages:\s+(\d+)", text, re.M)
+    if file_backed is not None:
+        pages += max(0, int(file_backed.group(1)) - int(counts["inactive"]) - int(counts["speculative"]))
+    return int(page.group(1)) * pages
 
 
 def host_available_bytes() -> int | None:

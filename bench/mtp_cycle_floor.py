@@ -579,9 +579,10 @@ def build_toy():
 
     from drinkme.serving.engines import HFEngine
 
-    # prefill on CPU needs the pure-torch chunk rule (the tests' caveat)
-    fn = mod.torch_chunk_gated_delta_rule
-    mod.torch_chunk_gated_delta_rule = getattr(fn, "__wrapped__", fn)
+    # prefill and decode on CPU need the pure-torch delta rules (the tests' caveat)
+    for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule"):
+        fn = getattr(mod, name)
+        setattr(mod, name, getattr(fn, "__wrapped__", fn))
     cfg = Qwen3_5TextConfig(
         vocab_size=96, hidden_size=64, intermediate_size=128,
         num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1,

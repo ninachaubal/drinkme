@@ -68,16 +68,18 @@ unsegmented attention path. With the defaults, the longest prefill kernel measur
 
 Hybrid models decode each token through a per-layer recurrence over fp32
 state. Qwen3.8-27B uses gated DeltaNet in 48 of its 64 layers. Transformers
-looks up the recurrence kernel by name when importing FLA. With the FLA
-version shipped here, that name is missing, so Transformers falls back to
-about 40 torch launches per layer per token. On gfx1151, this accounted for
-6% of the 27B's serial step and 9% of an MTP cycle.
+looks up the recurrence kernel by name in FLA when it imports the model
+code. Up to Transformers 5.15 it looked for a name FLA does not export and
+fell back to about 40 torch launches per layer per token; on gfx1151 this
+accounted for 6% of the 27B's serial step and 9% of an MTP cycle. Since 5.16
+it finds FLA's fused kernel and calls it on every device, without a check.
 
-At load time, drinkme selects FLA's fused Triton implementation, which uses
-one launch per layer per token, if it passes the startup probe. Example log:
+At load time, drinkme binds the recurrence itself: FLA's fused Triton
+implementation, which uses one launch per layer per token, if it passes the
+startup probe. Example log (Qwen3.8-27B on gfx1151, Transformers 5.19):
 
 ```
-[drinkme] deltanet recurrence: fla 0.5.2 fused_recurrent_gated_delta_rule (Triton, one launch per step; probe max |Δ| vs the torch reference 4.8e-07 fp32, 4.4e-03 bfloat16; default — DRINKME_DELTANET_KERNEL=torch for the reference)
+[drinkme] deltanet recurrence: fla 0.5.2 fused_recurrent_gated_delta_rule (Triton, one launch per step; probe max |Δ| vs the torch reference 4.8e-07 fp32, 6.1e-05 bfloat16; default — DRINKME_DELTANET_KERNEL=torch for the reference)
 ```
 
 Before serving, the probe runs both implementations at the model's head shape
@@ -91,11 +93,12 @@ torch ops, the ~40 launches above) and logs the reason.
 kernel and stops startup if it is unavailable or fails the probe. CPU uses
 the reference by default and rejects an explicit `=fla` request.
 
-The implementations use different rounding. The reference normalizes q/k in
-the model's dtype (BF16) and reduces with torch `sum` kernels; the fused kernel
-normalizes and reduces in fp32 registers. Both read identical weights, but
-near-tie greedy token choices can differ. MTP verification calls the selected
-recurrence function for each position.
+The implementations use different rounding. Both normalize q/k in fp32 (the
+reference has since Transformers 5.19; up to 5.15 it normalized in the model's
+dtype, and the example's BF16 difference was 4.4e-03), but the reference
+reduces with torch `sum` kernels and the fused kernel in fp32 registers. Both
+read identical weights, but near-tie greedy token choices can differ. MTP
+verification calls the selected recurrence function for each position.
 
 ## DeltaNet prefill convolution
 

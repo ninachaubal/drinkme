@@ -7,8 +7,10 @@ transient) and serving/engine_mlx.RadixLinear over them. Needs Metal.
     PYTHONPATH=src python bench/radix_bitpin_mlx.py [--fixture path.npz] [--json out.json]
     PYTHONPATH=src python bench/radix_bitpin_mlx.py --selftest
     PYTHONPATH=src python bench/radix_bitpin_mlx.py --kernels-only   # before the registry rows flip
+    PYTHONPATH=src python bench/radix_bitpin_mlx.py --skip-synthetic --mc-pack <pack dir>
 
-Earns (radix, 0, DENSE, METAL) and (radix, 0, GEMV, METAL). Claims:
+Earns (radix, 0, DENSE, METAL), (radix, 0, GEMV, METAL) and (radix, 0, MC,
+METAL). Claims:
 
   bits      all 65,536 bf16 bit patterns (signed zeros, subnormals, inf,
             every NaN payload) laid on a compressible background so every
@@ -23,10 +25,15 @@ Earns (radix, 0, DENSE, METAL) and (radix, 0, GEMV, METAL). Claims:
             bound (2e-6 * |x|.|W| + 1e-7, the research gate's); the bf16-x
             read bitwise the fp32-x read of the same values; the fused bf16
             output with bias == RNE(fp32 sum + bias) exactly; determinism
-            of the GEMV; and, unless --kernels-only, the module: RadixLinear
+            of the GEMV; the multi-column GEMV (gemv_radix._GEMV_MC, 2..MC_MAX
+            rows) column for column bitwise the M=1 kernel's bf16 output on
+            the same row; and, unless --kernels-only, the module: RadixLinear
             fused at M=1 == the fused kernel, its dense route (M=9) == mlx's
             own matmul over the oracle's bytes bitwise, and the reference
             path the same.
+  mc-pack   (--mc-pack) every radix tensor of a real pack, and of its mtp/
+            head sub-pack: the multi-column GEMV at 2, 5 and MC_MAX rows,
+            each column bitwise the M=1 decode step's output on that row.
   real      (--fixture) the Qwen3-8B tensors packed on Strix Halo
             (bench/radix_fixture_build.py — seven layer-0 projections +
             lm_head's first 4096 rows at profile sip): the dense kernel's
@@ -220,6 +227,7 @@ def check_math(receipt, kernels_only: bool) -> int:
                 fused = np.stack([_gemv_np(res, xb[i], bias_mx, mx.bfloat16) for i in range(3)])
                 if not np.array_equal(unfused, fused):
                     raise AssertionError(f"fused bf16 output differs {shape} {profile}")
+                mc_ms = _mc_check(res, rng, f"{shape} {profile}")
                 if not kernels_only:
                     _module_checks(p, bits, bias_np, xb, fused)
                 cases += 1
@@ -228,9 +236,58 @@ def check_math(receipt, kernels_only: bool) -> int:
                                         "gemv_max_normalized_err": round(float(err.max()), 4),
                                         "gemv_max_abs_err": float(np.abs(y32 - oracle).max()),
                                         "bf16x_equals_f32x": True, "fused_equal": True,
+                                        "mc_rows_bitwise_m1": mc_ms,
                                         "module_checked": not kernels_only})
                 print(f"MATH PASS  {str(shape):14s} spread={spread!s:5s} {profile:8s} bpw {p['bpw']:.3f}  "
                       f"gemv err/bound {err.max():.3f}{'' if not kernels_only else '  (kernels only)'}", flush=True)
+    return cases
+
+
+def _mc_check(res: dict, rng, what: str, ms=None, corrupt: bool = False) -> list[int]:
+    """The multi-column GEMV at each M in `ms` (default 2..MC_MAX): column j
+    bitwise the M=1 decode step over row j. Returns the Ms checked (none
+    when the tensor is not a multi-column shape: gemv_radix.mc_supported)."""
+    C, R = res["C"], res["R"]
+    done = []
+    for m in ms or range(2, gemv_radix.MC_MAX + 1):
+        if not gemv_radix.mc_supported(res, m):
+            continue
+        x16 = _bf16_of_f32(rng.standard_normal((m, C)).astype(np.float32))
+        xb = mx.array(x16).view(mx.bfloat16)
+        y = gemv_radix.gemv_radix_mc(res, xb, m, (m, R))
+        rows = [gemv_radix.gemv_radix_step(res, xb[j], (R,)) for j in range(m)]
+        mx.eval(y, *rows)
+        got = np.array(y.view(mx.uint16))
+        if corrupt and not done:
+            got = got.copy()
+            got[0, 0] ^= 1
+        for j in range(m):
+            if not np.array_equal(got[j], np.array(rows[j].view(mx.uint16))):
+                raise AssertionError(f"multi-column GEMV column {j} of {m} differs from the M=1 "
+                                     f"kernel: {what}")
+        done.append(m)
+    return done
+
+
+def check_mc_pack(receipt, pack_dir: str, corrupt: bool) -> int:
+    """--mc-pack: every radix tensor of the pack and of its mtp/ sub-pack
+    (module docstring)."""
+    from drinkme.codec.pack import has_mtp_pack, iter_pack_dir, mtp_pack_dir
+
+    rng = np.random.default_rng(907)
+    cases = 0
+    dirs = [pack_dir] + ([mtp_pack_dir(pack_dir)] if has_mtp_pack(pack_dir) else [])
+    for d in dirs:
+        for name, p in iter_pack_dir(d):
+            if not rp.is_radix_pack(p):
+                continue
+            res = gemv_radix.resident(p)
+            ms = _mc_check(res, rng, name, ms=(2, 5, gemv_radix.MC_MAX), corrupt=corrupt and not cases)
+            receipt["mc_pack"].append({"tensor": name, "shape": [res["R"], res["C"]], "ms": ms})
+            cases += 1
+            del res, p
+    print(f"MC-PACK PASS  {cases} tensors of {pack_dir}: every column of 2/5/{gemv_radix.MC_MAX}-row "
+          "batches bitwise the M=1 kernel", flush=True)
     return cases
 
 
@@ -303,6 +360,8 @@ def main() -> int:
     ap.add_argument("--kernels-only", action="store_true",
                     help="skip the RadixLinear module checks (the run BEFORE the registry rows flip)")
     ap.add_argument("--skip-synthetic", action="store_true", help="the fixture section only")
+    ap.add_argument("--mc-pack", default=None,
+                    help="a real pack dir: the multi-column GEMV over every radix tensor in it")
     a = ap.parse_args()
     if not mx.metal.is_available():
         print("RADIX_BITPIN_MLX FAIL: no Metal — this gate cannot be satisfied without one")
@@ -312,13 +371,14 @@ def main() -> int:
     if a.selftest:
         print("SELFTEST: one decoded bit is flipped on purpose; this run MUST print FAIL", flush=True)
     rows = {op: registry.supported(registry.RADIX, 0, op, registry.METAL)
-            for op in (registry.DENSE, registry.GEMV)}
-    print(f"registry: (radix, 0, dense, metal)={rows['dense']} (radix, 0, gemv, metal)={rows['gemv']}"
+            for op in (registry.DENSE, registry.GEMV, registry.MC)}
+    print(f"registry: (radix, 0, dense, metal)={rows['dense']} (radix, 0, gemv, metal)={rows['gemv']} "
+          f"(radix, 0, mc, metal)={rows['mc']}"
           f"{'  — kernels only' if a.kernels_only else ''}", flush=True)
     receipt = {"gate": "radix gemv/dense bit-pin on Metal",
                "device": dev.get("device_name"), "mlx": mx.__version__, "selftest": a.selftest,
                "kernels_only": a.kernels_only, "registry_rows": rows, "fixture": a.fixture,
-               "bits": [], "math": [], "real": []}
+               "bits": [], "math": [], "real": [], "mc_pack": []}
     t0 = time.perf_counter()
     status = 1
     try:
@@ -328,16 +388,21 @@ def main() -> int:
             cases += check_math(receipt, a.kernels_only)
         if a.fixture:
             cases += check_real(receipt, a.fixture, a.selftest and a.skip_synthetic)
+        if a.mc_pack:
+            cases += check_mc_pack(receipt, a.mc_pack, a.selftest and a.skip_synthetic and not a.fixture)
         receipt["cases"] = cases
         receipt["verdict"] = "PASS"
         claims = []
         if not a.skip_synthetic:
             claims.append(f"all 65,536 bf16 patterns through {len(PROFILES)} profiles at 32/1024-weight "
-                          "blocks, GEMV vs float64, bf16-x == fp32-x, fused epilogue, determinism"
+                          "blocks, GEMV vs float64, bf16-x == fp32-x, fused epilogue, determinism, "
+                          f"2..{gemv_radix.MC_MAX}-row multi-column GEMV bitwise the M=1 kernel"
                           + (", module routes" if not a.kernels_only else " (kernels only)"))
         if a.fixture:
             claims.append("real Qwen3-8B tensors vs the safetensors digests, GEMV vs the float64 oracle, "
                           "CPU oracle on the two smallest")
+        if a.mc_pack:
+            claims.append(f"every radix tensor of {a.mc_pack}: multi-column GEMV bitwise the M=1 kernel")
         print(f"RADIX_BITPIN_MLX PASS: {cases} cases — {'; '.join(claims)}; "
               f"{time.perf_counter() - t0:.1f}s", flush=True)
         status = 0

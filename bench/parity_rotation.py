@@ -69,11 +69,12 @@ from parity_common import Sensors  # noqa: E402
 
 SPIKE = "t1/w2"
 TWIN = "twin"  # swap.to_device_twin's codec: the order-matched twin as an arm
-# the mc grid: (tiles, warps), the `spike` schedule first. Whole-row mc programs hold
-# eight [1024] fp32 accumulators — at 1-2 warps that spills to scratch
-# (parity/rotation_session1.json: 56-113 ms per set-pass vs 8-12), and the
+# the mc grid: (tiles, warps), the `spike` schedule first. Whole-row mc programs with
+# vector accumulators hold eight [1024] fp32 vectors — at 1-2 warps that spills to
+# scratch (parity/rotation_session1.json: 56-113 ms per set-pass vs 8-12), and the
 # scratch pressure disturbed the M=1 arms timed after it, so trow is not in
-# the default mc grid; --mc-configs trow/w1 puts it back.
+# the default mc grid; --mc-configs trow/w1 puts it back, and trow/w1:scalar
+# (scalar accumulators, which do not spill) is gfx1151 sip's table row.
 MC_DEFAULT = ("t1/w2", "t1/w1", "t2/w1", "t1/w4")
 
 
@@ -127,6 +128,15 @@ def parse_config(label: str) -> tuple[int, int]:
     return (0 if t == "trow" else int(t[1:])), int(w[1:])
 
 
+def parse_mc_config(label: str) -> tuple[int, int, bool]:
+    """An mc config: `t1/w1` (vector accumulators) or `trow/w1:scalar`
+    (radix_ops._gemv_mc's scalar ones), whatever the table row says."""
+    shape, _, acc = label.partition(":")
+    if acc not in ("", "scalar"):
+        raise SystemExit(f"--mc-configs: {label!r}: the suffix is :scalar")
+    return (*parse_config(shape), acc == "scalar")
+
+
 def _u16(t: torch.Tensor) -> np.ndarray:
     return t.view(torch.int16).cpu().numpy().view(np.uint16)
 
@@ -143,7 +153,8 @@ def main():
     ap.add_argument("--tiles", type=int, nargs="+", default=[1, 2, 4, 0], help="0 = whole row")
     ap.add_argument("--warps", type=int, nargs="+", default=[1, 2, 4])
     ap.add_argument("--mc-Ms", type=int, nargs="*", default=[])
-    ap.add_argument("--mc-configs", nargs="*", default=list(MC_DEFAULT), help="mc launch configs, e.g. t1/w2 trow/w1")
+    ap.add_argument("--mc-configs", nargs="*", default=list(MC_DEFAULT),
+                    help="mc launch configs, e.g. t1/w2 trow/w1 trow/w1:scalar (no suffix: vector accumulators)")
     ap.add_argument("--gulp", action="store_true", help="add gulp at the `spike` schedule (t1/w2) as a control")
     # any profile can be the SWEPT arm
     # (the full tiles x warps grid) or a CONTROL at fixed configs, e.g.
@@ -284,20 +295,22 @@ def main():
                 xm = torch.randn((M, C), device="cuda", dtype=torch.bfloat16, generator=g)
                 ym = [pc.oracle(xm[i], src_gpu) for i in range(M)]
                 mc_arm = grid_arms[0] if grid_arms else radix_arms[0]
-                for tiles, warps in (parse_config(c) for c in a.mc_configs):
-                    rt2 = pc.with_launch(rt, 1, 2, mc_tiles=tiles, mc_warps=warps)
+                for tiles, warps, scalar in (parse_mc_config(c) for c in a.mc_configs):
+                    rt2 = pc.with_launch(rt, 1, 2, mc_tiles=tiles, mc_warps=warps, mc_scalar=scalar)
                     out = radix_ops.gemv_mc(rt2, xm)
                     errs = [pc.gemv_error(out[i], ym[i][0], ym[i][1]) for i in range(M)]
+                    acc = ":scalar" if scalar else ""
                     if not max(errs) <= 1:
-                        raise AssertionError(f"{name} {mc_arm} mc t{tiles or 'row'}/w{warps} M={M} exceeds the bound: {max(errs)}")
-                    label = f"{mc_arm}:t{'row' if tiles == 0 else tiles}/w{warps}:M{M}"
-                    item["mc"][label] = dict(arm=mc_arm, M=M, tiles=tiles, warps=warps, err_over_bound=max(errs), samples={})
+                        raise AssertionError(f"{name} {mc_arm} mc t{tiles or 'row'}/w{warps}{acc} M={M} exceeds the bound: {max(errs)}")
+                    label = f"{mc_arm}:t{'row' if tiles == 0 else tiles}/w{warps}{acc}:M{M}"
+                    item["mc"][label] = dict(arm=mc_arm, M=M, tiles=tiles, warps=warps, scalar=scalar,
+                                             err_over_bound=max(errs), samples={})
                     item["mc_fns"][label] = (lambda rt2, x: (lambda: radix_ops.gemv_mc(rt2, x)))(rt2, xm)
                 # the other radix arms' mc at the table's row (t1/w1) as controls
                 for arm in radix_arms:
                     if arm == mc_arm:
                         continue
-                    rt2 = pc.with_launch(rts[arm], 1, 2, mc_tiles=1, mc_warps=1)
+                    rt2 = pc.with_launch(rts[arm], 1, 2, mc_tiles=1, mc_warps=1, mc_scalar=False)
                     out = radix_ops.gemv_mc(rt2, xm)
                     errs = [pc.gemv_error(out[i], ym[i][0], ym[i][1]) for i in range(M)]
                     if not max(errs) <= 1:
@@ -420,9 +433,9 @@ def main():
             cfgs = list(dict.fromkeys(cfgs))
             total = {c: sum(per_M[M][c] for M in per_M) for c in cfgs}
             best = min(cfgs, key=total.get)
-            t, w = parse_config(best.split(":", 1)[1])
+            t, w, scalar = parse_mc_config(best.split(":", 1)[1])
             mc_picks[cls] = dict(arm=mc_arm, per_M={str(M): v for M, v in sorted(per_M.items())}, total_ms=total,
-                                 best=best, mc_tiles=t, mc_warps=w)
+                                 best=best, mc_tiles=t, mc_warps=w, mc_scalar=scalar)
             if f"{mc_arm}:{SPIKE}" in total:
                 mc_picks[cls]["best_vs_spike"] = total[best] / total[f"{mc_arm}:{SPIKE}"]
         report["mc_classes"] = mc_picks

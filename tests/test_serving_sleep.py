@@ -679,22 +679,35 @@ def _floor() -> int:
     return torch.cuda.memory_reserved()
 
 
-def _bare_engine(nbytes: int) -> HFEngine:
+def _bare_engine(nbytes: int, device: str = "cuda:0") -> HFEngine:
     """The smallest engine whose sleep(2) is a real level-2 sleep: one
-    parameter of `nbytes` on the device, no slots, no cold tier, no loader.
-    Built as small as possible, so the only bytes that can stay reserved
-    are the model's."""
+    parameter of `nbytes` on the device, no slots, no cold tier, no loader,
+    no tower. Built as small as possible, so the only bytes that can stay
+    reserved are the model's. It bypasses __init__, so it carries by hand
+    every attribute sleep() reads; the CPU test below runs the same sleep on
+    it, so one sleep() starts reading the CPU suite fails too, not only the
+    GPU tests."""
     eng = HFEngine.__new__(HFEngine)
     eng.model = torch.nn.Module()
     eng.model.register_parameter("weight", torch.nn.Parameter(
-        torch.ones(nbytes // 2, device="cuda", dtype=torch.bfloat16),
+        torch.ones(nbytes // 2, device=device, dtype=torch.bfloat16),
         requires_grad=False))
     eng.mtp_head = None
-    eng.device = torch.device("cuda:0")
+    eng.device = torch.device(device)
     eng._sleep, eng._sleep_refs, eng._slept_entries = SleepState(), [], []
     eng._reload = eng._cold = None
     eng._slots, eng._slot_clock = [], 0
+    eng._tower_cache = None
     return eng
+
+
+def test_a_bare_engine_sleeps_at_level_two_on_any_host():
+    """The GPU tests' bare engine, on the CPU: the level-2 sleep runs over it
+    and its bookkeeping adds up (no memory reading to assert here)."""
+    eng = _bare_engine(4 * _MIB, device="cpu")
+    st = eng.sleep(2)
+    assert st["level"] == 2 and st["parked_bytes"] == 4 * _MIB and eng.model is None
+    assert eng.sleep(2)["asleep_since"] == st["asleep_since"]
 
 
 @gpu_gate

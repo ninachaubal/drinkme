@@ -216,7 +216,7 @@ import torch
 
 from ..codec.ops import MC_MAX
 from ..codec.swap import CompressedLinear
-from . import metrics, ngram
+from . import metrics, ngram, spec_env
 from .image_prompt import step_rows
 from .speculative import (
     AcceptanceWindow,
@@ -236,7 +236,7 @@ from .speculative import (
 # weight per verify pass, in another reduction order. Derived, not typed, so
 # that moving either constant moves this warning with it — and note the depth
 # ceiling is FUSED_M_MAX - 1 drafts.
-DEFAULT_DEPTH = 4
+DEFAULT_DEPTH = spec_env.DEFAULT_DEPTH
 FUSED_M_MAX = min(MC_MAX, CompressedLinear.GEMM_MIN_ROWS - 1)
 
 _warned: set[str] = set()
@@ -248,7 +248,7 @@ def _warn_once(key: str, msg: str) -> None:
         print(f"[drinkme.mtp] {msg}", file=sys.stderr)
 
 
-DEFAULT_DEPTH = 4
+DEFAULT_DEPTH = spec_env.DEFAULT_DEPTH
 """The auto-mode draft depth: the shipped/GPU-verified configuration (depth 4
 = verify M=5, inside the fused multi-column window with margin)."""
 
@@ -257,17 +257,17 @@ DEFAULT_DEPTH = 4
 # (bail_from_env -> SpecPlan -> Speculator), read once with the other spec
 # knobs; a test pins them through the env or the Speculator's own arguments.
 # The window counts DRAFTED positions (engines.py D4).
-BAIL_WINDOW = 64
-BAIL_FLOOR = 0.08
+BAIL_WINDOW = spec_env.BAIL_WINDOW
+BAIL_FLOOR = spec_env.BAIL_FLOOR
 
 # The re-arm (module docstring): serial tokens after a trip before a fresh
 # window drafts again, the backoff cap, and how many WINDOWS' worth of
 # drafted positions a re-armed window has to survive above the floor to
 # reset the backoff (REARM_SURVIVE is that at the default window; a
 # Speculator scales it with the window it was given).
-REARM_DEFAULT = 64
-REARM_CAP = 512
-REARM_SURVIVE_WINDOWS = 2
+REARM_DEFAULT = spec_env.REARM_DEFAULT
+REARM_CAP = spec_env.REARM_CAP
+REARM_SURVIVE_WINDOWS = spec_env.REARM_SURVIVE_WINDOWS
 REARM_SURVIVE = REARM_SURVIVE_WINDOWS * BAIL_WINDOW
 
 
@@ -278,44 +278,14 @@ def bail_from_env() -> tuple[int, float]:
     BAIL_FLOOR); anything unparsable or out of range is the default with
     one stderr line, never fatal (depth_from_env's rule: a typo in an env
     var must not take the server down, and must say so)."""
-    window, floor = BAIL_WINDOW, BAIL_FLOOR
-    raw = os.environ.get("DRINKME_MTP_BAIL_WINDOW")
-    if raw is not None and raw.strip():
-        try:
-            n = int(raw)
-            if n < 1:
-                raise ValueError(raw)
-            window = n
-        except ValueError:
-            _warn_once("bail_window", f"DRINKME_MTP_BAIL_WINDOW={raw!r} is not an "
-                                      f"integer >= 1; using {BAIL_WINDOW}")
-    raw = os.environ.get("DRINKME_MTP_BAIL_FLOOR")
-    if raw is not None and raw.strip():
-        try:
-            f = float(raw)
-            if not 0.0 <= f <= 1.0:  # also rejects nan
-                raise ValueError(raw)
-            floor = f
-        except ValueError:
-            _warn_once("bail_floor", f"DRINKME_MTP_BAIL_FLOOR={raw!r} is not a "
-                                     f"number in 0..1; using {BAIL_FLOOR}")
-    return window, floor
+    return spec_env.bail_from_env(BAIL_WINDOW, BAIL_FLOOR, _warn_once)
 
 
 def rearm_from_env() -> int:
     """DRINKME_MTP_REARM: tokens on the serial loop after a trip before the
     bail re-arms (docs/cli.md). Unset = REARM_DEFAULT; 0 = a one-way latch,
     never re-arm; anything unparsable is the default with one stderr line."""
-    raw = os.environ.get("DRINKME_MTP_REARM")
-    if raw is None or raw.strip() == "":
-        return REARM_DEFAULT
-    try:
-        n = int(raw)
-    except ValueError:
-        _warn_once("rearm", f"DRINKME_MTP_REARM={raw!r} is not an integer; "
-                            f"using {REARM_DEFAULT}")
-        return REARM_DEFAULT
-    return max(0, n)
+    return spec_env.rearm_from_env(REARM_DEFAULT, _warn_once)
 
 # The acceptance audit (docs/serve-speculation.md): the self-referential
 # check that has power under real traffic, where the two-arm first-token
@@ -378,21 +348,12 @@ def depth_from_env() -> int | None:
     1 = AUTO with a warning (never fatal: a typo in an env var must not take
     the server down, and must not silently change decode either — it says
     so and serves the default path)."""
-    raw = os.environ.get("DRINKME_MTP_DEPTH", "").strip()
-    if not raw:
-        return None
-    try:
-        k = int(raw)
-    except ValueError:
-        k = 0
-    if k < 1:
-        _warn_once("badenv", f"DRINKME_MTP_DEPTH={raw!r} is not a draft depth of 1 or "
-                             "more — using the default (DRINKME_SPEC=off turns speculation off)")
-        return None
-    if k > FUSED_M_MAX - 1:
-        _warn_once(
-            "deepk",
-            f"DRINKME_MTP_DEPTH={k} puts the verify batch at M={k + 1} rows, past the "
+    return spec_env.depth_from_env(FUSED_M_MAX - 1, _too_deep, _warn_once)
+
+
+def _too_deep(k: int) -> str:
+    """depth_from_env's line for a depth past the fused window."""
+    return (f"DRINKME_MTP_DEPTH={k} puts the verify batch at M={k + 1} rows, past the "
             f"M<={FUSED_M_MAX} fused window (codec/swap.py MC_MAX={MC_MAX}, "
             f"GEMM_MIN_ROWS={CompressedLinear.GEMM_MIN_ROWS}): on a pack, every "
             "verify pass then decodes each compressed weight to a transient "
@@ -400,7 +361,6 @@ def depth_from_env() -> int | None:
             "per cycle than the multi-column kernel's one read of the "
             f"compressed weights. Depth {FUSED_M_MAX - 1} is the deepest "
             "inside the window.")
-    return k
 
 
 def is_supported(config) -> bool:
@@ -631,8 +591,9 @@ class MTPHead(torch.nn.Module):
         head's own layer ~7.5, dispatch + sync ~2.5. So the chain is
         bandwidth-bound on lm_head, and keeping it on the device buys the
         sync bubbles (a few ms per cycle), not a smaller c; c moves when
-        the draft reads fewer lm_head rows (draft_vocab.py's lever, which
-        has no row-subset kernel for a packed lm_head). The verify
+        the draft reads fewer lm_head rows (draft_vocab.py's lever: at
+        96,000 of the 27B's 248,320 rows the chain fell from 44 to 25 ms a
+        cycle, c from 0.061 to 0.035, docs/serve-speculation.md). The verify
         batch's own input row is built here, in place: `rows` is
         [1, k + 1] = [token, d_0, ..., d_{k-1}] on the device, draft step i
         reads its input as the view rows[:, i:i+1] (the embedding lookup
@@ -2131,22 +2092,8 @@ class Speculator:
                 "audit": audit}
 
 
-class SpecPlan(NamedTuple):
-    """Everything the environment decides about speculation, resolved ONCE
-    per engine instead of once per request (eight env reads, otherwise on
-    every generation). `mode` is ngram.resolve_mode's
-    answer, `depth` the cycle's draft budget, tokens/hi/lo the lookup's
-    (num_speculative_tokens, prompt_lookup_max, prompt_lookup_min), and
-    rearm / bail_window / bail_floor the adaptive bail's three knobs."""
-
-    mode: str
-    depth: int
-    tokens: int
-    hi: int
-    lo: int
-    rearm: int = REARM_DEFAULT  # DRINKME_MTP_REARM (rearm_from_env)
-    bail_window: int = BAIL_WINDOW  # DRINKME_MTP_BAIL_WINDOW (bail_from_env)
-    bail_floor: float = BAIL_FLOOR  # DRINKME_MTP_BAIL_FLOOR (bail_from_env)
+# the plan both engines build (serving/spec_env.py owns the tuple)
+SpecPlan = spec_env.SpecPlan
 
 
 def spec_plan(has_head: bool, mtp_depth: int | None = None) -> SpecPlan:
@@ -2157,14 +2104,8 @@ def spec_plan(has_head: bool, mtp_depth: int | None = None) -> SpecPlan:
     `ngram+mtp` run the verify batch MTP is gated on, and the lookup is
     capped to it — and is the lookup's own num_speculative_tokens when there
     is no head to cap against."""
-    mode = ngram.resolve_mode(has_head)
-    tokens = hi = lo = 0
-    if mode in ("ngram", "ngram+mtp"):
-        tokens, hi, lo = ngram.params_from_env(FUSED_M_MAX - 1)
-    depth = DEFAULT_DEPTH if mtp_depth is None else mtp_depth
-    window, floor = bail_from_env()
-    return SpecPlan(mode, tokens if mode == "ngram" else depth, tokens, hi, lo,
-                    rearm_from_env(), window, floor)
+    return spec_env.spec_plan(has_head, mtp_depth, FUSED_M_MAX - 1, DEFAULT_DEPTH,
+                              bail_from_env(), rearm_from_env())
 
 
 def maybe_speculate(head, model, params, depth: int | None = None, plan=None):

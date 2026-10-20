@@ -107,10 +107,57 @@ M4_DEVICE_INFO = {"device_name": "Apple M4", "max_recommended_working_set_size":
                   "memory_size": 25769803776, "architecture": "applegpu_g16g"}
 
 
+# The suite runs in two lanes (docs/testing.md): the CPU lane, with every
+# accelerator hidden, and the GPU lane, the same suite with the accelerator
+# visible. A test can pass in one and fail in the other, so a verdict is a
+# lane's verdict: the run's last lines name the lane it was. DRINKME_TEST_LANE
+# (cpu or gpu) says which lane a run is meant to be, and the run refuses to
+# start in the other one, so a GPU-lane command that inherited a hidden device
+# cannot report the CPU lane's verdict as its own.
+TEST_LANE = os.environ.get("DRINKME_TEST_LANE", "").strip().lower()
+TEST_LANES = ("", "cpu", "gpu")
+
+
+def visible_accelerator() -> str | None:
+    """The name of the CUDA or ROCm device torch sees, or None: no torch, or
+    no such device visible to it (a Mac's Metal is not one)."""
+    try:
+        import torch
+    except ImportError:
+        return None
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_name(0)
+
+
 def pytest_configure(config):
     if TEST_HOST not in TEST_HOSTS:
         raise pytest.UsageError(f"DRINKME_TEST_HOST={TEST_HOST!r}: expected one of "
                                 f"{', '.join(repr(h) for h in TEST_HOSTS if h)} or unset")
+    if TEST_LANE not in TEST_LANES:
+        raise pytest.UsageError(f"DRINKME_TEST_LANE={TEST_LANE!r}: expected cpu, gpu or unset")
+    if TEST_LANE:
+        device = visible_accelerator()
+        if TEST_LANE == "gpu" and device is None:
+            raise pytest.UsageError(
+                "DRINKME_TEST_LANE=gpu, but torch sees no accelerator: unset HIP_VISIBLE_DEVICES and "
+                "CUDA_VISIBLE_DEVICES (docs/testing.md#the-gpu-lane)")
+        if TEST_LANE == "cpu" and device is not None:
+            raise pytest.UsageError(
+                f"DRINKME_TEST_LANE=cpu, but torch sees {device}: set HIP_VISIBLE_DEVICES='' and "
+                "CUDA_VISIBLE_DEVICES='' (AGENTS.md#cpu-tests)")
+        # the lane is this run's: a pytest a test starts inside it (with
+        # torch blocked, in test_mlx_tests_collect_without_torch.py) is not
+        # held to it
+        os.environ.pop("DRINKME_TEST_LANE", None)
+
+
+def pytest_terminal_summary(terminalreporter):
+    device = visible_accelerator()
+    terminalreporter.write_line(
+        f"drinkme lane: gpu ({device})" if device is not None
+        else "drinkme lane: cpu (torch sees no CUDA or ROCm device; the GPU lane is "
+             "docs/testing.md#the-gpu-lane)")
 
 
 @pytest.fixture

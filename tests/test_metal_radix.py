@@ -141,6 +141,57 @@ def test_the_decode_step_call_is_the_general_call_bit_for_bit():
     assert np.array_equal(np.array(y.view(mx.uint16)).reshape(-1), np.array(want.view(mx.uint16)))
 
 
+@pytest.mark.parametrize("profile", ["sip", "balanced", "gulp"])
+@pytest.mark.parametrize("shape", [(33, 2560), (40, 4096), (9, 9728), (17, 3072), (6, 1032)])
+@pytest.mark.parametrize("m", [2, 5, 8])
+def test_multi_column_rows_are_bitwise_the_one_row_kernel(profile, shape, m):
+    """_GEMV_MC (the speculative verify's batch, serving/mtp_mlx.py) against
+    the M = 1 decode-step kernel row by row: every column's bf16 bits,
+    paired tails (2560, 9728) and unpaired rows, a ragged last block, an odd
+    row count."""
+    r, c = shape
+    res = gemv_radix.resident(_pack(_weights(r, c, seed=21), profile))
+    rng = np.random.default_rng(22)
+    x16 = _bf16_of_f32(rng.standard_normal((m, c)).astype(np.float32) * 0.5)
+    xb = mx.array(x16).view(mx.bfloat16)
+    assert gemv_radix.mc_supported(res, m)
+    y = gemv_radix.gemv_radix_mc(res, xb, m, (m, r))
+    rows = [gemv_radix.gemv_radix_step(res, xb[j], (r,)) for j in range(m)]
+    mx.eval(y, *rows)
+    got = np.array(y.view(mx.uint16))
+    for j in range(m):
+        assert np.array_equal(got[j], np.array(rows[j].view(mx.uint16))), f"column {j}"
+
+
+def test_radix_linear_takes_the_multi_column_kernel_only_when_asked():
+    """RadixLinear routes 2..MC_MAX bf16 rows through _GEMV_MC inside
+    engine_mlx.multi_column() (the verify's scope) and through the dense arm
+    everywhere else — a short prefill keeps its bits; above MC_MAX the
+    batch is the dense arm's either way."""
+    from drinkme.serving import engine_mlx
+
+    bits = _weights(48, 2048, seed=23)
+    lin = RadixLinear(_pack(bits), path="fused", name="toy")
+    x = mx.array(_bf16_of_f32(np.random.default_rng(24).standard_normal((1, 5, 2048))
+                              .astype(np.float32))).view(mx.bfloat16)
+    dense = lin(x)
+    with engine_mlx.multi_column():
+        mc = lin(x)
+    want = gemv_radix.gemv_radix_mc(lin._res, x, 5, (1, 5, 48))
+    xf = x.reshape(-1, 2048)
+    dense_want = xf @ lin.weight_bf16().T
+    mx.eval(dense, mc, want, dense_want)
+    assert np.array_equal(np.array(mc.view(mx.uint16)), np.array(want.view(mx.uint16)))
+    assert np.array_equal(np.array(dense.view(mx.uint16)).reshape(5, 48),
+                          np.array(dense_want.view(mx.uint16)))
+    nine = mx.concatenate([x, x[:, :4]], axis=1)
+    with engine_mlx.multi_column():
+        y9 = lin(nine)
+    y9_dense = lin(nine)
+    mx.eval(y9, y9_dense)
+    assert np.array_equal(np.array(y9.view(mx.uint16)), np.array(y9_dense.view(mx.uint16)))
+
+
 def test_fused_epilogue_is_one_rounding_of_the_fp32_sum_plus_bias():
     bits = _weights(64, 1024, seed=4)
     res = gemv_radix.resident(_pack(bits))
@@ -204,7 +255,7 @@ def test_refusals_by_name():
 def test_registry_rows_are_earned():
     assert registry.supported(registry.RADIX, 0, registry.DENSE, registry.METAL)
     assert registry.supported(registry.RADIX, 0, registry.GEMV, registry.METAL)
-    assert not registry.supported(registry.RADIX, 0, registry.MC, registry.METAL)
+    assert registry.supported(registry.RADIX, 0, registry.MC, registry.METAL)
     registry.refuse_unless_metal_dense({"codec": "radix", "format_version": 1, "layout": 0}, "x")
 
 

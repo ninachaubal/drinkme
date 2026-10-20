@@ -1,5 +1,5 @@
 """radix_ops._decoder: which block decoder a radix tensor's kernels run.
-The lean sip decoder (radix_kernel_gpu._decode_sip_lean) on a CUDA build
+The lean sip decoder (radix_kernel_gpu._decode_sip_lean) on either build
 for sip's (3, 8) whole-block rows, a lean gulp decoder for gulp's
 (2, 2, 4, 8) whole-block rows (radix_kernel_gpu._decode_gulp_lean on a ROCm
 build, _decode_gulp_lean_cuda on a CUDA one), the scheduled decoder
@@ -41,19 +41,22 @@ def test_everything_else_runs_the_scheduled_decoder_on_cuda(backend, widths, who
     assert radix_ops._decoder(widths, whole) == SCHED
 
 
-def test_rocm_keeps_the_scheduled_decoder_unless_asked(backend):
+def test_rocm_sip_whole_blocks_run_the_lean_decoder_too(backend):
     backend("rocm")
-    assert radix_ops._decoder((3, 8), True) == SCHED
+    assert radix_ops._decoder((3, 8), True) == LEAN
+    assert radix_ops._decoder((3, 8), False) == SCHED  # ragged rows: the twin's order
     backend("rocm", "lean")
     assert radix_ops._decoder((3, 8), True) == LEAN
     assert radix_ops._decoder((3, 8), False) == SCHED  # lean only where it applies
+    backend("rocm", "scheduled")
+    assert radix_ops._decoder((3, 8), True) == SCHED
 
 
 def test_rocm_gulp_whole_blocks_run_the_lean_gulp_decoder(backend):
     backend("rocm")
     assert radix_ops._decoder((2, 2, 4, 8), True) == GULP
     assert radix_ops._decoder((2, 2, 4, 8), False) == SCHED  # ragged rows: the twin's order
-    for widths in ((2, 3, 8), (2, 2, 4), (2, 2, 3, 8), (3, 8)):
+    for widths in ((2, 3, 8), (2, 2, 4), (2, 2, 3, 8)):
         assert radix_ops._decoder(widths, True) == SCHED
     backend("rocm", "scheduled")
     assert radix_ops._decoder((2, 2, 4, 8), True) == SCHED
@@ -88,3 +91,38 @@ def test_args_carry_the_decoder_by_row_shape(backend):
         backend(family)
         assert radix_ops._args({**p, "widths": (2, 2, 4, 8)})[-1] == gulp
         assert radix_ops._args({**p, "widths": (2, 2, 4, 8), "C": 4097})[-1] == SCHED
+
+
+def test_cuda_aligned_ragged_rows_run_the_lean_decoders(backend):
+    """gemma-4's C = 5376 (5.25 blocks): _gemv accumulates the partial block
+    apart, and at a multiple of LEAN_RAGGED_ALIGN the twin shares the lean
+    kernels' layout, so the lean decoders serve those rows on CUDA."""
+    backend("cuda")
+    assert radix_ops._decoder((3, 8), False, True) == LEAN
+    assert radix_ops._decoder((2, 2, 4, 8), False, True) == GULP_CUDA
+    assert radix_ops._decoder((3, 8), False, False) == SCHED  # an odd C: the twin's layout
+    assert radix_ops._decoder((2, 2, 4, 8), False, False) == SCHED
+    assert radix_ops._decoder((2, 3, 8), False, True) == SCHED  # no lean decoder reads balanced
+    backend("cuda", "scheduled")
+    assert radix_ops._decoder((3, 8), False, True) == SCHED
+
+
+def test_rocm_aligned_ragged_rows_stay_scheduled_unless_asked(backend):
+    backend("rocm")
+    assert radix_ops._decoder((3, 8), False, True) == SCHED
+    assert radix_ops._decoder((2, 2, 4, 8), False, True) == SCHED  # measured on whole blocks only
+    backend("rocm", "lean")
+    assert radix_ops._decoder((3, 8), False, True) == LEAN
+    assert radix_ops._decoder((2, 2, 4, 8), False, True) == GULP
+    assert radix_ops._decoder((2, 2, 4, 8), False, False) == SCHED
+
+
+@pytest.mark.parametrize("C,family,want", [(4096, "cuda", LEAN), (5376, "cuda", LEAN), (3840, "cuda", LEAN),
+                                           (5380, "cuda", SCHED), (513, "cuda", SCHED), (5376, "rocm", SCHED)])
+def test_args_hands_the_kernels_the_rows_alignment(backend, C, family, want):
+    """radix_ops._args (every kernel's argument tail) asks _decoder with the
+    row's block and alignment facts."""
+    backend(family)
+    p = {"codec": "radix", "rx_data": "d", "rx_offsets": "o", "rx_palette": "p", "rx_schedule": "s",
+         "C": C, "block_size": 1024, "widths": (3, 8)}
+    assert radix_ops._args(p)[-1] == want

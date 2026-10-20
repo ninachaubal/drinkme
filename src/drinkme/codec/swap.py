@@ -238,10 +238,12 @@ class CompressedLinear(torch.nn.Module):
     # multi-column GEMV, not from the row loop: 2 <= M <= MC_MAX is mc's, and
     # mc is FLAT in weight reads like dense is, so the threshold is the
     # narrow question — does dense beat mc anywhere at or below MC_MAX? It is
-    # MC_MAX + 1 by construction, and not on speed alone: mc is bitwise the
-    # M=1 kernel per column and dense is not, so uniform mc through MC_MAX
-    # keeps every compressed Linear of an MTP verify batch in one numerics
-    # window, the serial decode step's. Routing per shape (dense beats mc
+    # MC_MAX + 1 by construction, and not on speed alone: every mc column is
+    # within the float64-oracle bound of the M=1 kernel's (bench/
+    # radix_mc_bitpin.py) and is the M=1 GEMV's fp32 dot in a different
+    # summation order, while dense is a different GEMM, so uniform mc through
+    # MC_MAX keeps every compressed Linear of an MTP verify batch in one
+    # numerics window. Routing per shape (dense beats mc
     # earlier on the small square attention projections than on the MLP
     # tensors that dominate a layer) might win a few percent; that has not
     # been measured.
@@ -292,9 +294,9 @@ class CompressedLinear(torch.nn.Module):
         Stock's F.linear(x, W, b) adds the bias to the fp32 accumulator
         before its single cast, and this is the same arithmetic: the bf16
         bias promotes into the fp32 `y` (one add, exact widening), then one
-        cast. Every arm rounds once, and the M=1 / multi-column contract (mc
-        is bitwise the M=1 kernel per column) holds through it because both
-        arrive here with the same fp32 rows."""
+        cast. Every arm rounds once: the multi-column arm's fp32 rows (each
+        column within the oracle's bound of the M=1 kernel's) get the same
+        bias-then-round tail the fused M=1 kernel applies in-kernel."""
         if self.bias is not None:
             y = y + self.bias
         return y.to(x.dtype).reshape(*shape[:-1], self.R)
@@ -315,8 +317,9 @@ class CompressedLinear(torch.nn.Module):
         multiply one row is never the move.
 
         2 <= M <= MC_MAX goes to the multi-column kernel unconditionally,
-        because it STRICTLY DOMINATES the row loop it replaced: identical
-        per-column numerics (bit-pinned) at 1/M the weight reads. There is no
+        because it STRICTLY DOMINATES the row loop it replaced: each column
+        within the float64-oracle bound of the M=1 kernel's
+        (bench/radix_mc_bitpin.py) at 1/M the weight reads. There is no
         threshold to measure between those two — the only measured crossover
         left is mc vs dense, which is what GEMM_MIN_ROWS now carries.
 
@@ -378,8 +381,8 @@ class CompressedLinear(torch.nn.Module):
             del W  # NO caching — VRAM is the product; one transient layer only
         elif route == "mc":
             # THE MULTI-COLUMN ARM: one read of the weights, M
-            # columns of activations, each column bitwise the M=1 kernel's
-            # answer (_gemv_cols).
+            # columns of activations, each column within the oracle's
+            # bound of the M=1 kernel's answer (_gemv_cols).
             xm = xf.float().contiguous()
             out = self._epilogue(self._gemv_cols(xm), x, shape)
         else:
@@ -399,8 +402,9 @@ class RadixCompressedLinear(CompressedLinear):
     CPU reference route and the M > MC_MAX loop inherited; the arm bodies
     radix's own:
 
-      gemv     radix_ops.gemv_fused — the scheduled decoder at the tensor's
-               launch-table row (codec/radix_schedule.py), fused epilogue
+      gemv     radix_ops.gemv_fused — the block decoder radix_ops._decoder
+               selects, at the tensor's launch-table row
+               (codec/radix_schedule.py), fused epilogue
                (bias in fp32, one rounding, bf16 out) — so this route
                bypasses _epilogue and the host-side `.float()` on x
       mc       radix_ops.gemv_mc — the multi-column kernel: each block

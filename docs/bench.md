@@ -176,8 +176,9 @@ The record carries `stock_spec_decode_tok_s_<prompt>` and
 `compressed_spec_decode_tok_s_<prompt>` for `agent`, `chat` and `code`, and
 `raw.spec` carries the settings, each prompt's hash and token count, and per
 arm and prompt the samples and the mean number of drafts each verify step
-accepted. Without a head, on the MLX runtime (which does not speculate), or
-under `--no-spec`, there are no such metrics and `raw.spec.skipped` says why.
+accepted. Without a head or under `--no-spec`, there are no such metrics and
+`raw.spec.skipped` says why. On the MLX runtime the pass runs the same way and
+`raw.spec` carries it, but the record publishes none of these metrics.
 The twin arm has none, and a stock arm that was not measured has none. The
 plain decode metrics are the same with and without the pass.
 
@@ -286,6 +287,20 @@ compression.
 The comment above `probe.HOST_LOAD_WARN_PER_CPU` lists the runs. For a
 comparable record, stop other work and run again.
 
+On a rented NVIDIA card the host matters even when it is idle. An eager decode
+step on an HBM card waits on kernel launches (an H100 ran Qwen3-8B's stock
+step in 18.9 ms against a 4.9 ms bandwidth bound), so the host CPU sets the
+eager arms' speed: one L40S ran the 8B's stock arm at 29.81 and 39.72 tok/s
+in two containers twelve minutes apart, and the slow run's container saw 21
+CPUs where the fast one's saw 32. Bench records the host CPU as
+`raw.host_cpu` (vendor, family, model and stepping from `/proc/cpuinfo`; a
+sandbox such as Modal's leaves `cpuInfo` as `unknown` but keeps these) and,
+on NVIDIA, nvidia-smi's clocks, power and clock-event reasons before and after
+each arm's timed passes as `raw.gpu_state`, and prints both under the ratios.
+Compare eager records across containers only with the same host CPU; a
+graph-mode record (`decode cudagraph` in the engine string) is far less
+sensitive to the host.
+
 <a id="the-served-ruler"></a>
 
 ### Server timing
@@ -298,7 +313,10 @@ Label any changes to serving defaults, including disabling the cache.
 [`bench/serve_drive.py`](../bench/serve_drive.py) enforces
 this by default: it reads the running server's `/health` and refuses to
 record a run whose prefix cache is off unless `--allow-cache-off` is passed,
-in which case the label gets a `-cache-off` suffix.
+in which case the label gets a `-cache-off` suffix. It refuses a server with
+the [suffix cache](serve.md#suffix-cache-reuse) on, whatever
+the flags, and `drinkme bench` builds its engine with it off: records are
+taken on the default configuration, and it is off by default.
 
 ### Loaders
 

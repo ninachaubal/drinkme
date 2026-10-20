@@ -5,7 +5,8 @@
 The torch runtime has end-to-end tool-calling and thinking checks for
 Qwen3-8B, Qwen3.8-27B, and gemma-4-31B-it, and image-input checks for the
 four models marked below. Model and runtime support are separate: [MLX
-supports dense Qwen3 text models only](metal.md#supported-scope).
+supports dense Qwen3 text models and the Qwen3.5 / Qwen3.8 text
+models](metal.md#supported-scope).
 
 | Model | Notes |
 |---|---|
@@ -78,8 +79,8 @@ cached, the missing KV estimate is reported. The largest candidate within
 The server selects the runtime before ranking models, using `--runtime`,
 then `DRINKME_RUNTIME`, then the host's default (`mlx` on Apple silicon,
 `torch` elsewhere). `drinkme.runtimes` filters candidates by model family.
-MLX supports dense Qwen3 only, so the menu reports Qwen3.8-27B and Qwen2.5-72B
-as unavailable on that runtime. Torch leaves family support to its loader.
+MLX supports dense Qwen3 and the Qwen3.5 / Qwen3.8 text models, so the menu
+reports Qwen2.5-72B as unavailable on that runtime. Torch leaves family support to its loader.
 
 Explicit model requests use the same support rules before downloading weights
 or packing. The check may fetch `config.json` to identify the model family.

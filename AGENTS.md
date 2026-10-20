@@ -86,7 +86,8 @@ environment: `PYTHONPATH=$PWD/src /path/to/drinkme/.venv/bin/python -m pytest te
 with the same variables. It takes a few minutes on a desktop CPU; read
 pytest's printed verdict. A passing suite does not validate GPU kernel dispatch, dtype handling,
 or device placement: each change type's hardware checks are in
-[checks](docs/checks.md).
+[checks](docs/checks.md). The [GPU lane](docs/testing.md#the-gpu-lane) is the
+same suite with the accelerator visible; it is GPU work, so ask first.
 
 ## Where things live
 

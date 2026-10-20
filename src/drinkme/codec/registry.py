@@ -28,8 +28,9 @@ THE KEY. (tensor_codec, layout, op, kernel):
                          prefill arm, and every bit gate
              GEMV        the M=1 kernel (radix_ops.gemv_fused)
              MC          the multi-column kernel, 2 <= M <= ops.MC_MAX
-             ROW_SUBSET  the draft-vocab row selection (no codec has one;
-                         the draft keeps the full head)
+             ROW_SUBSET  the draft-vocab row selection (radix_ops.gemv_rows:
+                         the M=1 GEMV over K of R rows; radix on triton
+                         only, every other key keeps the full head)
     kernel   the kernel family that would run it — not the torch/MLX
              RUNTIME and not the CUDA/ROCm/Metal hardware family, though
              on Metal the three coincide:
@@ -43,10 +44,12 @@ THE KEY. (tensor_codec, layout, op, kernel):
                          key out, because "there is no such kernel on CPU"
                          is a known fact, not an unknown one
              METAL       the MLX arm (drinkme.metal): the radix tensor (metal/
-                         gemv_radix's M=1 GEMV and metal/dense_radix's decode-
-                         to-weight dispatch whose transient bf16 weight is the
-                         M>1 dense arm — gated on the M4 by bench/radix_bitpin_
-                         mlx.py) and the raw fallback (engine_mlx
+                         gemv_radix's M=1 GEMV, its multi-column GEMV for the
+                         speculative verify's 2..MC_MAX rows, and metal/
+                         dense_radix's decode-to-weight dispatch whose
+                         transient bf16 weight is the prefill's dense arm —
+                         gated by bench/radix_bitpin_mlx.py) and the raw
+                         fallback (engine_mlx
                          .RawLinear: mlx's own bf16 matmul, DENSE only, as on
                          every kernel), nothing else
 
@@ -95,8 +98,9 @@ TABLE: dict[tuple[str, int, str, str], bool] = {
     (RADIX, 0, MC, TRITON): True,      # radix_ops.gemv_mc — bench/radix_mc_bitpin.py PASS:
     #                                    210 synthetic (tensor, M)
     #                                    cases + the real packs within the oracle bound
-    (RADIX, 0, ROW_SUBSET, TRITON): False,  # no draft-vocab subset kernel: the
-    #                                         draft keeps the full head
+    (RADIX, 0, ROW_SUBSET, TRITON): True,  # radix_ops.gemv_rows — bench/radix_subset_bitpin.py
+    #                                        PASS: its rows are gemv_fused's bit for bit at
+    #                                        every table row, spike and row/w4, every profile
     (RADIX, 0, DENSE, CPU): True,   # tests/test_radix_pack.py: toy pack -> serve loader on
     #                                 the CPU, logits bitwise stock; every tensor decodes
     #                                 bit-exact through radix_pack.decode_back_radix
@@ -109,9 +113,14 @@ TABLE: dict[tuple[str, int, str, str], bool] = {
     #                                   real Qwen3-8B tensors bitwise the safetensors digests
     (RADIX, 0, GEMV, METAL): True,    # metal.gemv_radix (engine_mlx.RadixLinear, M = 1) — same
     #                                   gate: float64 bound, bf16-x == fp32-x, fused epilogue
-    (RADIX, 0, MC, METAL): False,     # no multi-column kernel: 2 <= M is the dense arm (the
-    #                                   transient decode, not a row loop), so nothing is
-    #                                   lost by its absence
+    (RADIX, 0, MC, METAL): True,      # metal.gemv_radix._GEMV_MC (engine_mlx.RadixLinear,
+    #                                   2..gemv_radix.MC_MAX rows inside engine_mlx.
+    #                                   multi_column(): the speculative verify) —
+    #                                   bench/radix_bitpin_mlx.py PASS on the M6: every column
+    #                                   bitwise the M=1 kernel, every profile, paired and
+    #                                   unpaired rows, and --mc-pack over a real Qwen3.5-9B
+    #                                   pack and its mtp/ head. Prefill (M > 8, or outside
+    #                                   multi_column) is the DENSE row
     (RADIX, 0, ROW_SUBSET, METAL): False,
     # ---- raw (the fallback: bf16 bits verbatim, swap.RawLinear on torch,
     #      engine_mlx.RawLinear on Metal) --------------------------------------

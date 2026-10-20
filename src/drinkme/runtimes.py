@@ -3,9 +3,11 @@
 Two RUNTIMES serve (serve.resolve_runtime: `--runtime`, DRINKME_RUNTIME, then
 the host): `torch` (serving/engines.py — CUDA, ROCm, CPU) and `mlx`
 (serving/engine_mlx.py — Apple silicon, docs/metal.md). They do not serve
-the same families: the MLX engine serves dense Qwen3 text models only, and
-refuses the hybrid DeltaNet lineage (Qwen3.5 / Qwen3.8 / qwen3_next) and
-everything else by name. That refusal once
+the same families: the MLX engine serves dense Qwen3 text models and the
+Qwen3.5 / Qwen3.8 text models (the hybrid DeltaNet lineage's dense members,
+model_type qwen3_5: mlx-lm's qwen3_5 module and its Metal gated-delta
+kernel), and refuses qwen3_next, the MoE and everything else by name. That
+refusal once
 lived only inside the MLX loader, so the no-model picker (packs.build_
 candidates) offered Qwen3.8-27B to a 48 GiB Mac and Qwen2.5-72B to a 120 GiB
 one, and `serve --model` could download and pack a checkpoint the loader
@@ -15,7 +17,9 @@ Every selection door reads THIS module and nothing else:
   - suggest.Model rows carry a `model_type`, so the menu can be filtered
     without a config on disk;
   - packs.filter_for_runtime drops unsupported candidates from the no-model
-    pick and names each one in the summary;
+    pick and names each one in the summary (offer_refusal: refusal, and the
+    families the mlx runtime serves when named but does not offer yet,
+    MLX_NOT_OFFERED);
   - serve.run refuses an explicitly requested unsupported model BEFORE any
     download or pack (refusal_for_repo, from config.json alone);
   - engine_mlx.refuse_unsupported is this predicate at the loader.
@@ -31,19 +35,36 @@ from __future__ import annotations
 TORCH, MLX = "torch", "mlx"
 RUNTIMES = (TORCH, MLX)
 
-# mlx-lm model_type -> the model class module the MLX engine serves. One
-# entry, on purpose: adding a family means its packed Linears have been
-# walked through engine_mlx's toy gates and its real checkpoint through the
-# hardware verification in docs/metal.md. Dense Llama-shaped families would slot
-# in the same way; the hybrids would not.
-MLX_SUPPORTED_MODEL_TYPES = {"qwen3": "mlx_lm.models.qwen3"}
+# mlx-lm model_type -> the model class module the MLX engine serves. Adding a
+# family means its packed Linears have been walked through engine_mlx's toy
+# gates and its real checkpoint through the hardware verification in
+# docs/metal.md. qwen3_5 (the composite Qwen3.5 / Qwen3.8 checkpoint) and
+# qwen3_5_text (a text-only one) are the hybrid family: engine_mlx builds
+# mlx-lm's qwen3_5 TEXT model for both (engine_mlx.HYBRID_FAMILY).
+MLX_SUPPORTED_MODEL_TYPES = {"qwen3": "mlx_lm.models.qwen3",
+                             "qwen3_5": "mlx_lm.models.qwen3_5",
+                             "qwen3_5_text": "mlx_lm.models.qwen3_5"}
 
-# Families the MLX engine knows the NAME of and refuses out loud. A
-# model_type outside both tables is refused too, with a less specific line.
-MLX_HYBRID_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_text", "qwen3_next", "qwen3_5_moe"})
+# Families the MLX engine knows the NAME of and refuses out loud: the hybrid
+# lineage's members it does not serve. A model_type outside both tables is
+# refused too, with a less specific line.
+MLX_HYBRID_MODEL_TYPES = frozenset({"qwen3_next", "qwen3_5_moe"})
+
+# Families the mlx runtime SERVES when named (`serve --model`, `bench
+# --model`: refusal() is None for them) but the no-model picker does not
+# OFFER (offer_refusal). The hybrid family's Metal decode has been measured
+# on one machine and one model — an M6 mini, the Qwen3.5-9B: compressed
+# 12.64 tok/s against stock's 9.23, 1.37x — and never on the Qwen3.8-27B
+# the pick would hand a 48 GiB Mac in place of Qwen3-14B. Moving a family
+# out of this set is that decision, made on measurements.
+# Families the mlx runtime serves when named but the no-model pick does not offer. EMPTY since 2026-10-16:
+# Nina — "48gb mac offering the 27B is correct even if we have not tested this. perhaps someone will and
+# bench for us". The mechanism stays for the next family that should be named-only.
+MLX_NOT_OFFERED: frozenset[str] = frozenset()
 
 _MLX_SERVES = ("The mlx runtime serves DENSE Qwen3 text models (Qwen3-0.6B / 1.7B / 4B "
-               "/ 8B, from radix bf16 packs) only.")
+               "/ 8B) and the Qwen3.5 / Qwen3.8 text models (model_type qwen3_5), "
+               "from radix bf16 packs, only.")
 
 
 def model_type_of(config: dict | None) -> str | None:
@@ -72,16 +93,27 @@ def refusal(runtime: str, model_type: str | None) -> str | None:
         return (f"model family unknown (no config.json cached) — {_MLX_SERVES} "
                 "Name a Qwen3 with --model, or fetch the config first.")
     if model_type in MLX_HYBRID_MODEL_TYPES:
-        return (f"model_type {model_type!r} is a hybrid DeltaNet family (the Qwen3.5 / "
-                "qwen3_next lineage, e.g. the 27B): its linear-attention layers "
-                "run on the torch runtime's fla path and the mlx runtime has no "
-                f"kernel for them. {_MLX_SERVES}")
+        return (f"model_type {model_type!r} is a hybrid DeltaNet family the mlx runtime "
+                "does not serve (qwen3_next and the Qwen3.5 MoE run on the torch "
+                f"runtime). {_MLX_SERVES}")
     return (f"model_type {model_type!r} is not one the mlx runtime serves (it serves "
-            f"{sorted(MLX_SUPPORTED_MODEL_TYPES)}). Dense Qwen3 text models only.")
+            f"{sorted(MLX_SUPPORTED_MODEL_TYPES)}). {_MLX_SERVES}")
 
 
 def supported(runtime: str, model_type: str | None) -> bool:
     return refusal(runtime, model_type) is None
+
+
+def offer_refusal(runtime: str, model_type: str | None) -> str | None:
+    """The no-model picker's door (packs.filter_for_runtime): refusal(), and
+    on the mlx runtime also the families it serves only when named
+    (MLX_NOT_OFFERED)."""
+    reason = refusal(runtime, model_type)
+    if reason is not None or runtime != MLX or model_type not in MLX_NOT_OFFERED:
+        return reason
+    return (f"model_type {model_type!r} (the Qwen3.5 / Qwen3.8 text models) is served on "
+            "the mlx runtime when named with --model, but the no-model pick does not "
+            "offer it yet")
 
 
 def refusal_for_repo(runtime: str, repo: str, revision: str | None,

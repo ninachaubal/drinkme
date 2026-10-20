@@ -267,14 +267,15 @@ def build_candidates(local: list[LocalPack], gemma_ok: bool = False) -> list[Can
 def filter_for_runtime(candidates: list[Candidate],
                        runtime: str) -> tuple[list[Candidate], list[tuple[Candidate, str]]]:
     """The candidates `runtime` can serve, and (candidate, reason) for each
-    one it cannot — runtimes.refusal, the one runtime-capability predicate,
-    applied BEFORE the fit ranking so the no-model pick never proposes a
-    family the runtime's loader would refuse after the download and the
-    pack (for example Qwen3.8-27B to a 48 GiB Mac). The torch
-    runtime excludes nothing here."""
+    one it cannot — runtimes.offer_refusal, the runtime-capability predicate
+    with the families the mlx runtime serves only when named (runtimes.
+    MLX_NOT_OFFERED), applied BEFORE the fit ranking so the no-model pick
+    never proposes a family the runtime's loader would refuse after the
+    download and the pack, nor one it does not offer yet (for example
+    Qwen3.8-27B to a 48 GiB Mac). The torch runtime excludes nothing here."""
     kept, excluded = [], []
     for c in candidates:
-        reason = runtimes.refusal(runtime, c.model_type)
+        reason = runtimes.offer_refusal(runtime, c.model_type)
         (kept if reason is None else excluded).append(c if reason is None else (c, reason))
     return kept, excluded
 
@@ -348,7 +349,16 @@ def checkpoints_estimate(explicit: int | None) -> int:
     return n if n >= 0 else ctx_checkpoints.DEFAULT_MAX
 
 
-def checkpoint_gib(config: dict, ctx: int, slots: int, n_max: int) -> float:
+def suffix_estimate(explicit: bool | None) -> bool:
+    """Is the suffix cache on for the no-model charge: --suffix-cache, else
+    DRINKME_SUFFIX_CACHE, read silently like checkpoints_estimate."""
+    from .serving import suffix_cache
+
+    return suffix_cache.enabled_from_env(explicit or None, warn=False)
+
+
+def checkpoint_gib(config: dict, ctx: int, slots: int, n_max: int,
+                   suffix: bool = False) -> float:
     """What a model's context checkpoints can hold at most, in GiB: the
     count the rules allow at this ctx (ctx_checkpoints.max_held) times one
     checkpoint's bytes (ctx_checkpoints.config_bytes: bf16 rings and conv
@@ -357,12 +367,21 @@ def checkpoint_gib(config: dict, ctx: int, slots: int, n_max: int) -> float:
     (`vision_config`) is charged its media-end checkpoints too
     (ctx_checkpoints.py, MEDIA ENDS; DRINKME_MEDIA_CHECKPOINTS read
     silently): the serve may read images, and charging them when it does
-    not is the safe side of an estimate."""
-    from .serving import ctx_checkpoints
+    not is the safe side of an estimate. With `suffix` (--suffix-cache) one
+    more checkpoint's worth, once: the linear-attention snapshot the suffix
+    cache takes (serving/suffix_cache.py), which the engine charges the
+    same way, and only where it would serve: a family it is checked for,
+    with linear-attention layers and no sliding ones (suffix_cache.unsupported)."""
+    from .serving import ctx_checkpoints, suffix_cache
 
     one = ctx_checkpoints.config_bytes(config, 2, ctx)
     media = ctx_checkpoints.media_from_env(warn=False) if "vision_config" in config else 0
-    return one * ctx_checkpoints.max_held(n_max, ctx, media=media) * slots / GIB
+    tc = config.get("text_config", config)
+    types = set(tc.get("layer_types") or ())
+    snaps = (tc.get("model_type") in suffix_cache.FAMILIES and "linear_attention" in types
+             and not types & {"sliding_attention", "chunked_attention"})
+    snap = one if suffix and slots and snaps else 0
+    return (one * ctx_checkpoints.max_held(n_max, ctx, media=media) * slots + snap) / GIB
 
 
 def hardware_budget() -> tuple[float | None, str]:
@@ -453,12 +472,14 @@ class Fit:
 
 
 def rank_fits(budget_gib: float, candidates: list[Candidate], ctx: int,
-             slots: int, ckpts: int | None = None, platform: str | None = None) -> list[Fit]:
+             slots: int, ckpts: int | None = None, platform: str | None = None,
+             suffix: bool = False) -> list[Fit]:
     """Per candidate: (resident + kv_per_token(config) x ctx x slots +
     checkpoint_gib(config, ctx, slots, ckpts) + mtp_head_gib + CUDA graphs)
     x FIT_HEADROOM <= budget_gib — suggest.FIT_HEADROOM, the one number three call sites
     already share; this is not a second headroom. `ckpts` is the context
-    checkpoints per slot (checkpoints_estimate; None = llama.cpp's 32). The
+    checkpoints per slot (checkpoints_estimate; None = llama.cpp's 32), and
+    `suffix` the suffix cache's snapshot with them (suffix_estimate). The
     graphs are serving/cudagraph_fit.charge_bytes per slot, charged only
     when `platform` is "cuda" (graph_platform) and the family graphs. The
     per-slot FIXED state cost (serving/checkpoint.py's own module docstring)
@@ -479,7 +500,7 @@ def rank_fits(budget_gib: float, candidates: list[Candidate], ctx: int,
     for c in candidates:
         if c.config is not None:
             kv_gib = kv_gib_per_token(c.config) * ctx * slots
-            ckpt_gib = checkpoint_gib(c.config, ctx, slots, n_ckpt)
+            ckpt_gib = checkpoint_gib(c.config, ctx, slots, n_ckpt, suffix)
             note = None
         else:
             kv_gib = ckpt_gib = 0.0

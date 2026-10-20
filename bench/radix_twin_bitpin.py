@@ -28,9 +28,9 @@ claim is BITWISE equality of the two modules' outputs:
             one).
   tensors   fixtures (the 65,536 bf16 bit patterns, NaN positions compared
             as positions; ragged shapes), synthetic weights at real layer
-            widths (Qwen3-0.6B, Qwen3-8B, Qwen2.5-7B and a Qwen2.5-72B
-            down_proj-width row: C = 3584, 18944 and 29568 are not multiples
-            of the 1024-weight block), and — with the packs present — the
+            widths (Qwen3-0.6B, Qwen3-8B, Qwen2.5-7B, gemma-4-31B and a
+            Qwen2.5-72B down_proj-width row: C = 3584, 18944, 5376 and 29568
+            are not multiples of the 1024-weight block), and — with the packs present — the
             real Qwen3-8B layer-0 tensors and lm_head off the sip pack and
             layer 0 off the gulp pack (bench/parity_common.py), every
             profile (sip, balanced, gulp) for the fixtures and synthetics.
@@ -118,6 +118,9 @@ REAL_WIDTHS = {
     "qwen3-0.6b": ((2048, 1024), (1024, 1024), (1024, 2048), (3072, 1024), (1024, 3072)),
     "qwen3-8b": ((4096, 4096), (1024, 4096), (12288, 4096), (4096, 12288)),
     "qwen2.5-7b": ((3584, 3584), (18944, 3584), (3584, 18944)),
+    # gemma-4-31B's q/k/v and gate/up rows: C = 5376, 5.25 blocks, the
+    # lean decoders' aligned ragged rows on CUDA (radix_ops.LEAN_RAGGED_ALIGN)
+    "gemma-4-31b": ((4096, 5376), (21504, 5376)),
     "qwen2.5-72b-row": ((1024, 29568),),
     "head-class": ((32768, 1024),),
 }
@@ -130,11 +133,13 @@ DEVICE = "cuda"  # a module global so a harness smoke can run the logic elsewher
 
 def _launch(tiles, warps, mc_tiles, mc_warps, label) -> dict:
     return {"gemv_tiles": int(tiles), "gemv_warps": int(warps), "mc_tiles": int(mc_tiles),
-            "mc_warps": int(mc_warps), "shape_class": "", "family": "", "box_class": "", "source": label}
+            "mc_warps": int(mc_warps), "mc_scalar": False, "shape_class": "", "family": "", "box_class": "",
+            "source": label}
 
 
 def _cfg(launch: dict) -> tuple:
-    return tuple(int(launch[k]) for k in ("gemv_tiles", "gemv_warps", "mc_tiles", "mc_warps"))
+    return tuple(int(launch[k]) for k in ("gemv_tiles", "gemv_warps", "mc_tiles", "mc_warps")) + \
+        (bool(launch.get("mc_scalar", False)),)
 
 
 def schedules(R: int, C: int, B: int, widths, grid: bool) -> list[tuple[str, dict, bool]]:
@@ -374,8 +379,12 @@ def _compile_one(job):
         sig = {"out": "*fp32", "x": f"*{xdt}", "data": "*u32", "offsets": "*u32",
                "palette": "*u32", "schedule": "*u16", "scale": "*u32"}
         const = dict(C=C, M=7, E=8, WIDTHS=widths, B=1024, DECODER=2, TILES=tiles, SPLITS=splits, MC=mc)
-    if raw is not None:
+    if raw is not None or kind != "gemv":
+        # ASTSource takes every parameter: _gemv_mc's RAW and SCALAR
+        # (the served accumulator, False) are spelled out
         const["RAW"] = bool(raw)
+        if kind != "gemv":
+            const["SCALAR"] = False
         if raw:
             sig["data"] = "*bf16"
     hip = TARGETS[target][0] == "hip"
@@ -588,7 +597,7 @@ def main() -> int:
     ap.add_argument("--real-arms", nargs="*", default=["sip", "gulp"])
     ap.add_argument("--compile", action="store_true", help="CPU only: the compiled-kernel comparison")
     ap.add_argument("--targets", nargs="*", default=list(TARGETS))
-    ap.add_argument("--widths-c", nargs="*", type=int, default=[4096, 3584, 18944])
+    ap.add_argument("--widths-c", nargs="*", type=int, default=[4096, 3584, 18944, 5376])
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--_dump", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--dump-raw", default="none", help=argparse.SUPPRESS)

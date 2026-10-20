@@ -20,7 +20,7 @@ where the concept matches:
 drinkme-specific, no vLLM analog (this server's own shape — N whole-cache
 prefix SLOTS, not vLLM's block allocator, and the abort/4xx-reason lines
 an operator's post-mortem needs):
-  drinkme_prefix_slot_events_total{event=hit|restore|miss|evict}
+  drinkme_prefix_slot_events_total{event=hit|restore|suffix|miss|evict}
   drinkme_prefix_slot_occupancy
   drinkme_aborted_streams_total
   drinkme_4xx_total{status,reason}
@@ -132,7 +132,7 @@ INTER_TOKEN_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 
 REQUESTS = Counter()                 # route, status
 INFLIGHT = Gauge()                   # unlabeled
-SLOT_EVENTS = Counter()              # event = hit | restore | miss | evict
+SLOT_EVENTS = Counter()              # event = hit | restore | suffix | miss | evict
 SLOT_OCCUPANCY = Gauge()             # unlabeled: whole slots currently filled
 TTFT = Histogram(TTFT_BUCKETS)       # unlabeled, seconds
 INTER_TOKEN = Histogram(INTER_TOKEN_BUCKETS)  # unlabeled, seconds
@@ -172,12 +172,14 @@ _ALWAYS_VISIBLE = (
 
 
 def record_slot_event(event: str) -> None:
-    """event in {"hit", "restore", "miss", "evict"} — the outcomes of
-    engines.py's pick_slot call site: `hit` = the prompt EXTENDED an existing
-    slot (the code's own word for it — engines.py's module docstring and
-    pick_slot's), `restore` = the prompt parted from a slot and was served up
-    to a shared prefix by a rewind or a context checkpoint
-    (serving/ctx_checkpoints.py), `miss` = an empty (never-used) slot was
+    """event in {"hit", "restore", "suffix", "miss", "evict"} — the outcomes
+    of engines.py's pick_slot call site: `hit` = the prompt EXTENDED an
+    existing slot (the code's own word for it — engines.py's module docstring
+    and pick_slot's), `restore` = the prompt parted from a slot and was
+    served up to a shared prefix by a rewind or a context checkpoint
+    (serving/ctx_checkpoints.py), `suffix` = it parted from a slot and was
+    served by suffix cache reuse (serving/suffix_cache.py,
+    only with --suffix-cache), `miss` = an empty (never-used) slot was
     filled cold, `evict` = a slot that already held a different conversation
     was reset cold."""
     SLOT_EVENTS.inc({"event": event})
@@ -322,7 +324,7 @@ def render() -> str:
     _render_counter(lines, "drinkme_requests_total",
                     "HTTP requests by route and response status.", REQUESTS)
     _render_counter(lines, "drinkme_prefix_slot_events_total",
-                    "Prefix-cache slot picks by outcome (hit/restore/miss/evict).", SLOT_EVENTS)
+                    "Prefix-cache slot picks by outcome (hit/restore/suffix/miss/evict).", SLOT_EVENTS)
     _render_counter(lines, "drinkme_4xx_total",
                     "4xx responses by status and reason code.", ERRORS_4XX)
     _render_histogram(lines, "drinkme_ttft_seconds",

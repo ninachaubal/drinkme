@@ -12,7 +12,8 @@ the same bytes and the same tying rule as engines.load_compressed.
 model, so `--stock` and the bench's stock arm are the Mac community's baseline
 through drinkme's server and nothing else changes.
 
-SCOPE: DENSE Qwen3 text models (0.6B / 1.7B / 4B / 8B), packed either way
+SCOPE: DENSE Qwen3 text models (0.6B / 1.7B / 4B / 8B) and the Qwen3.5 /
+Qwen3.8 text models (the hybrid family, HYBRID_FAMILY: below), packed either way
 the format allows and chosen PER TENSOR by the scalars every pack tensor
 carries — a radix tensor (the bf16 codec, `codec: "radix"`) is RadixLinear
 over metal/gemv_radix.py and
@@ -21,10 +22,22 @@ docs/metal.md#the-bf16-codec-on-metal); the raw fallback (`codec: "raw"`, a tens
 radix would have expanded) is RawLinear, the bf16 bits through mlx's own
 matmul. A pack of another format version is refused by name before any
 tensor is read (codec/pack.py), and so is a pack cut from an FP8 checkpoint
-(the one line). The hybrid
-DeltaNet 27B (Qwen3.5 / qwen3_next lineage) is refused at load, by name —
-its linear attention layers are the torch engine's fla path, and nothing
-here speaks them.
+(the one line).
+
+THE HYBRID FAMILY (model_type qwen3_5 / qwen3_5_text): mlx-lm's own qwen3_5
+TEXT model (build_skeleton) — its GatedDeltaNet layers on mlx-lm's Metal
+gated-delta kernel (which mlx-lm takes in inference mode only: build_skeleton
+and MLXEngine both call eval()), its gated full-attention layers, the composite
+checkpoint's vision tower not built (no image input here) — with every
+Linear the pack carries a packed module, as on the dense family. The
+checkpoint streams in under the text model's names (checkpoint_name) and as
+mlx-lm 0.31.3's sanitize leaves it (sanitize_hybrid: the conv layout, the
++1 on the zero-centred norms, the F32 tensors kept F32), so the stock arm is
+mlx-lm's own arithmetic over the checkpoint; the fit check charges the
+attention layers' KV only and the GatedDeltaNet state per request
+(state_bytes). The checkpoint's MTP head (`mtp.*`) is serving/mtp_mlx.py's.
+qwen3_next and the Qwen3.5 MoE are refused at load, by name
+(drinkme.runtimes).
 
 TWO COMPUTE PATHS, ONE SWITCH (RadixLinear.path):
 
@@ -33,8 +46,11 @@ TWO COMPUTE PATHS, ONE SWITCH (RadixLinear.path):
                  transient bf16 weight (one Linear at a time, 2 B/weight,
                  dropped by the graph as soon as the matmul has read it)
                  through mx.matmul, the torch side's prefill arm rather than
-                 a row loop. There is no multi-column kernel (registry:
-                 (radix, 0, mc, metal) is False); 2 <= M is the dense arm.
+                 a row loop. The speculative verify's batch (2..
+                 gemv_radix.MC_MAX rows, inside multi_column() only) takes the
+                 multi-column GEMV instead: the weights decoded once for all
+                 its rows, each row the M=1 kernel's bits (registry:
+                 (radix, 0, mc, metal)).
   "reference"  — the CPU oracle's decode and the same matmul, on CPU mlx
                  too. This is the ONLY path a machine without Metal can
                  run — the Linux dev machine tests the whole engine through it —
@@ -85,7 +101,11 @@ WHAT IS NOT HERE (v0, each named so nobody has to discover it):
   - no sleep/wake, no persisted slots: the HTTP layer answers 501 for
     /sleep and /wake_up by the seam's optional-method rule, and SIGTERM has
     nothing to persist.
-  - no MTP / n-gram speculation: one token per step, always.
+  - speculation IS here (serving/speculator_np.py, serving/mtp_mlx.py):
+    DRINKME_SPEC / --spec as on the torch engine — auto = the checkpoint's
+    MTP head when the loader loaded one (the hybrid family), else the
+    n-gram lookup — with the same accept rules, adaptive bail and re-arm.
+    `--spec off` is the one-token-per-step loop below, unchanged.
   - no chunked prefill: the prompt is one forward (the torch engine splits
     it at 4096 tokens, serving/prefill.py), so its activations grow with
     the prompt and the fit check charges them at the full ctx
@@ -124,7 +144,8 @@ memory pool; resident; one transient tensor; KV and the prefill's
 activations at the allocated ctx; headroom — fit_check), against the
 smaller of two budgets: mx.device_info()'s max_recommended_working_set_size
 and what macOS would hand this process now (_host_budget: vm_stat's free,
-inactive, speculative and purgeable pages, plus what mlx already holds —
+inactive, speculative and purgeable pages and the active file cache,
+fit.parse_vm_stat, plus what mlx already holds —
 the working set is 16 GiB on a 24 GB M4 whoever else is using it). It
 REFUSES with the arithmetic printed when the need x suggest.FIT_HEADROOM
 does not fit, naming both budgets, the one that bound and the largest
@@ -219,6 +240,30 @@ def device_name() -> str:
 # ---------------------------------------------------------- the Linear ----
 
 
+# Inside multi_column(), a fused RadixLinear serves 2..gemv_radix.MC_MAX bf16
+# rows through the multi-column kernel (gemv_radix._GEMV_MC: the weights
+# decoded once for the batch, each row the decode step's bits) instead of
+# the dense arm. Only the speculative cycle asks (serving/mtp_mlx.py: the
+# verify and the head's rebuild), so a short prompt's prefill, and every
+# forward with speculation off, keeps the dense arm and its bits.
+_MULTI_COLUMN = False
+
+
+class multi_column:
+    """The scope in which RadixLinear takes the multi-column kernel for a
+    small batch (_MULTI_COLUMN). Re-entrant; restores the old value."""
+
+    def __enter__(self):
+        global _MULTI_COLUMN
+        self._was, _MULTI_COLUMN = _MULTI_COLUMN, True
+        return self
+
+    def __exit__(self, *exc):
+        global _MULTI_COLUMN
+        _MULTI_COLUMN = self._was
+        return False
+
+
 def biased_matmul(xf: mx.array, W: mx.array, bias: mx.array) -> mx.array:
     """xf [M, C] @ W.T + bias with the bias in the fp32 ACCUMULATOR and one
     rounding to xf's dtype — stock F.linear's epilogue, the torch
@@ -290,6 +335,8 @@ class RadixLinear(nn.Module):
         self._res = gemv_radix.resident(pack)
         self.R, self.C = self._res["R"], self._res["C"]
         self.tensor_codec, self.layout = registry.RADIX, 0
+        # the multi-column row (the speculative verify's batch, multi_column())
+        self._mc = registry.supported(registry.RADIX, 0, registry.MC, registry.METAL)
         self.path = path or default_path()
         if bias is not None:
             self.bias = bias
@@ -317,6 +364,11 @@ class RadixLinear(nn.Module):
                 and self.C >= gemv_radix.MIN_BOUND and "bias" not in self):
             # the decode step: one graph node, the same kernel and bits as below
             return gemv_radix.gemv_radix_step(self._res, x, (*shape[:-1], self.R))
+        if (_MULTI_COLUMN and self._mc and self.path == "fused" and x.dtype == mx.bfloat16
+                and "bias" not in self and gemv_radix.mc_supported(self._res, x.size // self.C)):
+            # a speculative verify's batch (multi_column()): the weights read
+            # once for all its rows, each row the decode step's bits
+            return gemv_radix.gemv_radix_mc(self._res, x, x.size // self.C, (*shape[:-1], self.R))
         xf = x.reshape(-1, self.C)
         if self.path == "fused" and xf.shape[0] == 1:
             xr = xf[0] if x.dtype in (mx.bfloat16, mx.float32) else xf[0].astype(mx.float32)
@@ -483,90 +535,11 @@ def make_module_mlx(pack: dict, bias=None, path: str | None = None,
 
 # ------------------------------------------------------------ sampling ----
 
-
-def _penalize(logits: np.ndarray, params: SampleParams, prev_ids, gen_ids) -> np.ndarray:
-    """sampling._penalize in numpy: a private float32 copy with the
-    repetition penalty (HF's divide-positive / multiply-negative over
-    prompt+generated) then OpenAI's additive presence + frequency*count
-    over generated only. Same ops, same order."""
-    logits = np.array(logits, dtype=np.float32, copy=True)
-    if params.repetition_penalty != 1.0 and prev_ids:
-        idx = np.fromiter(sorted({int(i) for i in prev_ids}), dtype=np.int64)
-        picked = logits[idx]
-        logits[idx] = np.where(picked > 0, picked / params.repetition_penalty,
-                               picked * params.repetition_penalty)
-    if (params.presence_penalty or params.frequency_penalty) and gen_ids:
-        ids, counts = np.unique(np.asarray(list(gen_ids), dtype=np.int64),
-                                return_counts=True)
-        logits[ids] -= params.presence_penalty + params.frequency_penalty * counts.astype(np.float32)
-    return logits
-
-
-def _shape(logits: np.ndarray, params: SampleParams) -> None:
-    """sampling._shape in numpy, in place: temperature, top_k (ties at the
-    kth value survive), top_p (the crossing token stays; at least one token
-    always survives)."""
-    logits /= params.temperature
-    n = logits.shape[0]
-    if 0 < params.top_k < n:
-        kth = np.partition(logits, n - params.top_k)[n - params.top_k]
-        logits[logits < kth] = -np.inf
-    if params.top_p < 1.0:
-        order = np.argsort(-logits, kind="stable")
-        srt = logits[order]
-        m = srt.max()
-        probs = np.exp(srt - m)
-        probs /= probs.sum()
-        cum = np.cumsum(probs)
-        srt[(cum - probs) > params.top_p] = -np.inf
-        logits[:] = -np.inf
-        logits[order] = srt
-
-
-def sample_next(logits: np.ndarray, params: SampleParams, rng, prev_ids=None,
-                gen_ids=None) -> int:
-    """One decode step, logits [V] -> token id, sampling.sample_next's order
-    on the host. `rng` is the request's np.random.Generator (None for a
-    greedy request, which never draws)."""
-    row = _penalize(logits, params, prev_ids, gen_ids)
-    if params.temperature == 0:
-        return int(np.argmax(row))
-    _shape(row, params)
-    m = row.max()
-    probs = np.exp(row - m)
-    probs /= probs.sum()
-    u = rng.random()
-    return int(min(np.searchsorted(np.cumsum(probs), u, side="right"), len(probs) - 1))
-
-
-def pick_token(logits: np.ndarray, params: SampleParams, rng, prev_ids, gen_ids,
-               eos_ids, decode, constraint, cur: str | None = None) -> int:
-    """constrain.pick_token's loop on the host row: sample through the normal
-    pipeline, ban a candidate whose decoded text goes FAIL, resample; EOS
-    allowed iff the text so far is COMPLETE. The JsonConstraint itself is
-    torch-free; only the row it bans on had to change representation."""
-    from .constrain import COMPLETE, FAIL
-
-    row = np.array(logits, dtype=np.float32, copy=True)
-    if cur is None:
-        cur = decode(gen_ids)
-    live = int(np.isfinite(row).sum())
-    banned: set[int] = set()
-    while True:
-        if len(banned) >= live:
-            raise RuntimeError("constrained decode: every candidate token was banned")
-        tok = sample_next(row, params, rng, prev_ids=prev_ids, gen_ids=gen_ids)
-        if tok in banned:
-            raise RuntimeError("constrained decode: the row is not sane (NaN?)")
-        if tok in eos_ids:
-            if constraint.status(cur) == COMPLETE:
-                return tok
-        else:
-            cand = decode(gen_ids + [tok])
-            if len(cand) > len(cur) and constraint.status(cand) != FAIL:
-                return tok
-        row[tok] = -np.inf
-        banned.add(tok)
+# The sampler restates serving/sampling.py in numpy on the host row; it lives
+# in serving/sampling_np.py (no mlx, no torch) so the speculative verify's
+# state machine can share it on a machine without mlx, and its names stay
+# importable from here.
+from .sampling_np import _penalize, _shape, pick_token, sample_next, sample_probs  # noqa: E402,F401
 
 
 # -------------------------------------------------------------- engine ----
@@ -590,6 +563,28 @@ DECODE_EVAL_EVERY = 2
 _LAYERWISE_MODULES = frozenset({"mlx_lm.models.qwen3"})
 
 
+def forward_hidden(model, x: mx.array, cache=None) -> mx.array:
+    """The backbone over the token ids `x` ([1, T] int32) against `cache`:
+    the post-norm hidden states [1, T, hidden], not yet evaluated — what
+    the output head reads, and what the MTP head drafts from
+    (serving/mtp_mlx.py). At T = 1 (decode) the graph is the one
+    Model.__call__ builds, handed to the GPU (mx.async_eval) every
+    DECODE_EVAL_EVERY layers (last_row_logits)."""
+    inner = model.model
+    if cache is None or x.shape[1] != 1 or type(inner).__module__ not in _LAYERWISE_MODULES:
+        return inner(x, cache=cache)
+    from mlx_lm.models.base import create_attention_mask
+
+    # mlx-lm's Qwen3Model.__call__, layer by layer
+    h = inner.embed_tokens(x)
+    mask = create_attention_mask(h, cache[0])
+    for i, (layer, c) in enumerate(zip(inner.layers, cache)):
+        h = layer(h, mask, c)
+        if (i + 1) % DECODE_EVAL_EVERY == 0:
+            mx.async_eval(h)
+    return inner.norm(h)
+
+
 def last_row_logits(model, ids: list[int], cache=None) -> mx.array:
     """The LAST position's logits after `ids` as a float32 [vocab] row, not
     yet evaluated: the backbone over the prompt, the head over the last hidden
@@ -601,22 +596,35 @@ def last_row_logits(model, ids: list[int], cache=None) -> mx.array:
     while the GPU runs the last ones instead of before the GPU starts: the
     same ops in the same order, the same bits (tests/test_serving_engine_mlx.py);
     on an M4's Qwen3-4B +5.5% decode on the compressed arm, +0.8% on stock."""
-    x = mx.array([ids], dtype=mx.int32)
-    inner = model.model
-    if cache is None or x.shape[1] != 1 or type(inner).__module__ not in _LAYERWISE_MODULES:
-        h = inner(x, cache=cache)
-    else:
-        from mlx_lm.models.base import create_attention_mask
-
-        # mlx-lm's Qwen3Model.__call__, layer by layer
-        h = inner.embed_tokens(x)
-        mask = create_attention_mask(h, cache[0])
-        for i, (layer, c) in enumerate(zip(inner.layers, cache)):
-            h = layer(h, mask, c)
-            if (i + 1) % DECODE_EVAL_EVERY == 0:
-                mx.async_eval(h)
-        h = inner.norm(h)
+    h = forward_hidden(model, mx.array([ids], dtype=mx.int32), cache)
     return _head(model, h[:, -1:, :])[0, -1].astype(mx.float32)
+
+
+# AUTO's draft depth on this engine: 2 drafts (a 3-row verify), measured on
+# the M6 mini (Qwen3.5-9B, the bench's agent / chat / code prompts, 256
+# greedy tokens, the median of three reps per depth, plain decode 12.9 tok/s
+# compressed and 9.2 stock, drinkme 1.2.0: the GatedDeltaNet layers on
+# mlx-lm's kernel, build_skeleton): the best single depth over both arms —
+# compressed 18.88 / 21.33 / 21.40 tok/s at depth 2 against 18.99 / 20.08 /
+# 20.55 at 1, 16.86 / 19.26 / 20.59 at 3 and 14.90 / 16.89 / 18.22 at 4;
+# stock 15.00 / 17.37 / 18.31 at 2 against 13.75 / 14.78 / 15.13 at 1,
+# 15.30 / 17.54 / 19.71 at 3 and 14.76 / 16.53 / 20.14 at 4 (summed over
+# both arms and the three prompts: 112.3 at 2, 109.3 at 3, 103.3 at 1, 101.4
+# at 4). On the compressed arm each verify row past the second costs about
+# a fifth of a decode step (gemv_radix._GEMV_MC is ALU-bound there) and each
+# draft step a tenth (the head's full-vocabulary lm_head). The torch
+# engine's default (spec_env.DEFAULT_DEPTH, 4) is its own measurement;
+# DRINKME_MTP_DEPTH pins either.
+MTP_DEPTH = 2
+
+
+def _too_deep(k: int) -> str:
+    """The plan's line for a pinned depth past the multi-column window."""
+    return (f"DRINKME_MTP_DEPTH={k} puts the verify batch at M={k + 1} rows, past the "
+            f"multi-column kernel's {gemv_radix.MC_MAX} (metal/gemv_radix.py): on the "
+            "compressed arm every packed Linear of each verify then takes the dense arm, a "
+            f"transient bf16 copy of its weight per verify. Depth {gemv_radix.MC_MAX - 1} is "
+            "the deepest on the kernel.")
 
 
 class MLXEngine:
@@ -624,8 +632,26 @@ class MLXEngine:
 
     def __init__(self, model, tokenizer, model_id: str, arm: str, meta: dict,
                  ctx: int, gen_defaults: gen_config.GenDefaults | None = None,
-                 path: str | None = None, resident_bytes: int = 0):
+                 path: str | None = None, resident_bytes: int = 0, mtp_head=None):
+        # inference mode over the whole tree as served (build_skeleton's
+        # docstring: the hybrid family's GatedDeltaNet takes the Metal kernel
+        # only outside training mode). Every module the loaders swap in after
+        # build_skeleton (the packed Linears, a BiasedLinear) and the MTP head
+        # is constructed in mlx's default training mode; eval() reaches them
+        # all here.
+        model.eval()
+        if mtp_head is not None:
+            mtp_head.eval()
         self.model = model
+        # the checkpoint's MTP draft head (serving/mtp_mlx.py), or None; both
+        # arms load it alike (mtp_mlx.head_for_engine), as on the torch engine
+        self.mtp_head = mtp_head
+        # the speculation plan (serving/speculator_np.plan_from_env), read
+        # at the first generation, as HFEngine reads its own; None = not yet
+        self._spec_plan = None
+        # the last request's Speculator.stats(), None when it decoded
+        # serially: what the bench's speculation pass reads (arms_mlx)
+        self.last_spec_stats = None
         self.tok = tokenizer
         self.model_id = model_id
         self.arm = arm
@@ -736,6 +762,23 @@ class MLXEngine:
             mx.clear_cache()
         return cached
 
+    def spec_plan(self):
+        """This engine's speculation plan (speculator_np.plan_from_env), read
+        once: DRINKME_SPEC's mode against whether a head is resident, the
+        draft depth (AUTO: MTP_DEPTH) against the multi-column kernel's
+        window (gemv_radix.MC_MAX - 1 drafts), the lookup's and the bail's
+        knobs."""
+        if self._spec_plan is None:
+            from .speculator_np import plan_from_env
+
+            self._spec_plan = plan_from_env(self.mtp_head is not None, gemv_radix.MC_MAX - 1,
+                                            _too_deep, depth_default=MTP_DEPTH)
+            p = self._spec_plan
+            if p.mode != "off":
+                print(f"[drinkme] speculation: {p.mode}, {p.depth} drafts per cycle "
+                      f"(DRINKME_SPEC=off serves one token per step)", flush=True)
+        return self._spec_plan
+
     def prefill_logits(self, ids: list[int]) -> np.ndarray:
         """The next-token logits after `ids`, fresh cache — what the toy
         tests compare against the torch engine's."""
@@ -784,13 +827,71 @@ class MLXEngine:
         finish = "stop"
         n = 0
         cache = make_prompt_cache(self.model)  # per request: no prefix cache (module docstring)
+        # speculative decoding (serving/speculator_np.py, serving/mtp_mlx.py),
+        # or None for the serial loop below, which is then exactly the loop
+        # this engine always ran. `pending` holds tokens a cycle decided and
+        # the loop has not delivered yet; `from_cycle` how many of the current
+        # cycle's tokens reached all_ids (Speculator.finish's argument)
+        spec = None
+        plan = self.spec_plan()
+        if plan.mode != "off":
+            from .mtp_mlx import MLXTarget
+            from .speculator_np import maybe_speculate
+
+            spec = maybe_speculate(MLXTarget(self.model, cache), self.mtp_head, params, plan)
+        self.last_spec_stats = None
+        pending: list[int] = []
+        from_cycle = 0
+
+        def with_history(extra, fn):
+            """fn() with the id lists EXTENDED by `extra` (the tokens this
+            cycle has decided ahead of the row asked about), then truncated
+            back: a verify or draft row sees the history the serial loop
+            would have shown it (engines.py's helper)."""
+            k = len(extra)
+            all_ids.extend(extra)
+            gen_ids.extend(extra)
+            try:
+                return fn()
+            finally:
+                if k:
+                    del all_ids[-k:]
+                    del gen_ids[-k:]
+
+        def pick_row(row, extra):
+            # a verify row's token, by the serial loop's own sampler
+            return with_history(extra, lambda: sample_next(row, params, rng, prev_ids=all_ids,
+                                                           gen_ids=gen_ids))
+
+        def probs_row(row, extra):
+            # the distribution that sampler draws from (rejection sampling's p and q)
+            return with_history(extra, lambda: sample_probs(row, params, prev_ids=all_ids,
+                                                            gen_ids=gen_ids))
+
         mx.reset_peak_memory()  # this request's peak, for the line at its end
         after_prefill = None
         try:
-            logits = self._logits(ids, cache)
+            if spec is None:
+                logits = self._logits(ids, cache)
+            elif spec.needs_hidden:
+                # the head drafts from the trunk's hidden states: prefill keeps
+                # them (the same forward and the same last-row head as _logits)
+                h = forward_hidden(self.model, mx.array([ids], dtype=mx.int32), cache)
+                row = _head(self.model, h[:, -1:, :])[0, -1].astype(mx.float32)
+                mx.eval(row, h)
+                spec.begin(ids, h)
+                del h
+                pending.append(pick_row(np.array(row), []))
+            else:
+                # ngram-only: the serial loop's prefill, unchanged
+                logits = self._logits(ids, cache)
+                spec.begin(ids, None)
+                pending.append(pick_row(logits, []))
             closed = False  # last token was the row's call-close marker (control.py)
             while True:
-                if constraint is None:
+                if spec is not None and spec.drafting:
+                    tok_id = pending.pop(0)
+                elif constraint is None:
                     tok_id = sample_next(logits, params, rng, prev_ids=all_ids, gen_ids=gen_ids)
                 else:
                     tok_id = pick_token(logits, params, rng, all_ids, gen_ids, self.eos_ids,
@@ -803,6 +904,7 @@ class MLXEngine:
                 closed = tok_id in self.control.stop_after
                 all_ids.append(tok_id)
                 gen_ids.append(tok_id)
+                from_cycle += 1
                 full = win.full(gen_ids)
                 delta = detok.push(full)
                 if toolscan is not None:
@@ -825,8 +927,40 @@ class MLXEngine:
                     # reuses them: back before the first decode step, so the
                     # time to first token does not pay for it
                     after_prefill = self._return_cache()
-                logits = self._logits([tok_id], cache)
+                if spec is not None and spec.drafting and not pending and spec.bailed:
+                    # the adaptive bail (mtp.py): every token the last cycle
+                    # decided is appended, so finish() drops nothing; the
+                    # loop decodes serially for the speculator's stretch
+                    spec.finish(from_cycle)
+                    spec.trip()
+                elif spec is not None and spec.rearm_due:
+                    # the stretch is spent: `tok_id` (sampled serially, not
+                    # yet written) starts the next cycle
+                    spec.rearm()
+                if spec is None or not spec.drafting:
+                    if spec is not None and spec.rearm_pending:
+                        # the same M = 1 step, its hidden row kept for the head
+                        logits = spec.serial_step(tok_id)
+                    else:
+                        logits = self._logits([tok_id], cache)
+                elif not pending:
+                    # one draft/verify cycle in place of the one-token step:
+                    # every token the serial loop would have emitted next
+                    pending = spec.cycle(tok_id, pick_row, max_new - n, probs=probs_row, rng=rng)
+                    from_cycle = 0
         finally:
+            if spec is not None:
+                # tokens still queued have KV the cache must not claim
+                if spec.drafting:
+                    spec.finish(from_cycle)
+                self.last_spec_stats = spec.stats()
+                if self.last_spec_stats["cycles"]:
+                    from .speculator_np import summary_line
+
+                    print(summary_line(self.last_spec_stats, n), file=sys.stderr, flush=True)
+                if spec.head is not None:
+                    spec.head.cache = None  # the head's KV is this request's, like the cache
+                spec.target = None
             # the request's buffers go back on every way out: the loop's
             # break, and a consumer that closes the stream mid-decode
             del cache
@@ -901,17 +1035,72 @@ def refuse_unsupported(config: dict) -> None:
         raise ValueError(reason)
 
 
+# The hybrid family this engine serves: Qwen3.5's dense text models (the
+# composite checkpoint, `qwen3_5`, and a text-only `qwen3_5_text` one) over
+# mlx-lm's own qwen3_5 module — its GatedDeltaNet layers on mlx-lm's Metal
+# gated-delta kernel, every Linear the pack carries a packed module here as
+# on the dense family. qwen3_next and the MoE are still refused by name
+# (drinkme.runtimes).
+HYBRID_FAMILY = frozenset({"qwen3_5", "qwen3_5_text"})
+
+
+def is_hybrid(config: dict) -> bool:
+    """The config is the hybrid family's (HYBRID_FAMILY)."""
+    return config.get("model_type") in HYBRID_FAMILY
+
+
+def text_config(config: dict) -> dict:
+    """The text model's config: config.json itself for a dense Qwen3 or a
+    text-only qwen3_5_text checkpoint; the composite Qwen3.5's
+    `text_config`, with the composite's tie_word_embeddings where the text
+    config carries none (Qwen3.5-9B's: the top level says false, the
+    nested config says nothing)."""
+    t = config.get("text_config")
+    if not isinstance(t, dict):
+        return config
+    t = dict(t)
+    t.setdefault("tie_word_embeddings", bool(config.get("tie_word_embeddings", False)))
+    return t
+
+
+def ties_embeddings(config: dict) -> bool:
+    """tie_word_embeddings as the skeleton builds it (text_config's rule)."""
+    return bool(text_config(config).get("tie_word_embeddings", False))
+
+
 def build_skeleton(config: dict):
     """mlx-lm's model class for this config, constructed but NOT evaluated:
     mlx is lazy, so the random init nn.Linear schedules is never computed
     for a module that gets replaced or overwritten before anything reads
-    it. Returns (model, args)."""
+    it. Returns (model, args).
+
+    The hybrid family builds mlx-lm's qwen3_5 TEXT model (TextModel: .model
+    = embed_tokens / layers / norm, .lm_head, .args) and not the composite
+    Model around it — the text model has the dense family's shape, so
+    _head, last_row_logits, make_prompt_cache and the bench's walks read
+    both alike, and there is no vision tower on this engine.
+
+    The tree comes back in inference mode (nn.Module.eval()), as
+    mlx_lm.load leaves its models. An mlx Module is built in training mode,
+    and mlx-lm 0.31.3's qwen3_5 GatedDeltaNet calls gated_delta_update with
+    use_kernel=not self.training: in training mode every hybrid prefill and
+    decode step ran gated_delta_ops, a Python loop over the prompt, in
+    place of the Metal kernel. On the M6 that made Qwen3.5-9B's prefill
+    about 3x slower and its MLX peak at a 4096-token prompt 7.3 GiB larger
+    (docs/metal.md#the-hybrid-family-on-metal). MLXEngine puts the tree in
+    inference mode again once the loaders have swapped their modules in."""
     import importlib
 
     refuse_unsupported(config)
     mod = importlib.import_module(SUPPORTED_MODEL_TYPES[config["model_type"]])
-    args = mod.ModelArgs.from_dict(config)
-    return mod.Model(args), args
+    if is_hybrid(config):
+        args = mod.TextModelArgs.from_dict(text_config(config))
+        model = mod.TextModel(args)
+    else:
+        args = mod.ModelArgs.from_dict(config)
+        model = mod.Model(args)
+    model.eval()
+    return model, args
 
 
 def _module_at(model, path: str):
@@ -930,10 +1119,90 @@ def _set_at(model, path: str, value) -> None:
         setattr(parent, child, value)
 
 
+def _attention_layers(t: dict, hybrid: bool) -> int:
+    """How many layers hold a KV cache: every layer, or on the hybrid family
+    every full_attention_interval-th (mlx-lm qwen3_5.DecoderLayer's rule:
+    layer i is linear unless (i + 1) % interval == 0)."""
+    n = int(t["num_hidden_layers"])
+    if not hybrid:
+        return n
+    every = int(t.get("full_attention_interval", 4))
+    return sum(1 for i in range(n) if (i + 1) % every == 0)
+
+
 def kv_bytes_per_token(config: dict) -> int:
-    """K and V, bf16, every layer, at this config's head geometry."""
-    head_dim = int(config.get("head_dim") or config["hidden_size"] // config["num_attention_heads"])
-    return 2 * int(config["num_hidden_layers"]) * int(config["num_key_value_heads"]) * head_dim * 2
+    """K and V, bf16, every attention layer, at this config's head geometry."""
+    t = text_config(config)
+    head_dim = int(t.get("head_dim") or t["hidden_size"] // t["num_attention_heads"])
+    return 2 * _attention_layers(t, is_hybrid(config)) * int(t["num_key_value_heads"]) * head_dim * 2
+
+
+def state_bytes(config: dict) -> int:
+    """The hybrid family's per-request recurrent state, whatever the context:
+    per GatedDeltaNet layer the conv window ((kernel - 1) x conv_dim, bf16)
+    and the delta-rule state (value heads x v_dim x k_dim, float32 — mlx-lm's
+    gated_delta keeps it in fp32). 0 for the dense family."""
+    if not is_hybrid(config):
+        return 0
+    t = text_config(config)
+    n_linear = int(t["num_hidden_layers"]) - _attention_layers(t, True)
+    hk, dk = int(t["linear_num_key_heads"]), int(t["linear_key_head_dim"])
+    hv, dv = int(t["linear_num_value_heads"]), int(t["linear_value_head_dim"])
+    conv = (int(t.get("linear_conv_kernel_dim", 4)) - 1) * (2 * hk * dk + hv * dv) * 2
+    return n_linear * (conv + hv * dv * dk * 4)
+
+
+def checkpoint_name(tname: str, hybrid: bool) -> str | None:
+    """A checkpoint tensor's path in build_skeleton's tree, or None for one
+    this engine's trunk does not hold. The dense family's names are the
+    skeleton's. On the hybrid family the composite's
+    `model.language_model.X` is the text model's `model.X`, and its vision
+    tower (`model.visual.*`: no image input on this engine) and its MTP
+    head (`mtp.*`: serving/mtp_mlx.py's loader reads those) are skipped."""
+    if not hybrid:
+        return tname
+    if tname.startswith(("mtp.", "model.visual.", "visual.")):
+        return None
+    if tname.startswith("model.language_model."):
+        return "model." + tname[len("model.language_model."):]
+    return tname
+
+
+# mlx-lm 0.31.3 qwen3_5.TextModel.sanitize's norm keys: an HF Qwen3.5
+# checkpoint stores these RMSNorm weights zero-centred (its RMSNorm
+# multiplies by 1 + w) and mlx-lm's nn.RMSNorm multiplies by w, so they are
+# shifted by +1 at load. The gated norm inside GatedDeltaNet is not.
+_SHIFTED_NORMS = (".input_layernorm.weight", ".post_attention_layernorm.weight",
+                  "model.norm.weight", ".q_norm.weight", ".k_norm.weight")
+
+
+def shifts_norms(headers: dict) -> bool:
+    """mlx-lm's test for an HF-layout Qwen3.5 checkpoint (whose norms want
+    the shift): it carries `mtp.*` tensors, or a conv1d weight still in
+    torch's [C, 1, K] layout. Read off the safetensors headers once, for
+    the whole checkpoint (mlx-lm decides over the whole weight dict)."""
+    return any(n.startswith("mtp.") for n in headers) or any(
+        "conv1d.weight" in n and int(shape[-1]) != 1 for n, (_dt, shape, _p) in headers.items())
+
+
+def sanitize_hybrid(skel: str, arr: mx.array, shift: bool) -> mx.array:
+    """One hybrid-family tensor as mlx-lm 0.31.3's qwen3_5 sanitize leaves
+    it: a torch-layout conv1d weight [C, 1, K] moved to mlx's [C, K, 1], a
+    zero-centred norm weight + 1 (`shift`, shifts_norms), and its STORED
+    dtype otherwise — mlx-lm's load casts nothing, so the checkpoint's F32
+    A_log and gated-norm weights stay F32, which is the arithmetic
+    mlx-lm's own qwen3_5 runs (the stock arm's)."""
+    if "conv1d.weight" in skel and arr.shape[-1] != 1:
+        arr = arr.moveaxis(2, 1)
+    if shift and arr.ndim == 1 and skel.endswith(_SHIFTED_NORMS):
+        arr = arr + 1.0
+    return arr
+
+
+def _is_hybrid_model(model) -> bool:
+    """The tree build_skeleton built for the hybrid family (mlx-lm's qwen3_5
+    TextModel)."""
+    return type(model).__module__ == SUPPORTED_MODEL_TYPES.get("qwen3_5")
 
 
 class LoadBytes(NamedTuple):
@@ -949,7 +1218,7 @@ class LoadBytes(NamedTuple):
 
 
 def estimate_load_bytes(snap: str, pack_dir: str | None, tie: bool,
-                        twin: bool = False) -> LoadBytes:
+                        twin: bool = False, config: dict | None = None) -> LoadBytes:
     """The load budget BEFORE a weight is materialised, from descriptors
     alone: the checkpoint's safetensors headers (dtype x shape per tensor,
     codec.pack._shard_headers — zero weight bytes read) and, for the
@@ -984,15 +1253,25 @@ def estimate_load_bytes(snap: str, pack_dir: str | None, tie: bool,
     are the ones the reference path builds per forward, held once instead
     (RadixTwinLinear's forward and weight_bf16 read self._w and decode
     nothing), so `dense_total` stays 0: the twin is never charged them a
-    second time as a transient."""
+    second time as a transient.
+
+    `config` (the checkpoint's): on the hybrid family the headers' names are
+    mapped to the skeleton's (checkpoint_name: the vision tower and the MTP
+    head are not the trunk's, so neither is charged here), the pack's
+    vision tower is skipped as the loader skips it, and a tensor the loader
+    keeps at its stored width (sanitize_hybrid: F32 stays F32) is charged
+    at that width."""
     from ..codec.pack import (_shard_headers, iter_pack_descriptors, packed_resident_estimate,
-                              raw_resident_bytes)
+                              raw_resident_bytes, under)
     from ..check import _dtype_nbytes
 
+    hybrid = config is not None and is_hybrid(config)
+    skip = _pack_skip(pack_dir) if hybrid else ()
     packed: dict[str, tuple[dict, dict]] = {}
     if pack_dir is not None:
         for name, sc, sizes in iter_pack_descriptors(pack_dir):
-            packed[name] = (sc, sizes)
+            if not under(name, skip):
+                packed[name] = (sc, sizes)
     headers = _shard_headers(snap)
     if not headers:
         raise FileNotFoundError(f"no *.safetensors under {snap}")
@@ -1000,12 +1279,16 @@ def estimate_load_bytes(snap: str, pack_dir: str | None, tie: bool,
     largest_raw = 0
     n_raw = 0
     for tname, (dtype, shape, _path) in headers.items():
-        mod_path, _, attr = tname.rpartition(".")
+        skel = checkpoint_name(tname, hybrid)
+        if skel is None:
+            continue  # not the trunk's (the hybrid family's vision tower, its MTP head)
+        mod_path, _, attr = skel.rpartition(".")
         if mod_path in packed and attr == "weight":
             continue  # the pack IS this tensor; never read, never resident raw
-        if tie and tname == "lm_head.weight":
+        if tie and skel == "lm_head.weight":
             continue  # tied: the skeleton has no lm_head to hold it
-        resident += raw_resident_bytes(dtype, shape)
+        resident += (_dtype_nbytes(dtype) * _numel(shape) if hybrid
+                     else raw_resident_bytes(dtype, shape))
         n = 1
         for d in shape:
             n *= int(d)
@@ -1029,6 +1312,27 @@ def estimate_load_bytes(snap: str, pack_dir: str | None, tie: bool,
     return LoadBytes(resident, max(largest_raw, largest_dense), len(packed), n_raw, dense_total)
 
 
+def _numel(shape) -> int:
+    n = 1
+    for d in shape:
+        n *= int(d)
+    return n
+
+
+def _pack_skip(pack_dir: str | None) -> tuple[str, ...]:
+    """The pack subtrees this engine never loads: the vision tower a
+    multimodal pack carries (meta.json's vision.tower), for codec.pack.
+    iter_pack_dir's `skip`."""
+    if pack_dir is None:
+        return ()
+    try:
+        with open(os.path.join(pack_dir, "meta.json")) as f:
+            tower = (json.load(f).get("vision") or {}).get("tower")
+    except (OSError, ValueError):
+        return ()
+    return (str(tower),) if tower else ()
+
+
 def prefill_bytes_per_token(config: dict) -> int:
     """The activations a prefill holds per prompt token beyond resident,
     KV and the one dense plane: 8 x (hidden + intermediate) bytes.
@@ -1048,7 +1352,8 @@ def prefill_bytes_per_token(config: dict) -> int:
     never builds [heads, T, T] scores; MLX CPU's fallback does (2.1 GiB at
     8k tokens on a 0.6B), which this term does not model — the check runs
     only where there is Metal."""
-    return 8 * (int(config["hidden_size"]) + int(config["intermediate_size"]))
+    t = text_config(config)
+    return 8 * (int(t["hidden_size"]) + int(t["intermediate_size"]))
 
 
 def fit_check(resident: int, kv_per_token: int, ctx: int,
@@ -1152,17 +1457,28 @@ def _stream_checkpoint(model, snap: str, packed: set[str], tie: bool,
     in the shard headers — mx.load would hand one over as uint8 and say
     nothing — or an fp8 quantization_config) is refused BY NAME before a
     tensor is read, with the one line (codec/pack.refuse_checkpoint, torch-
-    free). `name` is what the line calls it (the repo id), else the path."""
-    from ..codec.pack import refuse_checkpoint
+    free). `name` is what the line calls it (the repo id), else the path.
+
+    The hybrid family's tree (mlx-lm's qwen3_5 TextModel, _is_hybrid_model)
+    takes each tensor under its skeleton name (checkpoint_name: the vision
+    tower and the MTP head are skipped) and as mlx-lm's sanitize leaves it
+    (sanitize_hybrid, at its stored dtype); the attached paths returned are
+    the skeleton's."""
+    from ..codec.pack import _shard_headers, refuse_checkpoint
 
     files = sorted(glob.glob(os.path.join(snap, "*.safetensors")))
     if not files:
         raise FileNotFoundError(f"no *.safetensors under {snap}")
     refuse_checkpoint(name or snap, snap)
+    hybrid = _is_hybrid_model(model)
+    shift = hybrid and shifts_norms(_shard_headers(snap))
     attached: set[str] = set()
     nbytes = 0
     for fpath in files:
-        for tname, arr in mx.load(fpath).items():
+        for cname, arr in mx.load(fpath).items():
+            tname = checkpoint_name(cname, hybrid)
+            if tname is None:
+                continue  # not the trunk's: the hybrid family's vision tower or MTP head
             mod_path, _, attr = tname.rpartition(".")
             if mod_path in packed and attr == "weight":
                 continue  # the pack IS this tensor; never read its bytes
@@ -1177,6 +1493,8 @@ def _stream_checkpoint(model, snap: str, packed: set[str], tie: bool,
                     raise ValueError(f"checkpoint tensor {tname} has no home on a packed Linear")
                 t = arr.astype(mx.bfloat16)
                 _check_bias_shape(tname, t, (mod.R,))
+            elif attr in mod and hybrid:
+                t = sanitize_hybrid(tname, arr, shift)
             elif attr in mod:
                 t = arr.astype(mx.bfloat16) if mx.issubdtype(arr.dtype, mx.floating) else arr
             elif attr == "bias" and isinstance(mod, nn.Linear):
@@ -1229,21 +1547,25 @@ def load_compressed_mlx(repo: str, revision: str | None, pack_dir: str,
         snap = checkpoint.resolve_pack_source(repo, revision, pack_meta, pack_dir)
     config = _read_config(snap)
     refuse_unsupported(config)
-    window = checkpoint.resolve_ctx(int(config.get("max_position_embeddings", 0) or 0), ctx)
+    hybrid = is_hybrid(config)
+    window = checkpoint.resolve_ctx(
+        int(text_config(config).get("max_position_embeddings", 0) or 0), ctx)
     # THE ESTIMATE, before the skeleton exists and before any tensor is
     # read: descriptors only (module docstring, FIT CHECK 1). A model
     # that cannot fit is refused here, with nothing allocated.
     path = path or default_path()
-    est = estimate_load_bytes(snap, pack_dir, bool(config.get("tie_word_embeddings", False)),
-                              twin=path == TWIN)
+    est = estimate_load_bytes(snap, pack_dir, ties_embeddings(config),
+                              twin=path == TWIN, config=config)
     # the fused path holds one dense plane at a time, the reference path
     # every one at once, and the twin none: its planes are resident, in
     # est.resident, and its transient is one tensor's decode at load
     # (estimate_load_bytes)
     transient = (est.transient if path in ("fused", TWIN)
                  else max(est.transient, est.dense_total))
-    fit_check(est.resident, kv_bytes_per_token(config), window, _working_set(),
-              transient=transient, stage="estimate",
+    # the hybrid family's recurrent state rides with the resident bytes:
+    # per request, whatever the context (state_bytes; 0 for the dense family)
+    fit_check(est.resident + state_bytes(config), kv_bytes_per_token(config), window,
+              _working_set(), transient=transient, stage="estimate",
               prefill_per_token=prefill_bytes_per_token(config), host=_host_budget())
     model, args = build_skeleton(config)
     expected = parameter_paths(model)
@@ -1253,7 +1575,8 @@ def load_compressed_mlx(repo: str, revision: str | None, pack_dir: str,
     n_radix = 0
     n_raw = 0
     t0 = time.perf_counter()
-    for name, pack in iter_pack_dir(pack_dir):
+    # a multimodal pack's vision tower is not this engine's (no image input)
+    for name, pack in iter_pack_dir(pack_dir, skip=_pack_skip(pack_dir) if hybrid else None):
         old = _module_at(model, name)
         if not isinstance(old, nn.Linear):
             raise ValueError(f"pack tensor {name} is not a Linear in this config")
@@ -1273,9 +1596,17 @@ def load_compressed_mlx(repo: str, revision: str | None, pack_dir: str,
     _check_materialized(expected, attached, packed)
     # THE MEASURED check (FIT CHECK 2): the modules' own accounting,
     # same transient, same ceilings — the truer resident number, second.
-    fit_check(resident, kv_bytes_per_token(config), window, _working_set(),
-              transient=transient, stage="measured",
+    fit_check(resident + state_bytes(config), kv_bytes_per_token(config), window,
+              _working_set(), transient=transient, stage="measured",
               prefill_per_token=prefill_bytes_per_token(config), host=_host_budget())
+    # the MTP head (serving/mtp_mlx.py): the pack's packed head when it
+    # carries one, on this path; never on the bench's twin path, which
+    # times plain decode only
+    head = None
+    if path != TWIN:
+        head = _load_head(model, args, config, snap, pack_dir, path, resident, window, transient)
+        if head is not None:
+            resident += head.resident_bytes
 
     tok = checkpoint.tokenizer(snap, None)  # the bound snapshot's, not a re-resolve
     meta = {k: pack_meta.get(k) for k in ("hfRepo", "revision", "meanBpw", "weightedBpw", "profile")}
@@ -1283,7 +1614,7 @@ def load_compressed_mlx(repo: str, revision: str | None, pack_dir: str,
     meta["sourceDtype"] = pack_meta.get("sourceDtype")  # the released precision served
     meta["source"] = pack_meta.get("source")  # the bound snapshot
     meta["packId"] = pack_id_from_meta(pack_meta)  # torch-free
-    meta["eos_token_ids"] = _eos_from_generation_config(snap)
+    meta["eos_token_ids"] = _eos_ids(snap, config)
     gd = gen_config.load(None, snap)
     mix = f" ({n_radix} radix, {n_raw} raw)"
     # the twin's decode is paid here, once, outside any timed pass
@@ -1293,7 +1624,8 @@ def load_compressed_mlx(repo: str, revision: str | None, pack_dir: str,
           f"compute path: {path}, {len(packed)} packed Linears{mix}{once}, "
           f"{resident / 1024**3:.2f} GiB resident", flush=True)
     return MLXEngine(model, tok, model_id=repo, arm="compressed", meta=meta,
-                     ctx=window, gen_defaults=gd, path=path, resident_bytes=resident)
+                     ctx=window, gen_defaults=gd, path=path, resident_bytes=resident,
+                     mtp_head=head)
 
 
 def load_stock_mlx(repo: str, revision: str | None, ctx: int | None = None,
@@ -1306,11 +1638,12 @@ def load_stock_mlx(repo: str, revision: str | None, ctx: int | None = None,
     snap = snap or checkpoint.snapshot_dir(repo, revision)
     config = _read_config(snap)
     refuse_unsupported(config)
-    window = checkpoint.resolve_ctx(int(config.get("max_position_embeddings", 0) or 0), ctx)
+    window = checkpoint.resolve_ctx(
+        int(text_config(config).get("max_position_embeddings", 0) or 0), ctx)
     # the estimate first, off the headers alone (FIT CHECK 1) ...
-    est = estimate_load_bytes(snap, None, bool(config.get("tie_word_embeddings", False)))
-    fit_check(est.resident, kv_bytes_per_token(config), window, _working_set(),
-              transient=est.transient, stage="estimate",
+    est = estimate_load_bytes(snap, None, ties_embeddings(config), config=config)
+    fit_check(est.resident + state_bytes(config), kv_bytes_per_token(config), window,
+              _working_set(), transient=est.transient, stage="estimate",
               prefill_per_token=prefill_bytes_per_token(config), host=_host_budget())
     model, args = build_skeleton(config)
     expected = parameter_paths(model)
@@ -1318,16 +1651,62 @@ def load_stock_mlx(repo: str, revision: str | None, ctx: int | None = None,
                                           name=repo)
     _check_materialized(expected, attached, set())
     # ... then the measured one on what was attached (FIT CHECK 2)
-    fit_check(nbytes, kv_bytes_per_token(config), window, _working_set(),
-              transient=est.transient, stage="measured",
+    fit_check(nbytes + state_bytes(config), kv_bytes_per_token(config), window,
+              _working_set(), transient=est.transient, stage="measured",
               prefill_per_token=prefill_bytes_per_token(config), host=_host_budget())
+    # the raw bf16 head (mtp_mlx): --stock has no pack, and so no packed head
+    head = _load_head(model, args, config, snap, None, "stock", nbytes, window, est.transient)
+    if head is not None:
+        nbytes += head.resident_bytes
     tok = checkpoint.tokenizer(snap, None)  # the one snapshot's, not a re-resolve
     gd = gen_config.load(None, snap)
     print(f"[drinkme] device: {device_name()}, mlx {mx.__version__}, stock bf16, "
           f"{nbytes / 1024**3:.2f} GiB resident", flush=True)
     return MLXEngine(model, tok, model_id=repo, arm="stock",
-                     meta={"eos_token_ids": _eos_from_generation_config(snap), "sourceDtype": "bf16"},
-                     ctx=window, gen_defaults=gd, path="stock", resident_bytes=nbytes)
+                     meta={"eos_token_ids": _eos_ids(snap, config), "sourceDtype": "bf16"},
+                     ctx=window, gen_defaults=gd, path="stock", resident_bytes=nbytes,
+                     mtp_head=head)
+
+
+def _load_head(model, args, config: dict, snap: str, pack_dir: str | None, path: str,
+               resident: int, window: int, transient: int):
+    """The MTP head for this engine, or None (serving/mtp_mlx.head_for_engine):
+    only the hybrid family carries one. Its residency guard is this engine's
+    own fit check run again with the head's bytes and its KV per token
+    added, at the same context and ceilings (FIT OUTRANKS SPEED)."""
+    if not is_hybrid(config):
+        return None
+    from . import mtp_mlx
+
+    def fits(head_bytes: int, head_kv_per_token: int):
+        try:
+            fit_check(resident + head_bytes + state_bytes(config),
+                      kv_bytes_per_token(config) + head_kv_per_token, window, _working_set(),
+                      transient=transient, stage="with the MTP head",
+                      prefill_per_token=prefill_bytes_per_token(config), host=_host_budget())
+        except exitcodes.LoadRefused as e:
+            return str(e)
+        return None
+
+    return mtp_mlx.head_for_engine(model, args, config, snap, pack_dir,
+                                   None if path == "stock" else path, fits)
+
+
+def _eos_ids(snap: str, config: dict) -> list[int]:
+    """The checkpoint's end-of-turn ids beyond the tokenizer's own:
+    generation_config.json's (_eos_from_generation_config); a checkpoint
+    of the hybrid family without that file (Qwen3.5-9B ships none) falls
+    back to its text config's eos_token_id, the id transformers'
+    generation config takes from config.json there."""
+    ids = _eos_from_generation_config(snap)
+    if ids or not is_hybrid(config):
+        return ids  # the dense family: the file's, as it always was
+    e = text_config(config).get("eos_token_id")
+    if isinstance(e, int):
+        return [e]
+    if isinstance(e, list):
+        return [int(x) for x in e]
+    return []
 
 
 def _eos_from_generation_config(snap: str) -> list[int]:

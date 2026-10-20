@@ -742,3 +742,77 @@ def test_a_headless_deltanet_model_speculates_without_the_mtp_loader(toy):
     assert stats["mode"] == "ngram" and res.completion_tokens == 64
     # it drafted, and at least one draft was rejected: the rewind really ran
     assert 0 < stats["drafted"] and stats["accepted"] < stats["drafted"]
+
+
+def _unwrapped_hybrid():
+    """The toy's architecture, freshly built: no capture installed on it, as
+    a loader hands back a tree."""
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+
+    torch.manual_seed(0)
+    model = Qwen3_5ForCausalLM(_cfg()).eval().to(torch.float32)
+    for p in model.parameters():
+        p.requires_grad_(False)
+    return model
+
+
+def _last_spec_stats(monkeypatch) -> dict:
+    """The dict the last request's Speculator.stats() filled in."""
+    stats = {}
+    real = mtp.Speculator.stats
+
+    def grab(self):
+        s = real(self)
+        stats.clear()
+        stats.update(s)
+        return s
+
+    monkeypatch.setattr(mtp.Speculator, "stats", grab)
+    return stats
+
+
+def test_a_headless_deltanet_engine_still_speculates_after_a_level_two_wake(toy, monkeypatch):
+    """The same crash one step later: a level-2 wake replaces the engine's
+    model with the loader's fresh tree, which nothing has wrapped, while the
+    engine kept the speculation plan its first request cached. The capture
+    has to follow the model, or the first rejected draft after the wake
+    raises "no captured DeltaNet state" (a 500 from a server that was put to
+    sleep and woken)."""
+    _, tok, _, _ = toy
+    stats = _last_spec_stats(monkeypatch)
+    with spec_env(DRINKME_SPEC=None, DRINKME_MTP_DEPTH=None):
+        eng = _engine((_unwrapped_hybrid(), tok, None, None), with_head=False)
+        # what load_stock / load_compressed give the engine: the loader replayed
+        eng._reload = lambda: _engine((_unwrapped_hybrid(), tok, None, None), with_head=False)
+        _run(eng, _msgs(REPEAT), SampleParams(temperature=0.0, max_tokens=64))
+        assert stats["mode"] == "ngram"
+        eng.sleep(2)
+        eng.wake()
+        res, _ = _run(eng, _msgs(REPEAT), SampleParams(temperature=0.0, max_tokens=64))
+    assert [getattr(m, "_drinkme_mtp_wrapped", False) for m in eng.model.modules()
+            if type(m).__name__ == "Qwen3_5GatedDeltaNet"] == [True, True]
+    assert stats["mode"] == "ngram" and res.completion_tokens == 64
+    assert 0 < stats["drafted"] and stats["accepted"] < stats["drafted"]
+
+
+def test_a_wake_that_comes_back_without_the_head_does_not_speculate_with_a_stale_plan(toy, monkeypatch):
+    """The plan is a function of the head being resident, and a level-2 wake
+    is a fresh load: the residency guard can drop the head this time
+    (mtp.residency_check). The engine then serves the head-less plan (AUTO
+    -> n-gram), not the MTP plan its first request cached around a head it
+    no longer holds."""
+    _, tok, _, _ = toy
+    stats = _last_spec_stats(monkeypatch)
+    with spec_env(DRINKME_SPEC=None, DRINKME_MTP_DEPTH=None):
+        eng = _engine(toy, with_head=True)
+        eng._reload = lambda: _engine((_unwrapped_hybrid(), tok, None, None), with_head=False)
+        _run(eng, _msgs(REPEAT), SampleParams(temperature=0.0, max_tokens=16))
+        assert stats["mode"] == "mtp"
+        eng.sleep(2)
+        eng.wake()
+        assert eng.mtp_head is None
+        res, _ = _run(eng, _msgs(REPEAT), SampleParams(temperature=0.0, max_tokens=64))
+    # the stale plan built a Speculator with neither a head nor a lookup: it
+    # never drafted, a serial decode under a speculation label
+    assert stats["mode"] == "ngram" and res.completion_tokens == 64
+    assert stats["drafted"] > 0

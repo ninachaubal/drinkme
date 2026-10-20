@@ -143,13 +143,22 @@ ROCm, identified through `gcnArchName`: `gfx1151` or `gfx1102`, which have
 their own rows, and `gfx1151` for any other AMD target.
 The schedule is part of the code, so changing it does not require re-packing.
 
-| Class | Rule | Qwen3-8B tensors | sip on gfx1151: M=1 (blocks/program, warps) | sip on cuda: M=1 | sip on gfx1102: M=1 | sip: mc (every box class) | scheduled (gulp) on gfx1151 and cuda: M=1 | scheduled on gfx1102: M=1 | scheduled: mc |
-|---|---|---|---|---|---|---|---|---|---|
-| head | R ≥ 32768 | `lm_head` 151,936×4,096 | whole row, 1 | whole row, 4 | 1, 1 | 1, 1 | 1, 1 | 1, 2 | 1, 1 |
-| narrow | R ≤ 1024 | k/v_proj 1,024×4,096 | whole row, 1 | whole row, 4 | whole row, 2 | 1, 1 | 1, 1 | 1, 2 | 1, 1 |
-| long | ⌈C/1024⌉ ≥ 8 | down_proj 4,096×12,288 | whole row, 1 | whole row, 4 | 1, 1 | 1, 1 | 1, 1 | 1, 2 | 1, 1 |
-| wide | R ≥ 8192 | gate/up_proj 12,288×4,096 | whole row, 1 | whole row, 4 | 1, 1 | 1, 1 | 1, 1 | 1, 2 | 1, 1 |
-| square | else | q/o_proj 4,096×4,096 | whole row, 1 | whole row, 4 | 1, 1 | 1, 1 | 1, 1 | 1, 2 | 1, 1 |
+| Class | Rule | Qwen3-8B tensors | sip on gfx1151: M=1 (blocks/program, warps) | sip on cuda: M=1 | sip on gfx1102: M=1 | sip on gfx1151: mc | sip on cuda and gfx1102: mc | scheduled (gulp) on gfx1151 and cuda: M=1 | scheduled on gfx1102: M=1 | scheduled: mc |
+|---|---|---|---|---|---|---|---|---|---|---|
+| head | R ≥ 32768 | `lm_head` 151,936×4,096 | whole row, 1 | whole row, 4 | 1, 1 | whole row, 1, scalar | 1, 1 | 1, 1 | 1, 2 | 1, 1 |
+| narrow | R ≤ 1024 | k/v_proj 1,024×4,096 | whole row, 1 | whole row, 4 | whole row, 2 | whole row, 1, scalar | 1, 1 | 1, 1 | 1, 2 | 1, 1 |
+| long | ⌈C/1024⌉ ≥ 8 | down_proj 4,096×12,288 | whole row, 1 | whole row, 4 | 1, 1 | whole row, 1, scalar | 1, 1 | 1, 1 | 1, 2 | 1, 1 |
+| wide | R ≥ 8192 | gate/up_proj 12,288×4,096 | whole row, 1 | whole row, 4 | 1, 1 | whole row, 1, scalar | 1, 1 | 1, 1 | 1, 2 | 1, 1 |
+| square | else | q/o_proj 4,096×4,096 | whole row, 1 | whole row, 4 | 1, 1 | whole row, 1, scalar | 1, 1 | 1, 1 | 1, 2 | 1, 1 |
+
+"scalar" is the multi-column kernel's accumulator (`mc_scalar` in the row):
+each block's products for a column are summed into one FP32 scalar, where
+every other row holds a [1024] FP32 vector per column across the program's
+blocks. A whole-row multi-column program at one warp spills the vectors from
+M = 4 on gfx1151 and holds the scalars without spilling. The scalar sum's
+order is not the M=1 kernel's, so a multi-column column is within the
+float64-oracle bound of the M=1 result (`bench/radix_mc_bitpin.py`) but not
+bitwise it.
 
 The gfx1151 rows come from rotation sweeps on gfx1151. CUDA sip rows use the
 same sweep on L4, A10, A10G, L40S, and H100. RX 7600 XT sweeps cover both sip
@@ -175,19 +184,24 @@ than one-block programs on gfx1151 under the scheduled decoder. Under the lean
 gulp decoder the whole row at one warp no longer spills and is within 1–3% of
 one block per program (2% faster on the head class), so gulp's row stays one
 block at one warp. This is why the table has two compression
-profile families. On NVIDIA the scheduled family uses the gfx1151 row. A
-graph-mode sweep of Qwen3-8B gulp under `_decode_gulp_lean` on an L4 and an
-L40S put one block at two or four warps, the whole row at one, two or four
-warps, and two blocks at two warps between 0.93× (one block at two warps,
-L40S; 0.99× on the L4) and 1.09× of that row's step time. The row stays
-until the scheduled family is swept under `_decode_gulp_lean_cuda`.
+profile families. On NVIDIA the scheduled family's row is the same one
+block per program at one warp, swept for gulp under `_decode_gulp_lean_cuda`
+on an L4 and an H100 with Qwen3-8B. Of eight configurations it gave the
+fastest decode step in graph mode on both cards (one block at two warps
+was next, 1.08× on the L4 and 1.07× on the H100). An eager rotation sweep
+found faster rows for single classes: the whole row at one warp took 0.48×
+the time on the H100's narrow class (k/v_proj), where it saves the split-K
+reduction's second launch. In graph mode `drinkme bench` ran that row at
+0.99× the table's compressed tok/s on the H100 and 1.00× on the L4, because
+a replayed graph launches the small reduction almost for free, so the row
+stays one block at one warp on every class.
 
 For A/B runs, `DRINKME_RADIX_SCHEDULE` accepts `table`, `table=gfx1151`,
 `table=gfx1102`, `table=cuda`, `spike`, `tiles=…,warps=…`, a per-class JSON
 object, or `@file`. The boot log reports the row and box class used for
 each family.
 
-On a CUDA build, sip tensors whose rows are whole 1024-weight blocks decode
+On CUDA and ROCm builds, sip tensors whose rows are whole 1024-weight blocks decode
 through a leaner decoder (`radix_kernel_gpu._decode_sip_lean`), on by
 default: the same bits as the scheduled decoder from fewer instructions per
 weight. It decodes each thread's eight lanes together, ranks their escapes
@@ -200,9 +214,42 @@ rather than memory: under the first lean decoder an L4 held its 72 W cap at
 about 1.1 GHz, and an H100 read at 0.20 of its bandwidth. That first lean
 decoder took 0.93× the scheduled decoder's GEMV time per shape class on an
 L4, and `drinkme bench` on Qwen3-8B went from 13.51 to 14.55 compressed
-tok/s. Ragged rows keep the scheduled decoder, because the twin is bitwise
-the scheduled kernel there and not the lean one. ROCm builds keep the
-scheduled decoder for sip, which is not yet measured against the lean one on AMD.
+tok/s. On a CUDA build a ragged row (a width that is not a whole number of
+blocks) runs it too when its width is a multiple of 8, as gemma-4-31B's
+5376-wide q, k, v, gate and up projections are; a row at any other width
+keeps the scheduled decoder. At an odd width the activation load cannot vectorize, so the lean
+decoder's own 4-byte load sets the GEMV's register layout and the sum is
+added in a different order from the twin's (`radix_ops.LEAN_RAGGED_ALIGN`).
+On an H100, `drinkme bench --pack-dir` on gemma-4-31B-it sip went from 12.10
+to 17.24 compressed tok/s with the ragged rows on the lean decoder (10.97
+with the scheduled decoder on every row; eager decode, stock 22.8–24.2).
+ROCm builds keep the scheduled decoder on every ragged row: the lean decoders
+are not yet measured on aligned ragged rows on AMD, and
+`DRINKME_RADIX_DECODER=lean` reaches them for A/B runs.
+
+On gfx1151 the lean sip decoder compiles to 25 AMDGCN instructions per weight
+per thread against the scheduled decoder's 58 (one block per program, one
+warp), and sip's M=1 row, the whole row at one warp, no longer spills (159
+VGPRs against 256 with a 12-byte spill). On a sip pack of a Qwen3.8-27B
+fine-tune (the 27B's shapes) its
+M=1 GEMV took 0.94–0.99× the scheduled decoder's time per shape class under
+sustained load, bitwise the scheduled decoder's on all 401 trunk tensors
+(`bench/radix_lean_gate.py`), and serial decode went from 4.96–5.09 to
+5.19–5.38 tok/s with byte-identical greedy text. Its larger effect is on the
+multi-column kernel, which the scheduled decoder left bound on compute: summed
+over the 27B's text-decoder radix Linears (`bench/verify_rows_linear.py
+--kernel-arms`, each shape rotated over its layers), one M=5 verify step's
+Linears took 214.8 ms under the scheduled decoder and the previous mc row
+(one block, one warp, vector accumulators), 203.5 ms under the lean decoder
+at that row, 188.6 ms with scalar accumulators at one block, and 175.6 ms at
+the whole row with scalar accumulators; the M=1 step's took 177.5 ms under
+the scheduled decoder and 162.7 ms under the lean one. That is gfx1151's sip
+mc row in the table: an M=5 verify costs 1.08× the M=1 step's Linears, where
+it cost 1.21×. On Qwen3-8B (`bench/parity_rotation.py`, layers 0 and 18 and
+`lm_head`) the same row was the fastest of the three at M=5 (7.44 ms per
+set against 7.72 for one block with scalar accumulators and 8.58 for the
+previous row) and one block with scalar accumulators was fastest at M=2.
+gfx1102 takes the lean sip decoder unmeasured, at its own rows.
 
 On a ROCm build, gulp tensors whose rows are whole 1024-weight blocks decode
 through a lean gulp decoder (`radix_kernel_gpu._decode_gulp_lean`), on by
@@ -217,8 +264,8 @@ thread; the lean one compiles to about 65 with no spills (sip's scheduled
 GEMV: 58). On Qwen3-8B it took 0.67–0.73× the scheduled decoder's GEMV time
 per shape class, and `drinkme bench` went from 10.80 to 14.91 compressed
 tok/s (MiMo-9B 10.28 to 14.20, Qwen3-1.7B 38.8 to 48.3). Sip stayed faster
-(Qwen3-8B 16.04 tok/s). Ragged rows keep the scheduled decoder for the same
-reason as sip's on CUDA, measured on gfx1151.
+(Qwen3-8B 16.04 tok/s). Ragged rows keep the scheduled decoder on ROCm,
+where the lean gulp decoder was measured on whole-block rows only.
 
 On a CUDA build the same rows decode through `radix_kernel_gpu._decode_gulp_lean_cuda`,
 on by default: `_decode_gulp_lean`'s bits with fewer SASS instructions. Its
@@ -234,7 +281,8 @@ scheduled row (one block per program, one warp) the sm_89 GEMV compiles to
 compressed tok/s on an L4 (stock 15.93), from 25.9 to 51.9 on an L40S
 (stock 42.0) and from 18.1 to 51.0 on an H100 (stock 96.6), and
 Qwen3.8-27B gulp on an L40S, where only the compressed arm fits, from 7.86
-to 16.31. Ragged rows keep the scheduled decoder.
+to 16.31. Ragged rows whose width is a multiple of 8 run it as they run the
+lean sip decoder; other ragged rows keep the scheduled decoder.
 `DRINKME_RADIX_DECODER=scheduled` or `=lean` selects one for A/B runs.
 
 The bench's order-matched twin (the same kernels reading raw BF16 in place of

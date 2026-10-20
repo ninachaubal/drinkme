@@ -13,7 +13,9 @@ parts from it, which is what a re-rendered history does, the engine reuses the
 slot up to that prefix through [context checkpoints](#context-checkpoints). It
 first checks resident slots, then disk. Eviction writes the old slot;
 `SIGTERM` persists live slots for restart.
-`usage.prompt_tokens_details.cached_tokens` reports reuse.
+`usage.prompt_tokens_details.cached_tokens` reports reuse. An opt-in mode,
+off by default, also reuses what survives after the point a prompt parts
+([suffix cache reuse](#suffix-cache-reuse)).
 
 ## Identity and reuse
 
@@ -102,6 +104,73 @@ bf16, recurrent states in float32):
 
 `drinkme_prefix_slot_events_total{event="restore"}` counts requests served this
 way, and the log names the point and the checkpoint.
+
+## Suffix cache reuse
+
+`--suffix-cache` (or `DRINKME_SUFFIX_CACHE=1`), off by default, also reuses
+what survives after the point a prompt parts from a slot.
+[Serving operations](serve.md#suffix-cache-reuse) says what it is for, what
+it costs in fidelity and what it logs; these are its rules in detail
+([`serving/suffix_cache.py`](../src/drinkme/serving/suffix_cache.py) has the
+derivations):
+
+- **Whose slot:** only a slot holding the same conversation. A request
+  naming its conversation (`prompt_cache_key`, the Anthropic
+  `metadata.user_id`) uses only a slot written under that name; a request
+  without one only a slot written without one whose first user message is
+  the same (content and images). A slot restored from disk is not used until
+  its conversation's next request has written it.
+- **Spans:** runs of at least 16 tokens that appear in both the slot and the
+  prompt after their common prefix, in the same order, found longest first
+  (Ratcliff/Obershelp), cut back so they neither start nor end inside an
+  image. At most six are moved, the paper's K; the rest are prefilled. The
+  prompt's last token is always prefilled. A window the slot holds more than
+  32 times never starts a match, and the search has a step budget, so
+  repetitive content cannot stall the generation lock.
+- **The anchor (hybrid models):** the slot's last tokens must survive, in a
+  span that ends within 4 tokens of the slot's end (8 tokens at least),
+  because the DeltaNet state after the edit is the slot's own. So a
+  regenerated reply, or an edited last user message, is not served this
+  way: the old reply would be in that state.
+- **When:** priced in prompt tokens, each prefill forward (each new stretch
+  between spans, the tail, each prefill chunk) at
+  `DRINKME_SUFFIX_CACHE_PASS_TOKENS` (default 256), against plain prefix
+  reuse priced the same way. Used when it saves at least 16 tokens' worth
+  and a tenth of the plain path's cost; a span cheaper to prefill than the
+  forward it adds is dropped first; a plan moving nothing is refused. A plan
+  keeping less than half of its slot asks the cold tier first (which saves
+  the slot when it is exact), and an exact slot there serving as much wins.
+- **Positions:** each moved key is rotated from its old position to its new
+  one with the model's own rotary angles. On Qwen3.5's M-RoPE the three
+  rows (time, height, width) are taken per token: a moved image's tokens
+  shift on all three, and text after a replaced image of another size moves
+  by its extent too. Values are copied.
+- **Linear layers:** the slot's recurrent and conv states, as they stand at
+  its end, are the state before the edit, and the request continues from
+  them. `DRINKME_SUFFIX_CACHE_LINEAR=carry` (the default) keeps what the new
+  tokens between spans write into the recurrent state, each such stretch
+  widened by 32 tokens of its context on both sides (the span at the slot's
+  end keeps at least 8), and puts the conv state back to the slot's end
+  before what follows; `snapshot` (the paper's) discards those writes.
+  [Hybrid models](serve.md#hybrid-models) has the measurement that chose
+  carry.
+- **Images:** an image or video inside a moved span keeps its keys, so the
+  tower does not run for it. A slot restored from disk with images in it is
+  not used, since its M-RoPE rows are not stored.
+- **Memory:** one context checkpoint's worth of device memory for the
+  linear-attention snapshot, taken while new tokens between spans run,
+  charged once in the load-time fit check: 147.75 MiB on Qwen3.8-27B,
+  49.5 MiB on MiMo-V2.6-Distill-Qwen-9B, nothing on a full-attention
+  model. The no-model picker charges it only for a family it serves. The
+  moves copy at most 1,024 rows of one layer at a time.
+- **Models:** the torch runtime, on caches of full-attention and
+  gated-DeltaNet layers in the Qwen3.5, Qwen3 and Qwen2 families. Refused
+  with the reason on the boot line: gemma-4 and Muse-Glimmer (their
+  sliding-window rings), other families, rotary scalings whose frequencies
+  depend on the sequence length, `--prefix-slots 0`, and the MLX runtime.
+- **The disk tier** never receives a slot holding reused states: not on
+  eviction, not at `SIGTERM`, not at sleep. A request that reuses the slot
+  only up to or below the first edit makes it exact again.
 
 ## Storage and sizing
 

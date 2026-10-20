@@ -242,7 +242,8 @@ def test_the_kernels_get_the_same_scalars_and_decomposition(profile, schedule, b
         ta, ra = ro._args(twin), ro._args(radix)
         assert ta[5:-1] == ra[5:-1], shape
         assert ta[-1] == ro.DECODER_SCHEDULED
-        assert ra[-1] == ro._decoder(tuple(pack["widths"]), shape[1] % rp.RADIX_BLOCK == 0)
+        assert ra[-1] == ro._decoder(tuple(pack["widths"]), shape[1] % rp.RADIX_BLOCK == 0,
+                                     shape[1] % ro.LEAN_RAGGED_ALIGN == 0)
         assert ta[0] is twin["weight"] and ra[0] is radix["rx_data"]
         at_radix = dict(twin, rx_launch=radix["rx_launch"])
         for arm in ("gemv", "mc"):

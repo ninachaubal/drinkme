@@ -5,7 +5,8 @@ The server loads lossless BF16 packs. It rejects FP8 checkpoints with
 `/v1/models` reports `sourceDtype`, device, capabilities, and context window
 under one `drinkme` object (below).
 See the [CLI reference](cli.md) for options, [image input](#image-input) and
-[video input](#video-input) for the models that read them, [sleep/wake](serve-sleep.md) for memory release,
+[video input](#video-input) for the models that read them, [suffix cache
+reuse](#suffix-cache-reuse) for edited conversations, [sleep/wake](serve-sleep.md) for memory release,
 and [Metal](metal.md) for the MLX runtime's restrictions.
 [Serving kernels](serve-kernels.md) covers the attention paths and kernel
 choices behind the boot log's `[drinkme]` lines.
@@ -518,6 +519,214 @@ Decoding is not chunked. A single-token step and an MTP verification pass
 each attend over the whole cache in one kernel; at 262,144 cached tokens and
 27B shapes those kernels measured about 104 ms and 78 ms.
 
+## Suffix cache reuse
+
+`drinkme serve --suffix-cache` (or `DRINKME_SUFFIX_CACHE=1`) is off by
+default. It is a speed/agreement trade-off for conversations whose history
+gets edited in the middle: it can make the first token come much sooner, and
+the reply can differ from what a full re-prefill of the same prompt gives.
+Turn it on for an agent that edits its own context; leave it off where every
+reply must be the one the prompt gives on its own.
+
+### What it does
+
+When a prompt parts from a [prefix slot](serve-prefix-slots.md), plain prefix
+reuse keeps the shared prefix and prefills everything after it again, even
+when most of it is the same text the slot already holds, moved by the edit.
+The suffix cache finds the stretches of the slot that survive after the edit
+and reuses their keys and values at their new positions, so only the edit
+and the new turn are prefilled. It follows Shao et al., "Context Language
+Models" (arXiv 2609.37725, section 4.3 and Appendix B), written from the
+paper; the authors' code was not consulted.
+
+### When it helps
+
+It pays when an edit lands early in a long context and most of what follows
+survives:
+
+- an agent harness truncates, prunes or replaces an old tool result;
+- a memory block in the system prompt is rewritten, or a rule is added to it;
+- a client that names its conversation (below) corrects its first message or
+  compacts early turns into a summary;
+- `preserve_thinking: false` drops every earlier turn's reasoning at a new
+  user message.
+
+It does not help, and is not used, when prefix reuse already serves the
+prompt: an extended conversation, a regenerated reply, an edited last
+message. A client that drops `reasoning_content` from the history saves only
+the last answer's tens of tokens per turn, which usually does not pay for
+the extra forward (see [when it is used](#when-it-is-used)).
+
+### What it costs in fidelity
+
+A moved token's keys and values were computed under the old context and
+still encode it. A full re-prefill of the edited prompt would compute them
+again, so the logits differ and a greedy reply can change. The move itself
+is exact to rounding: each key is rotated from its old position to its new
+one with the model's own rotary angles (on Qwen3.5's M-RoPE, per token and
+per row, so images and the text after a resized image move correctly). The
+paper's models were trained to read such stale states; the stock models
+drinkme serves were not, and on a hybrid that matters
+([hybrid models](#hybrid-models)).
+
+What changes is what the moved states remember of the old context. The new
+tokens and the new question are prefilled fresh, and they attend to the
+edit itself, so a question about the edited text sees the new text. What is
+stale is how the surviving text was read: a tool result after a truncated
+one still carries the truncated one in its states. On the gate below,
+answers stayed right as often as on a full re-prefill and the wording often
+changed. Judge the mode by whether answers stay right and how much sooner
+they come, not by identical text;
+bit-for-bit reconstruction is the pack's claim, not serving's
+([numerical behavior](method.md#numerical-behavior)).
+
+A slot served this way keeps its reused states for every later request that
+continues it. It is never written to the disk tier, so neither a server
+without the flag nor this one after a restart restores it, and a request
+that parts from the slot before the edit refills it by prefill.
+
+### Hybrid models
+
+On a hybrid such as Qwen3.8 (gated-DeltaNet layers with a few full-attention
+layers), the linear-attention layers keep a fixed-size recurrent state, not
+per-token entries, so there is nothing in them to move. They are not
+refused: the slot's recurrent and conv states, as they stand at its end, are
+the state before the edit, and the request continues from them. Refusing
+them would mean recomputing them from the edit on, which needs every
+layer's hidden states over the whole suffix: a full prefill of it, which
+saves nothing.
+
+What the edit's new tokens do to that state is `DRINKME_SUFFIX_CACHE_LINEAR`:
+
+- `carry`, the default: the new tokens are written into the recurrent state
+  after the old sequence, each edit widened by 32 tokens of its context on
+  both sides, so the state takes in the edited line ("MAX_RETRIES = 3"), not
+  a bare value. The conv state, which holds only the last few tokens, is put
+  back to the slot's end, where the new turn follows in the prompt.
+- `snapshot`, the paper's rule: the new tokens' writes are discarded, so the
+  edit reaches only the full-attention layers (16 of the 27B's 64). The
+  paper's models were trained for this. On drinkme's stock models a question
+  about a value the edit replaced got the old value (below), because the 48
+  linear layers' state still held it.
+
+Either way the slot's last tokens must survive in the prompt, because the
+state ends there: a regenerated reply or an edited last message is never
+served this way, since the old reply would be in the state.
+
+### Which slot it uses
+
+Only a slot holding the same conversation. On a hybrid this is correctness:
+the request continues from the slot's DeltaNet state, which holds that
+slot's whole history, so another conversation's slot would answer from that
+conversation.
+
+- A request that names its conversation uses only a slot written under the
+  same name: OpenAI's `prompt_cache_key` on `/v1/chat/completions` and
+  `/v1/responses`, or the Anthropic `metadata.user_id` on `/v1/messages`.
+  Use one name per conversation: a name shared by a user's parallel
+  conversations lets them serve each other.
+- A request without one uses only a slot written without one whose first
+  user message is the same message (its content and its images). The system
+  prompt may differ, so a memory block edit is served without a name; an
+  edit to the first user message needs one. Two conversations that open with
+  the same message word for word are not told apart this way.
+
+A slot restored from the disk tier is not used until its conversation's next
+request has written it: the slot store keeps neither the name nor the first
+message. Plain prefix reuse ignores all of this, since an exact prefix is
+the same states whichever conversation computed it.
+
+### When it is used
+
+Each new stretch between moved ones is a prefill forward of its own, and a
+forward costs a pass over the weights whatever its length. So a plan is
+priced in prompt tokens: what it prefills, plus a price per forward, against
+the same price for plain prefix reuse. It is used when it saves at least 16
+tokens' worth and a tenth of the plain path's cost; a short stretch that
+would only split a prefill in two is prefilled instead. The price is 256
+tokens a forward, from a Strix Halo (gfx1151): a forward of more than 8
+tokens took 0.75–0.95 s on Qwen3.8-27B, where a prefilled token costs 2.1–2.9
+ms, and about 0.3 s on Qwen3.5-9B at 1.2 ms a token.
+`DRINKME_SUFFIX_CACHE_PASS_TOKENS` sets it for other hardware, and 0 prices
+forwards at nothing. Up to six
+stretches of 16 tokens or more are moved, the paper's K. A plan that keeps
+less than half of its slot asks the disk tier first, and an exact slot
+there that serves as much wins.
+
+It runs on the torch runtime for the Qwen3.5, Qwen3 and Qwen2 families, on
+caches of full-attention and gated-DeltaNet layers. It is refused, with the
+reason on the boot line, for gemma-4 and Muse-Glimmer (their sliding-window
+rings), other families, rotary scalings whose frequencies depend on the
+sequence length, `--prefix-slots 0`, and the mlx runtime. On a hybrid the
+linear-attention snapshot is one context checkpoint's worth of memory
+(147.75 MiB on Qwen3.8-27B), charged once in the load-time fit check.
+
+### Measured
+
+[`bench/suffix_cache_gate.py`](../bench/suffix_cache_gate.py) on a Strix
+Halo (gfx1151) on 2026-10-16. The gate runs eleven synthetic mid-context
+edits: an agent's early tool result truncated or replaced, a memory block
+rewritten, a rule added to the system prompt, and the first message
+corrected or early turns compacted under a conversation key. Each scenario
+is a warm request and then the edited one, with thinking off and temperature
+0. Each edited request is sent to a server without the flag and to one with
+it. The edited prompts were 967–4,917 tokens long. Plain prefix reuse
+re-prefilled all of each prompt: no context checkpoint lies below the edits.
+Context 32,768, two prefix slots, MTP on.
+
+| | Qwen3.8-27B | Qwen3.5-9B |
+|---|---|---|
+| time to first token, full re-prefill | 4.2–15.3 s | 1.4–6.8 s |
+| time to first token, suffix cache | 2.7–3.0 s | 0.7–0.9 s |
+| speed-up, geometric mean | 3.0× (72.7 s saved over 11) | 4.1× (31.8 s saved) |
+| right answers: full re-prefill / carry / snapshot | 10 / 10 / 5 of 11 | 10 / 10 / 5 of 11 |
+| carry agreeing with the full re-prefill, right or wrong | 11 of 11 | 11 of 11 |
+| carry's reply word for word the same | 8 of 11 | 7 of 11 |
+
+With carry, every answer the full re-prefill got right stayed right. The
+answer all three got wrong was a rule added to the system prompt ("always
+reply in French"), which the model ignored even on a full re-prefill. The
+paper's snapshot rule was right on the questions about text the edit left
+alone. It was wrong on five of the six questions asking for a value the edit
+replaced: a constant in a re-read file, an owner in a replaced config, a
+language in a memory block, and a port and a version corrected in the first
+message. It answered with the old value, or with a third one ("15" for a
+version changed from 16 to 17). On the 27B, carry's wider edit costs about
+0.2–0.7 s of the time it saves.
+
+Not measured: thinking on, contexts past 5,000 tokens, real client traffic,
+models other than these two, and hardware other than this one.
+
+### What it logs
+
+The boot line says it is on, what it does and its trade-off:
+
+```
+[drinkme] suffix cache: on (--suffix-cache). A prompt that parts from a slot holding the same conversation reuses up to 6 surviving spans of 16+ tokens at their new positions instead of prefilling them, when that saves time at 256 tokens a forward (DRINKME_SUFFIX_CACHE_PASS_TOKENS). The trade-off: their keys and values were computed under the old context (the keys re-rotated to the new positions), and the linear-attention state is the slot's own from before the edit, so outputs can differ from a full recompute of the prompt. The linear-attention layers continue from the slot's state, with the edit's new tokens written in (DRINKME_SUFFIX_CACHE_LINEAR); the snapshot it takes is 154,927,104 B (147.8 MiB), charged once.
+```
+
+Every request logs one line, what it reused or why it did not:
+
+```
+[drinkme.engine] suffix cache [slot 1]: reused 2684 surviving tokens in 1 span, prefilled 141 in 2 forwards (common prefix 2087 of 4912, kept in place; prefix reuse alone would have reused 0; linear-attention state carried from the slot's end with the new tokens written in; moved in 2 ms, 65 middle tokens prefilled in 945 ms)
+[drinkme.engine] suffix cache [slot 0]: not used — slot 0: the slot holds another conversation (its first user message differs)
+[drinkme.engine] suffix cache: not used — not worth it: 555 tokens to prefill in 2 forwards, against prefix reuse's 534 in 1, at 256 tokens a forward
+```
+
+The first two are from the 27B gate. The third is a client that drops the
+reasoning from its history, worked out offline by
+[`bench/suffix_cache_probe.py`](../bench/suffix_cache_probe.py) from the real
+tokenizer and template.
+
+`usage.prompt_tokens_details.cached_tokens` counts the moved tokens with the
+prefix, `drinkme_prefix_slot_events_total{event="suffix"}` counts the
+requests served this way, and `/health` carries `prefix_cache.suffix_cache:
+true`. Benchmark records are taken on the default configuration, so
+`drinkme bench` builds its engine with it off and `bench/serve_drive.py`
+refuses a server that reports it. The rules in detail are in
+[prefix slots](serve-prefix-slots.md#suffix-cache-reuse), and the code's own
+account in [`serving/suffix_cache.py`](../src/drinkme/serving/suffix_cache.py).
+
 ## `GET /health`
 
 ```sh
@@ -529,9 +738,11 @@ and while asleep ([sleep/wake](serve-sleep.md)). Besides `ok`, `model`, and
 `device`, it carries `prefix_cache: {"slots": N}`: `N` is the resident slot
 count when the prefix cache is on (the default), 0 when `--prefix-slots 0`
 turned it off, and `null` for an engine with no
-concept of one. [Bench and publish](bench.md) uses this field to tell a
+concept of one. With `--suffix-cache` on it also carries
+`"suffix_cache": true` ([suffix cache reuse](#suffix-cache-reuse)),
+and the key is absent otherwise. [Bench and publish](bench.md) uses this field to tell a
 served number taken against the shipped default from one that switched the
-cache off. See [prefix cache](serve-prefix-slots.md) for sizing.
+cache off, or turned the suffix cache on. See [prefix cache](serve-prefix-slots.md) for sizing.
 
 ## `GET /v1/models`
 
@@ -635,7 +846,7 @@ curl http://127.0.0.1:3215/metrics
 | `drinkme_spec_accepted_tokens_total` | counter | `vllm:spec_decode_num_accepted_tokens_total` |
 | `drinkme_mtp_bail_trips_total` | counter | drinkme-specific (the adaptive bail handing a request to serial decode, [serve-speculation.md](serve-speculation.md#adaptive-bail-and-re-arm)) |
 | `drinkme_mtp_rearms_total` | counter | drinkme-specific (speculation resuming after a bail) |
-| `drinkme_prefix_slot_events_total{event=hit\|restore\|miss\|evict}` | counter | drinkme-specific (N whole-cache slots, not vLLM's block allocator) |
+| `drinkme_prefix_slot_events_total{event=hit\|restore\|suffix\|miss\|evict}` | counter | drinkme-specific (N whole-cache slots, not vLLM's block allocator) |
 | `drinkme_prefix_slot_occupancy` | gauge | drinkme-specific |
 | `drinkme_aborted_streams_total` | counter | drinkme-specific |
 | `drinkme_4xx_total{status,reason}` | counter | drinkme-specific |
@@ -643,7 +854,9 @@ curl http://127.0.0.1:3215/metrics
 
 A prefix-slot `hit` extends a resident conversation, `restore` serves a prompt
 that parts from one up to their shared prefix
-([context checkpoints](serve-prefix-slots.md#context-checkpoints)), `miss`
+([context checkpoints](serve-prefix-slots.md#context-checkpoints)), `suffix`
+serves one by suffix cache reuse, only with `--suffix-cache`
+([suffix cache reuse](#suffix-cache-reuse)), `miss`
 fills an empty slot, and `evict` replaces another conversation. TTFT measures time to the
 first reasoning or content delta, matching the definition used by
 `bench/serve_timing_ab.py`.

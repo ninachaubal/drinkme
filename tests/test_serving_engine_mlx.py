@@ -608,11 +608,15 @@ def test_stock_arm_carries_the_biases_and_is_bitwise_the_compressed_reference_ar
 
 
 def test_hybrid_and_unknown_families_are_refused_by_name():
-    with pytest.raises(ValueError, match=r"hybrid DeltaNet.*27B"):
-        refuse_unsupported({"model_type": "qwen3_5"})
+    for mt in ("qwen3_next", "qwen3_5_moe"):
+        with pytest.raises(ValueError, match=rf"{mt}.*hybrid DeltaNet family the mlx runtime does not serve"):
+            refuse_unsupported({"model_type": mt})
     with pytest.raises(ValueError, match=r"llama.*not one the mlx runtime serves"):
         refuse_unsupported({"model_type": "llama"})
     refuse_unsupported({"model_type": "qwen3"})
+    # the hybrid family is served (tests/test_mtp_mlx.py loads it)
+    refuse_unsupported({"model_type": "qwen3_5"})
+    refuse_unsupported({"model_type": "qwen3_5_text"})
 
 
 def test_make_module_mlx_dispatches_by_kind_and_refuses_the_rest():

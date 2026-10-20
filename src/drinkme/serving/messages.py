@@ -87,8 +87,11 @@ Request -> internal
   mcp_servers                     400: no MCP connector here
   temperature / top_p / top_k /   SampleParams; max_tokens is REQUIRED
   stop_sequences / max_tokens     (Anthropic's contract; count_tokens excepted)
-  metadata, cache_control, strict, anthropic-version / anthropic-beta
-                                  accepted and ignored
+  metadata.user_id                GenerationRequest.conversation: read only by
+                                  the suffix cache (suffix_cache.py, WHOSE
+                                  SLOT), never echoed
+  metadata (the rest),            accepted and ignored
+  cache_control, strict, anthropic-version / anthropic-beta
 
 Internal -> response: content blocks in production order — thinking, text,
 tool_use (input is the PARSED object, id toolu_…) — stop_reason end_turn |
@@ -117,7 +120,8 @@ import uuid
 from dataclasses import dataclass
 
 from . import capability, gen_config, vision
-from .engine import GenerationRequest, SampleParamError, validated_sample_params
+from .engine import (GenerationRequest, SampleParamError, conversation_key,
+                     validated_sample_params)
 from .tools import validate_tools
 
 
@@ -296,9 +300,12 @@ def parse_request(req, model_id: str, *, need_max_tokens: bool = True,
     stream = req.get("stream")
     if stream is not None and not isinstance(stream, bool):
         raise invalid("stream: must be a boolean")
+    meta = req.get("metadata")
     return Parsed(GenerationRequest(messages, params, tools=tools, template_kwargs=tkw,
                                     stream=bool(stream), request_id=new_message_id(),
-                                    images=images),
+                                    images=images,
+                                    conversation=conversation_key(
+                                        meta.get("user_id") if isinstance(meta, dict) else None)),
                   budget_tokens=budget)
 
 

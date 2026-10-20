@@ -167,7 +167,8 @@ bench.run
   `detect.py` (hardware identity and budget), `fit.py` (the one fit
   primitive), `suggest.py` (the menu), `check.py` (eligibility from repo
   metadata), `packs.py`, `runtimes.py`, `serving/checkpoint.py`,
-  `serving/mrope.py`, `serving/tower_cache.py`, `serving/vision.py` (whose
+  `serving/mrope.py`, `serving/suffix_cache.py` (torch inside its functions),
+  `serving/tower_cache.py`, `serving/vision.py` (whose
   tower half imports torch inside its functions) and `serving/video.py` (torch
   for the resize, PyAV for the decode, both inside its functions) import no
   torch at module level.
@@ -203,6 +204,10 @@ bench.run
 - **`serving/kvcache.py`, `slotstore.py`, `ctx_checkpoints.py`, `sleep.py`**:
   the prefix slot's cache, its disk tier, its context checkpoints, and
   sleep/wake ([prefix slots](serve-prefix-slots.md), [sleep](serve-sleep.md)).
+- **`serving/suffix_cache.py`**: `--suffix-cache`, off by default: the
+  matching rule, the RoPE shift and the cache moves that
+  reuse what survives after a prompt parts from a slot
+  ([suffix cache reuse](serve.md#suffix-cache-reuse)).
 - **`serving/tools.py`, `tool_formats.py`, `control.py`, `think.py`,
   `detok.py`, `constrain.py`**: tool calls, control tokens, the reasoning
   split, streaming detokenization, and constrained JSON output

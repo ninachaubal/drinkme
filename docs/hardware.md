@@ -12,7 +12,7 @@ combinations have been tested; the table below and
 |---|---|---|---|
 | NVIDIA | PyTorch/CUDA + Triton | lane and group `cuda` (the PyPI wheel) | first-run install and self-test; launch-table rows measured on L4, A10, A10G, L40S, H100; decode replays CUDA graphs for the verified model families, which is experimental ([CUDA graphs](serve-kernels.md#cuda-graphs)) |
 | AMD, Linux | PyTorch/ROCm + Triton | two lanes, chosen per gfx target ([ROCm](rocm.md#install-lanes)) | verified on Strix Halo ([GPU memory limit](rocm.md#unified-memory-on-strix-halo)) and RX 7600 XT |
-| Apple silicon | MLX/Metal | lane and group `metal` | verified on an M4 (24 GB) and an M6 (32 GB): BF16 kernels checked on toy and real Qwen3-8B tensors; Qwen3-1.7B and 4B served and benched on both, Qwen3-8B on the M6, at 1.21× to 1.37× MLX-LM's BF16 decode speed. Dense Qwen3 text models only; no prefix cache, speculation or image input ([Metal](metal.md)) |
+| Apple silicon | MLX/Metal | lane and group `metal` | verified on an M4 (24 GB) and an M6 (32 GB): BF16 kernels checked on toy and real Qwen3-8B tensors; Qwen3-1.7B and 4B served and benched on both, Qwen3-8B on the M6, at 1.21× to 1.37× MLX-LM's BF16 decode speed. Dense Qwen3 text models, and Qwen3.5 / Qwen3.8 by name; speculation, but no prefix cache or image input ([Metal](metal.md)) |
 
 ## AMD
 

@@ -94,6 +94,128 @@ def host_load_warning(host: dict | None) -> str | None:
             "stop other work and run again for a comparable record")
 
 
+# THE HOST CPU AND THE GPU'S CLOCKS (raw.host_cpu, raw.gpu_state). An eager
+# decode step on an HBM card is host-bound (an H100 ran Qwen3-8B's stock step
+# in 18.9 ms against a 4.9 ms bandwidth bound), so the container's host sets
+# the eager arms' speed: with identical source, one L40S ran Qwen3-8B's stock
+# arm at 29.81 and 39.72 tok/s in two Modal containers twelve minutes apart,
+# and an A100-SXM4 at 20.47 and 54.34 a day apart, each pair's slow run in a
+# container that saw 21 CPUs and its fast one in one that saw 32.
+# Modal's gVisor sandbox writes `model name: unknown` into
+# /proc/cpuinfo, which is the record's cpuInfo, but keeps vendor_id, cpu
+# family, model and stepping, which name the CPU generation. nvidia-smi's
+# clocks, power, clock-event reasons and ECC mode around each arm's timed
+# passes tell a host-bound arm from a throttled one (an L4 holds its 72 W cap
+# at 900-1400 MHz under a decode).
+CPUINFO_FIELDS = {"vendor_id": "vendor", "cpu family": "family", "model": "model", "stepping": "stepping",
+                  "model name": "model_name", "cpu MHz": "mhz", "CPU implementer": "implementer",
+                  "CPU architecture": "architecture", "CPU variant": "variant", "CPU part": "part"}
+GPU_STATE_QUERY = ("clocks.sm", "clocks.max.sm", "clocks.mem", "power.draw", "power.limit", "temperature.gpu",
+                   "pstate", "clocks_event_reasons.active", "ecc.mode.current")
+# drivers before 535 name the clock-event reasons clocks_throttle_reasons
+_GPU_STATE_OLD = {"clocks_event_reasons.active": "clocks_throttle_reasons.active"}
+
+
+def host_cpu(cpuinfo: str | None = None) -> dict | None:
+    """The host CPU as /proc/cpuinfo's first processor block names it
+    (CPUINFO_FIELDS: vendor, family, model, stepping and model name on x86,
+    implementer and part on ARM, its MHz), with the processors the file
+    lists, os.cpu_count() and this process's CPU affinity; None without a
+    /proc/cpuinfo (macOS)."""
+    import re
+
+    if cpuinfo is None:
+        try:
+            with open("/proc/cpuinfo") as f:
+                cpuinfo = f.read()
+        except OSError:
+            return None
+    fields = {}
+    for line in cpuinfo.split("\n\n", 1)[0].splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key.strip() in CPUINFO_FIELDS:
+            fields[CPUINFO_FIELDS[key.strip()]] = value.strip()
+    for key in ("family", "model", "stepping"):
+        if fields.get(key, "").isdigit():
+            fields[key] = int(fields[key])
+    try:
+        fields["mhz"] = float(fields["mhz"])
+    except (KeyError, ValueError):
+        fields.pop("mhz", None)
+    out = {**fields, "processors": len(re.findall(r"^processor\s*:", cpuinfo, re.M)), "cpu_count": os.cpu_count()}
+    try:
+        out["affinity"] = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        pass
+    return out
+
+
+def host_cpu_line(cpu: dict | None) -> str | None:
+    """`GenuineIntel family 6 model 143 stepping 8 (model name unknown), 32
+    CPUs` — the summary's host line; None without an identity."""
+    if not cpu:
+        return None
+    if "family" in cpu or "vendor" in cpu:
+        ident = " ".join(f"{k} {cpu[k]}" if k != "vendor" else str(cpu[k])
+                         for k in ("vendor", "family", "model", "stepping") if k in cpu)
+    else:
+        ident = " ".join(f"{k} {cpu[k]}" for k in ("implementer", "part") if k in cpu) or "unidentified"
+    name = cpu.get("model_name")
+    return f"{ident}{f' ({name!r})' if name else ''}, {cpu.get('cpu_count')} CPUs"
+
+
+def _gpu_value(text: str):
+    text = text.strip()
+    if not text or text.startswith("[") or text in ("N/A", "Not Supported"):
+        return None
+    try:
+        return float(text) if "." in text else int(text, 16 if text.startswith("0x") else 10)
+    except ValueError:
+        return text
+
+
+def gpu_state(uuid: str | None = None, run=None) -> dict | None:
+    """nvidia-smi's GPU_STATE_QUERY for the device `uuid` names (index 0
+    without one), as {field: value} with numbers parsed and N/A as None;
+    None where nvidia-smi is absent or fails (ROCm, Metal). `run` is
+    subprocess.run (a test seam)."""
+    import subprocess
+
+    run = run or subprocess.run
+    for query in (GPU_STATE_QUERY, tuple(_GPU_STATE_OLD.get(q, q) for q in GPU_STATE_QUERY)):
+        try:
+            out = run(["nvidia-smi", f"--query-gpu={','.join(query)}", "--format=csv,noheader,nounits",
+                       "-i", uuid or "0"], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        line = (out.stdout or "").strip().splitlines()
+        if out.returncode == 0 and line and len(line[0].split(",")) == len(query):
+            return {q: _gpu_value(v) for q, v in zip(GPU_STATE_QUERY, line[0].split(","))}
+    return None
+
+
+def record_gpu_state(report: dict, arm: str, before: dict | None, uuid: str | None = None) -> None:
+    """raw.gpu_state: {arm: [before, after]}, gpu_state() before and after
+    `arm`'s timed passes; nothing when nvidia-smi gave neither."""
+    after = gpu_state(uuid)
+    if before is not None or after is not None:
+        report.setdefault("gpu_state", {})[arm] = [before, after]
+
+
+def gpu_state_line(states: dict | None) -> str | None:
+    """`SM clock after each arm's timed passes: stock 1980 MHz · ...` with
+    the power draw and any active clock-event reasons; None without one."""
+    if not states:
+        return None
+    parts = []
+    for arm, pair in states.items():
+        s = pair[1] or pair[0] or {}
+        reasons = s.get("clocks_event_reasons.active")
+        parts.append(f"{arm} {s.get('clocks.sm')} MHz {s.get('power.draw')} W"
+                     + (f" reasons {reasons:#x}" if isinstance(reasons, int) and reasons else ""))
+    return "GPU after each arm's timed passes: " + " · ".join(parts)
+
+
 def pick_device() -> str:
     """cuda covers NVIDIA and ROCm builds; mps is the Metal path."""
     import torch

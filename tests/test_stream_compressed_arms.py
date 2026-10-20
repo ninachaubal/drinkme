@@ -728,6 +728,13 @@ def _stub_run_arms_device(monkeypatch):
     monkeypatch.setattr(arms, "timed_decode", lambda model, ids, **k: (None, [10.0, 10.0, 10.0]))
     monkeypatch.setattr(arms, "timed_prefill", lambda model, ids, **k: [500.0, 500.0, 500.0])
     monkeypatch.setattr(arms, "timed_ttft", lambda model, ids, **k: [0.05, 0.05, 0.05])
+    # the host CPU and the GPU's clocks (probe.host_cpu / gpu_state): fixed
+    # here, so the raw shape does not depend on the test box's nvidia-smi
+    monkeypatch.setattr(arms, "host_cpu", lambda: {"vendor": "GenuineIntel", "family": 6, "model": 143})
+    monkeypatch.setattr(arms, "_gpu_uuid", lambda: "GPU-test")
+    monkeypatch.setattr(arms, "gpu_state", lambda uuid=None: {"clocks.sm": 1980})
+    monkeypatch.setattr(arms, "record_gpu_state", lambda report, arm, before, uuid=None: report.setdefault(
+        "gpu_state", {}).__setitem__(arm, [before, {"clocks.sm": 1755, "uuid": uuid}]))
 
 
 STAT = {"name": "l", "shape": [1024, 1024], "numel": 1024 * 1024, "bits": 12 * 1024 * 1024,
@@ -748,7 +755,7 @@ GRANITE_RAW_KEYS = {
     "prefill_prompt_len", "resolved_revision", "revision", "stock_outcome", "stock_error", "stock_loader",
     "swapped_linears", "twin_outcome", "twin_decode_samples", "twin_decode_tok_s",
     "twin_error", "verification", "verified_tensors", "vram_compressed_bytes", "warmup_rep",
-    "weighted_bpw", "host_load", "spec", "compressed_decode_step"}
+    "weighted_bpw", "host_load", "spec", "compressed_decode_step", "host_cpu", "gpu_state"}
 
 
 def test_run_arms_compressed_only_streams_guards_and_keeps_the_raw_shape(monkeypatch):
@@ -818,6 +825,11 @@ def test_run_arms_ratio_point_streams_all_three_passes(monkeypatch):
     # the host's 1-minute load around each arm's timed passes (probe.record_host_load)
     assert list(r["host_load"]["load1"]) == ["stock", "compressed", "twin"]
     assert r["host_load"]["cpu_count"] == os.cpu_count()
+    # the host CPU once, the GPU's clocks around each arm's timed passes, on the arms' own card
+    assert r["host_cpu"] == {"vendor": "GenuineIntel", "family": 6, "model": 143}
+    assert r["gpu_state"] == {arm: [{"clocks.sm": 1980}, {"clocks.sm": 1755, "uuid": "GPU-test"}]
+                              for arm in ("stock", "compressed", "twin")}
+    assert list(r["gpu_state"]) == ["stock", "compressed", "twin"]
     assert plans == [{"l": {"codec": "radix", "widths": [3, 8]}}]  # the compressed arm's stats
     assert r["stock_decode_tok_s"] == 10.0 and r["twin_decode_tok_s"] == 10.0
 

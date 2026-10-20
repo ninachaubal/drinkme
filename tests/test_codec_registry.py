@@ -7,13 +7,16 @@ not inferred from a missing key), unknown keys — a dict that names no kind
 among them — answer False without raising, and the rows are not wishes:
 every CPU dense-decode row that says True is backed by a real decode here.
 
-The consult: make_projection asks the table before it builds anything. No
-codec has a row-subset kernel on any backend, so every packed head gets
-(None, why) instead of a KeyError from a projection's constructor,
-install_draft_vocab keeps the
-full-vocabulary head with one line on stderr (the documented
-DRINKME_MTP_DRAFT_VOCAB fallback), and an explicit DRINKME_MTP_DEPTH=4 through the
-real loader still starts — on the CPU here, on the device at the bottom.
+The consult: make_projection asks the table before it builds anything. Only
+a radix tensor on the triton kernel family has a row-subset kernel
+(radix_ops.gemv_rows), so that head gets draft_vocab.SubsetRadix and every
+other packed head (on the CPU route, or the raw fallback anywhere) gets
+(None, why) instead of a KeyError from a projection's constructor:
+install_draft_vocab keeps the full-vocabulary head with one line on stderr
+(the documented DRINKME_MTP_DRAFT_VOCAB fallback), and an explicit
+DRINKME_MTP_DEPTH=4 through the real loader still starts — on the CPU here,
+and on the device at the bottom, where the radix head drafts through its
+subset.
 """
 
 import os
@@ -77,27 +80,28 @@ def test_every_kind_serves_its_forward_arms_on_triton():
         assert registry.supported(f, l, DENSE, CPU), (f, l)
 
 
-def test_no_kind_has_a_row_subset_kernel_anywhere():
-    """The draft keeps the full head everywhere."""
+def test_only_radix_on_triton_has_a_row_subset_kernel():
+    """radix_ops.gemv_rows (bench/radix_subset_bitpin.py); every other kind
+    and kernel family keeps the full head."""
     for f, l in FORMATS:
         for b in KERNELS:
-            assert not registry.supported(f, l, ROW_SUBSET, b), (f, l, b)
+            assert registry.supported(f, l, ROW_SUBSET, b) == (f == RADIX and b == TRITON), (f, l, b)
 
 
 def test_the_metal_rows_are_radix_and_raw_dense_only():
     """The radix tensor (RadixLinear: metal/gemv_radix + dense_radix, gated
-    by bench/radix_bitpin_mlx.py on an M4) has dense + gemv rows;
-    the raw fallback (engine_mlx.RawLinear, mlx's own matmul) has dense
-    only, as on every kernel; no Metal row has a multi-column or
-    row-subset kernel."""
+    by bench/radix_bitpin_mlx.py) has dense, gemv and multi-column rows
+    (the last the speculative verify's, gemv_radix._GEMV_MC); the raw
+    fallback (engine_mlx.RawLinear, mlx's own matmul) has dense only, as on
+    every kernel; no Metal row has a row-subset kernel."""
     for f in (RADIX,):
         assert registry.supported(f, 0, GEMV, METAL) and registry.supported(f, 0, DENSE, METAL)
-        assert not registry.supported(f, 0, MC, METAL)
+        assert registry.supported(f, 0, MC, METAL)
     assert registry.supported(RAW, 0, DENSE, METAL)
     assert not registry.supported(RAW, 0, GEMV, METAL) and not registry.supported(RAW, 0, MC, METAL)
     for key, ok in TABLE.items():
         f, l, op, b = key
-        if b == METAL and op in (MC, ROW_SUBSET):
+        if b == METAL and (op == ROW_SUBSET or (op == MC and f != RADIX)):
             assert not ok, key
 
 
@@ -169,13 +173,14 @@ def test_cpu_dense_rows_decode_for_real(cancellation_weight):
 
 
 
-def test_every_packed_head_falls_back_and_the_table_is_the_reason(
+def test_the_table_decides_which_packed_heads_get_a_subset(
         cancellation_weight, monkeypatch):
-    """No backend has a row-subset kernel for any kind, so a packed head
-    gets (None, why) on the CPU and — pointing kernel_of at triton —
-    on the device too; it IS the table's answer, not the device's. A row
-    flipped True without a projection class is a bug named as such, not a
-    served fallback."""
+    """On the CPU route no kind has a row-subset kernel, so every packed
+    head gets (None, why). Pointing kernel_of at triton, the radix heads
+    (every profile) get SubsetRadix over the head's own resident dict (no
+    copy) and the raw fallback keeps (None, why): it IS the table's answer,
+    not the device's. A row flipped True without a projection class is a
+    bug named as such, not a served fallback."""
     ids = torch.tensor([0, 2], dtype=torch.long)
     ways = _every_way(cancellation_weight)
     for name, mod in ways:
@@ -184,10 +189,16 @@ def test_every_packed_head_falls_back_and_the_table_is_the_reason(
     monkeypatch.setattr(registry, "kernel_of", lambda device: TRITON)
     for name, mod in ways:
         proj, note = draft_vocab.make_projection(mod, ids)
-        assert proj is None and "no triton kernel" in note, (name, note)
-    monkeypatch.setitem(registry.TABLE, (RADIX, 0, ROW_SUBSET, TRITON), True)
+        if name == "raw":
+            assert proj is None and "no triton kernel" in note, (name, note)
+            continue
+        assert isinstance(proj, draft_vocab.SubsetRadix), name
+        assert proj.p is mod.p and proj.R == mod.R and proj.ids.tolist() == [0, 2]
+        assert proj.rows.dtype == torch.int32 and abs(proj.read_ratio - 2 / mod.R) < 1e-12
+        assert "2 of 1024 rows" in note and "in place" in note, note
+    monkeypatch.setitem(registry.TABLE, (RAW, 0, ROW_SUBSET, TRITON), True)
     with pytest.raises(NotImplementedError, match="no projection class"):
-        draft_vocab.make_projection(ways[0][1], ids)
+        draft_vocab.make_projection(ways[-1][1], ids)
 
 
 class _Head:
@@ -296,8 +307,8 @@ def test_the_1k_toy_packs_its_head_at_both_profiles(head_1k):
 def test_explicit_mtp_with_a_draft_vocab_still_starts_on_cpu(head_1k, profile, capsys):
     """DRINKME_MTP_DEPTH=4 is the loud configuration: the loader propagates head
     failures instead of containing them. The engine comes up with its head,
-    the head drafts over the full vocabulary (no row-subset kernel for a
-    radix head, on any backend), and one line says so."""
+    the head drafts over the full vocabulary (no row-subset kernel on the
+    CPU route), and one line says so."""
     model_dir, packs, _ = head_1k
     with mtp_depth(4), draft_vocab_env(300):
         eng = load_compressed(model_dir, None, packs[profile], device="cpu", ctx=256)
@@ -321,12 +332,12 @@ gpu_gate = pytest.mark.skipif(not torch.cuda.is_available(),
 
 
 @gpu_gate
-def test_explicit_mtp_on_the_device_keeps_the_full_head_and_the_stream(head_1k, capsys):
+def test_explicit_mtp_on_the_device_drafts_through_the_subset_and_keeps_the_stream(head_1k, capsys):
     """End to end through load_compressed on the accelerator with
     DRINKME_MTP_DEPTH=4 and DRINKME_MTP_DRAFT_VOCAB=300, both profiles: the head
-    starts, keeps the full projection, says so once, and emits the serial
-    greedy stream — the lever cannot move a token, and neither can the
-    fallback."""
+    starts, drafts through the radix row-subset projection (SubsetRadix,
+    said once on stderr), and emits the serial greedy stream — the lever
+    cannot move a token."""
     model_dir, packs, cfg = head_1k
     with mtp_depth(0):
         serial = load_compressed(model_dir, None, packs["sip"], device="cuda", ctx=256)
@@ -337,9 +348,9 @@ def test_explicit_mtp_on_the_device_keeps_the_full_head_and_the_stream(head_1k, 
         with mtp_depth(4), draft_vocab_env(300):
             eng = load_compressed(model_dir, None, packs[profile], device="cuda", ctx=256)
         err = capsys.readouterr().err
-        assert eng.mtp_head is not None and eng.mtp_head.draft_proj is None
-        assert "drafting over the full vocab" in err
-        assert registry.describe(RADIX, 0) in err
+        assert eng.mtp_head is not None
+        assert isinstance(eng.mtp_head.draft_proj, draft_vocab.SubsetRadix), profile
+        assert "[drinkme.mtp] draft vocab:" in err and "read in place" in err, err
         with mtp_depth(4):
             res, _ = _run(eng, _msgs("hello world the quick brown fox"), _greedy(max_tokens=16))
         assert res.completion_tokens > 0

@@ -112,11 +112,13 @@ Request -> internal
   store                           accepted and IGNORED — nothing is stored,
                                   and the response says store: false whatever
                                   was asked
+  prompt_cache_key                GenerationRequest.conversation: read only by
+                                  the suffix cache (suffix_cache.py, WHOSE
+                                  SLOT)
   parallel_tool_calls, metadata,  accepted and ignored (echoed where the
   user, truncation, include,      response object carries them)
   stream_options, service_tier,
-  safety_identifier, top_logprobs,
-  prompt_cache_key, ...
+  safety_identifier, top_logprobs, ...
 
 Internal -> response: {id: resp_…, object: response, created_at, status,
 model, output, usage, error, incomplete_details, and the echoed knobs}.
@@ -159,7 +161,8 @@ import uuid
 from dataclasses import dataclass, field
 
 from . import capability, gen_config, vision
-from .engine import GenerationRequest, SampleParamError, validated_sample_params
+from .engine import (GenerationRequest, SampleParamError, conversation_key,
+                     validated_sample_params)
 from .template import RESERVED_KWARGS
 from .tools import validate_tools
 
@@ -371,7 +374,8 @@ def parse_request(req, model_id: str, *, defaults: dict | None = None,
     }
     return Parsed(GenerationRequest(messages, params, tools=tools, template_kwargs=tkw,
                                     stream=bool(stream), request_id=new_response_id(),
-                                    images=images),
+                                    images=images,
+                                    conversation=conversation_key(req.get("prompt_cache_key"))),
                   echo=echo,
                   namespaces=namespaces)
 

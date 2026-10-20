@@ -156,7 +156,15 @@ def check_shipped(h: dict, label: str, require_shipped: bool, allow_cache_off: b
     cache off unless --allow-cache-off was given, in which case the label
     says so itself. `prefix_cache.slots` absent (an older server, or an
     engine with no concept of one) is not evidence the cache is off, so it
-    passes unmarked."""
+    passes unmarked. A server whose /health reports the suffix cache on
+    (`prefix_cache.suffix_cache`, src/drinkme/serving/suffix_cache.py) is
+    refused whatever the flags: records are taken on the default
+    configuration, and the suffix cache is off by default."""
+    if (h.get("prefix_cache") or {}).get("suffix_cache"):
+        raise SystemExit(
+            "[drive] REFUSING: /health reports prefix_cache.suffix_cache — this server "
+            "serves with the suffix cache on (--suffix-cache); records are taken on "
+            "the default configuration. Restart it without --suffix-cache.")
     if not require_shipped:
         return label
     slots = (h.get("prefix_cache") or {}).get("slots")

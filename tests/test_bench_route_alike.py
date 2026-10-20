@@ -16,11 +16,15 @@ record of what it did. The bench prints one line per arm, keeps each arm's
 record in raw (`raw.<arm>_routing`), and REFUSES to write a record whose
 measured arms routed differently.
 
-CPU only, except the one gated test at the end: the toy is
+CPU only, except the two gated tests at the end: the toy is
 tests/test_serving_mtp.py's hybrid qwen3_5 (two linear_attention layers).
 On CPU the recurrence is the torch reference on every arm — the PARITY is
-what these tests pin, not fla. The modeling module's recurrence global is
-process-wide by design and is put back after every test that binds it.
+what these tests pin, not fla. run_arms routes every arm for "cuda", and the
+GEMV and convolution routes read the box (the gfx target's stock and raw
+GEMV, a convolution probe on the device), so the CPU harness pins each knob
+to its CPU answer and the record is the same with a GPU visible. The
+modeling module's recurrence global is process-wide by design and is put
+back after every test that binds it.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ import pytest
 import torch
 
 from drinkme import arms
+from drinkme.codec.swap import RAW_GEMV_ENV, STOCK_GEMV_ENV, raw_gemv_mode, stock_gemv_mode
 from drinkme.serving import checkpoint, deltanet, deltanet_conv
 from test_serving_mtp import _cfg
 
@@ -155,6 +160,12 @@ def _stub_device(monkeypatch, ids: torch.Tensor | None = None):
         "probe_bytes": GB, "read_bytes_s": 200 * GB, "copy_bytes_s": 180 * GB, "device": "cuda"})
     monkeypatch.setattr(arms, "live_available_bytes", lambda kind: 100 * GB)
     if ids is None:  # the CPU harness: no device at all
+        # what route_kernels answers off the device, on every host: gfx1151's
+        # stock and raw GEMV are triton and twin, and the convolution probe
+        # would run the toy's CPU weights against a device input
+        monkeypatch.setenv(STOCK_GEMV_ENV, "linear")
+        monkeypatch.setenv(RAW_GEMV_ENV, "stock")
+        monkeypatch.setenv(deltanet_conv.ENV, "torch")
         monkeypatch.setattr(arms.torch, "tensor", lambda *a, **k: _Ids())
         monkeypatch.setattr(arms.torch.cuda, "get_device_name", lambda i: "test-gpu")
         monkeypatch.setattr(arms, "free_all", lambda: None)
@@ -299,6 +310,15 @@ def test_a_failed_stock_load_leaves_no_stock_route_to_compare(toy, modeling, mon
 # ---------------------------------------------------------------- GPU --
 
 
+def _box_gemv(monkeypatch) -> dict:
+    """The record's GEMV routes on this box, its knobs unset: swap.STOCK_GEMV
+    and swap.RAW_GEMV for its gfx target ("triton" and "twin" on gfx1151),
+    "linear" and "stock" where neither table has a row."""
+    monkeypatch.delenv(STOCK_GEMV_ENV, raising=False)
+    monkeypatch.delenv(RAW_GEMV_ENV, raising=False)
+    return {"stock_gemv": stock_gemv_mode("cuda"), "raw_gemv": raw_gemv_mode("cuda")}
+
+
 @gpu_gate
 def test_gpu_route_kernels_counts_the_narrow_linears_the_tree_holds(monkeypatch, capsys):
     """The 27B's shape (48 x 5120, two per DeltaNet layer) on a tree with
@@ -320,17 +340,19 @@ def test_gpu_route_kernels_counts_the_narrow_linears_the_tree_holds(monkeypatch,
 
     monkeypatch.delenv(deltanet.ENV, raising=False)
     monkeypatch.delenv("DRINKME_NARROW_GEMV", raising=False)
+    gemv = _box_gemv(monkeypatch)
     m = torch.nn.Sequential(Block(), Block()).to("cuda")
     rec = route_kernels(m, "cuda")
-    assert rec == {"deltanet_kernel": "none", "deltanet_conv": "none", "narrow_gemv": True, "narrow_count": 4}
-    assert describe(rec) == "deltanet none, narrow 4, conv none"
+    assert rec == {"deltanet_kernel": "none", "deltanet_conv": "none", "narrow_gemv": True, "narrow_count": 4,
+                   **gemv}
+    assert describe(rec).startswith("deltanet none, narrow 4, conv none")
     assert "[drinkme] narrow gemv: 4 x NarrowLinear (48x5120 bf16" in capsys.readouterr().out
     assert sum(isinstance(x, NarrowLinear) for x in m.modules()) == 4
     assert route_kernels(m, "cuda") == rec  # idempotent, and the record says the same
     monkeypatch.setenv("DRINKME_NARROW_GEMV", "0")
     fresh = torch.nn.Sequential(Block()).to("cuda")
     assert route_kernels(fresh, "cuda") == {"deltanet_kernel": "none", "deltanet_conv": "none", "narrow_gemv": False,
-                                            "narrow_count": 0}
+                                            "narrow_count": 0, **gemv}
 
 
 @gpu_gate
@@ -346,6 +368,7 @@ def test_gpu_run_arms_routes_fla_on_every_arm_of_the_toy_hybrid(toy, modeling, m
     monkeypatch.delenv(deltanet.ENV, raising=False)
     monkeypatch.delenv(deltanet_conv.ENV, raising=False)
     monkeypatch.delenv("DRINKME_NARROW_GEMV", raising=False)
+    gemv = _box_gemv(monkeypatch)
     model = toy.to("cuda")
     try:
         _stub_device(monkeypatch, ids=torch.tensor([[3, 4, 5, 6]]))
@@ -353,7 +376,7 @@ def test_gpu_run_arms_routes_fla_on_every_arm_of_the_toy_hybrid(toy, modeling, m
         _toy_loaders(monkeypatch, model)
         r = _run()
         fla = {"deltanet_kernel": "fla", "deltanet_conv": "fla" if torch.version.hip else "torch",
-               "narrow_gemv": True, "narrow_count": 0}
+               "narrow_gemv": True, "narrow_count": 0, **gemv}
         assert r["stock_routing"] == fla, r["stock_routing"]
         assert r["twin_routing"] == fla and r["compressed_routing"] == fla
         out = capsys.readouterr().out

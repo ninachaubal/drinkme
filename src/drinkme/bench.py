@@ -23,7 +23,7 @@ from .codec.identity import is_commit_sha
 from .detect import Hardware, detect, force_ipv4, hardware_gtt_hint
 from .fit import (GB, STOCK_LOADER_STREAM, STOCK_LOADERS, stock_arm_fits,
                   stock_transient_bytes, streamed_arm_fits, streamed_transient_bytes)
-from .probe import host_load_warning
+from .probe import gpu_state_line, host_cpu_line, host_load_warning
 from .serving.checkpoint import cached_snapshot_dir, largest_tensor_bytes
 from .serving.kernel_route import describe as describe_route
 from .suggest import (FIT_HEADROOM, RATIO_HEADROOM, Suggestion,
@@ -488,7 +488,7 @@ def _run_point(hw: Hardware, m, runtime: str, base_result: dict,
     # not just this detect()-time snapshot — the two can disagree
     # (Strix Halo: "three browser tabs" between detect and load), and the
     # live one runs regardless of which way this one landed.
-    kw = ({} if runtime == "mlx" else
+    kw = ({"spec": not no_spec} if runtime == "mlx" else
          {"run_stock": stock_ok, "stock_memory_kind": hw.memory_kind or "vram",
           "stock_bf16_bytes": sz.bf16_gb * GB, "run_twin": twin_ok,
           # the loader pass 1 runs, and the same one-tensor term every
@@ -507,10 +507,6 @@ def _run_point(hw: Hardware, m, runtime: str, base_result: dict,
         kw["pack_dir"] = pack_dir
         print(f"  compressed arm: the pack at {pack_dir} (serve loader), not an in-memory re-pack")
     raw = run_arms(m.hf_repo, m.revision, PROMPT, **kw)
-    if runtime == "mlx":
-        # the MLX engine decodes one token per step (serving/engine_mlx.py):
-        # there is no speculation to time, whatever --no-spec said
-        raw["spec"] = {"skipped": spec_pass.SKIP_RUNTIME}
     # model.revision is the hub commit EVERY arm loaded (arms resolve one
     # snapshot before any arm or the tokenizer loads — the pack's bound
     # commit under --pack-dir, else the coordinate resolved once), never
@@ -621,10 +617,13 @@ def _run_point(hw: Hardware, m, runtime: str, base_result: dict,
         _metric("compressed_weights_gb", _gb(raw["vram_compressed_bytes"]), "GB"),
     ]
     metrics += _decode_read_metric(raw, "compressed")
-    # decode with speculation on, per arm and prompt (spec_pass.py): torch
-    # only, when the engine loaded a head, stock_* only for a measured stock arm
+    # decode with speculation on, per arm and prompt (spec_pass.py): when the
+    # engine loaded a head, stock_* only for a measured stock arm. Torch
+    # only: a metal record carries the pass in raw.spec, and the lexicon's
+    # metrics description names no mlx spec metric (spec_pass.py's docstring)
     metrics += [_metric(name, value, "tok/s", samples)
-                for name, value, samples in spec_pass.metrics(raw.get("spec"), stock_ran)]
+                for name, value, samples in (spec_pass.metrics(raw.get("spec"), stock_ran)
+                                             if runtime != "mlx" else [])]
     result["metrics"] = metrics
     # raw is bench's own working detail (the lexicon declares it `unknown`):
     # arms' report as returned, plus how detect() named the device — the
@@ -661,6 +660,11 @@ def _run_point(hw: Hardware, m, runtime: str, base_result: dict,
         warning = host_load_warning(host)
         if warning:
             print(f"  warning: {warning}")
+    # the host CPU and the GPU's clocks around each arm (probe.py: an eager
+    # step on an HBM card is host-bound, so the host sets its speed)
+    for line in (host_cpu_line(raw.get("host_cpu")), gpu_state_line(raw.get("gpu_state"))):
+        if line:
+            print(f"  {line}")
     print("  of each arm's bandwidth bound (read / decode-read bytes): " + " · ".join(
         f"{arm} {frac:.0%}" for arm, frac in bound_fractions(result["metrics"])))
     if runtime == "mlx":

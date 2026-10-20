@@ -2,18 +2,22 @@
 
 WHAT MISSES. transformers' `Qwen3_5GatedDeltaNet.forward` calls
 `torch_recurrent_gated_delta_rule` for the cached M=1 decode step. That name
-is decorated with `use_kernel_func_from_hub_with_fallback(
-"recurrent_gated_delta_rule", "fla")`, which — once, at IMPORT of the
-modeling module — looks for `fla.ops.gated_delta_rule.recurrent_gated_delta_rule`
-and keeps the pure-torch loop when the attribute is absent. fla 0.5.2
-exports `fused_recurrent_gated_delta_rule` (and `naive_…`), not that name,
-so on this stack the fallback runs: ~60 torch launches per DeltaNet layer
+is decorated with `use_kernel_func_from_hub_with_fallback(<name>, "fla")`,
+which — once, at IMPORT of the modeling module — looks the name up under
+`fla.ops.gated_delta_rule` and keeps the pure-torch loop when it is absent.
+Up to transformers 5.15 the name was `recurrent_gated_delta_rule`, which fla
+0.5.2 does not export (it exports `fused_recurrent_gated_delta_rule` and
+`naive_…`), so the fallback ran: ~60 torch launches per DeltaNet layer
 (`S * g`, `sum(-2)`, `S + k⊗δ`, casts, transposes), 14.1 ms of the 27B's
 210 ms serial step, and 202 launches / ~36 ms per M=5 MTP verify, where
 mtp.py replays it once per position. The fused Triton kernel does the same
 recurrence in ONE launch per call: it reads and writes the fp32 state once
 (48 heads × 128 × 128 × 4 B = 3 MB, ~25 µs at this box's wall). A rocprof
-trace on gfx1151 measured the miss; this module routes around it.
+trace on gfx1151 measured the miss. Since transformers 5.16 the name is
+`fused_recurrent_gated_delta_rule`, so the import binds fla's kernel
+itself — unprobed, and on every device: a CPU tensor reaches the Triton
+kernel and fails ("0 active drivers"). Either way this module, not the
+import, decides what runs.
 
 HOW. `route(model, device)` rebinds the modeling module's GLOBAL
 `torch_recurrent_gated_delta_rule` — the name both the installed forward and
@@ -31,14 +35,16 @@ drops the TransformersKwargs the forward passes through. Output: bf16
 `[B, T, HV, V]` and a NEW fp32 final state, exactly the torch reference's
 shapes and dtypes; neither implementation writes `initial_state` in place.
 
-WHAT CHANGES, NUMERICALLY. The recurrence's arithmetic order: the torch
-reference L2-normalizes q and k in the input dtype (bf16 on the served
-27B) before casting to fp32, and reduces `S·k` and `S·q` as torch `sum`
-kernels; the fused kernel normalizes and reduces in fp32 registers. Same
-distribution, a different rounding — the greedy transcript of a near-tie
-can flip (AGENTS.md: the invariant is bit-identical WEIGHTS). Serial decode
-and the MTP replay still run the same recurrence: both paths call the one
-function bound here.
+WHAT CHANGES, NUMERICALLY. The recurrence's arithmetic order: transformers
+5.19's torch reference casts q and k to fp32 and L2-normalizes them there,
+then reduces `S·k` and `S·q` as torch `sum` kernels; the fused kernel
+normalizes and reduces in fp32 registers. (Up to 5.15 the reference
+normalized in the input dtype, bf16 on the served 27B, before the cast:
+the probe's bf16 |Δ| at the 27B's shape on gfx1151 was 4.4e-3 then and is
+6.1e-5 on 5.19.) Same distribution, a different rounding — the greedy
+transcript of a near-tie can flip (AGENTS.md: the invariant is
+bit-identical WEIGHTS). Serial decode and the MTP replay still run the same
+recurrence: both paths call the one function bound here.
 
 THE KNOB. `DRINKME_DELTANET_KERNEL=fla|torch`; unset = fla when the device
 is an accelerator and the kernel passes a probe (below), torch otherwise.
@@ -127,10 +133,10 @@ def probe(adapter, reference, mod, device: str) -> tuple[float, float, str]:
     the two differ by reduction order only) and in the model's own dtype
     (bf16 on the served 27B: the specialization the decode loop will
     launch, compiled here rather than on the first request; its |Δ| is
-    reported, not judged — the reference normalizes q/k in bf16, the
-    kernel in fp32, see the module docstring). Returns (max |Δ| fp32,
-    max |Δ| model dtype, model dtype name). Raises on a compile/launch
-    failure or a shape/dtype contract break (the caller catches)."""
+    reported, not judged — the two round differently, see the module
+    docstring). Returns (max |Δ| fp32, max |Δ| model dtype, model dtype
+    name). Raises on a compile/launch failure or a shape/dtype contract
+    break (the caller catches)."""
     import torch
 
     hv, k, v = mod.num_v_heads, mod.head_k_dim, mod.head_v_dim

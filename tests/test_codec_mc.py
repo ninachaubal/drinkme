@@ -8,8 +8,8 @@ written out to, the router's contract with that cap, and the fact that the
 gate itself can still go red.
 
 Why the cap gets its own test at all: radix_ops._gemv_mc holds ONE NAMED
-ACCUMULATOR PER COLUMN (so each reduction is the M=1 kernel's own 1-D
-`tl.sum` — see the kernel's docstring), which means a ninth column would
+ACCUMULATOR PER COLUMN (each reduced on its own — see the kernel's
+docstring), which means a ninth column would
 not be an error, it would be silently missing from the output. `ops.MC_MAX`
 is the number the router, the ops and the kernel all have to agree on, and
 agreement between a constant and eight lines of unrolled triton is exactly
@@ -43,19 +43,21 @@ def test_the_mc_op_refuses_more_columns_than_the_kernel_has():
     assert f'raise ValueError(f"radix gemv_mc: M={{M}} outside 1..{{MC_MAX}}")' in src
 
 
-@pytest.mark.parametrize("src_path,start,end,acc", [
-    (RADIX_OPS_SRC, "def _gemv_mc(", "def _args(", "tl.zeros((B,), tl.float32)"),
+@pytest.mark.parametrize("src_path,start,end", [
+    (RADIX_OPS_SRC, "def _gemv_mc(", "def _gemv_rows("),
 ])
-def test_kernels_are_written_out_to_exactly_mc_max_columns(src_path, start, end, acc):
+def test_kernels_are_written_out_to_exactly_mc_max_columns(src_path, start, end):
     """MC_MAX vs the unrolled source, read as text: the kernel needs one
-    accumulator, one reduce and one store per column, and the guards must
-    cover 1..MC_MAX-1 with nothing above. Text, not import, so the check runs
-    on a box with no triton."""
+    accumulator (_mc_zero), one accumulate (_mc_add), one reduce (_mc_total)
+    and one store per column, and the guards must cover 1..MC_MAX-1 with
+    nothing above. Text, not import, so the check runs on a box with no
+    triton."""
     src = open(src_path).read()
     body = src[src.index(start):src.index(end)]
     for n in range(MC_MAX):
-        assert f"a{n} = {acc}" in body, n
-        assert f"tl.sum(a{n})" in body, n
+        assert f"a{n} = _mc_zero(B, SCALAR)" in body, n
+        assert body.count(f"a{n} = _mc_add(a{n}, value * weight, inb, SCALAR)") == 1, n
+        assert body.count(f"_mc_total(a{n}, SCALAR)") == 1, n
     assert f"a{MC_MAX} " not in body  # no accumulator past the cap
     guards = sorted({int(line.split("MC > ")[1].split(":")[0])
                      for line in body.splitlines() if "if MC > " in line})

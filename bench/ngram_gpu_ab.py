@@ -52,6 +52,13 @@ the mode the engine actually reported per request, not the mode we asked for.
         --model Qwen/Qwen3.8-27B --revision 1d4bf0f2ff60 --stock \\
         --arms off,mtp --prompts chat,code --reps 3 --json /tmp/ngram_ab_27b_bf16.json
 
+THE DRAFT-VOCAB ARMS. An arm `mtp-dv=<K|path>` (a DRINKME_MTP_DRAFT_VOCAB
+value) is the MTP head drafting over that subset (serving/draft_vocab.py),
+installed on the resident head before each of its requests and taken off
+again before every other arm's, so `mtp` and any number of subsets run on
+one build. The engine serves `mtp` for each; the receipt's `draft_vocab`
+says what each arm drafted over.
+
 REPS AND PROMPTS. `--prompts a,b` runs only those prompts (names from PROMPTS
 below; default all four), in the order given. `--reps N` builds the engine
 ONCE and runs every prompt x arm N times, interleaved (rep 1 of every arm,
@@ -86,9 +93,18 @@ import time
 # speculation pass times the same text: one copy.
 from drinkme.spec_pass import PROMPTS
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from agreement import PickTap, fork  # noqa: E402
+
 USAGE = ("usage: ngram_gpu_ab.py [--model REPO] [--revision SHA] [--pack DIR] "
          "[--stock] [--arms a,b] [--prompts a,b] [--reps N] [--tokens N] "
-         "[--ctx N] [--ngram-min N] [--json PATH]")
+         "[--ctx N] [--ngram-min N] [--json PATH]   (arms: off ngram mtp ngram+mtp mtp-dv=<K|PATH>)")
+DV = "mtp-dv="  # the draft-vocab arms' prefix
+
+
+def needs_head(arm: str) -> bool:
+    """The arms that need the MTP head resident."""
+    return arm in ("mtp", "ngram+mtp") or arm.startswith(DV)
 
 
 def parse_args(argv: list[str]) -> dict:
@@ -139,6 +155,10 @@ def parse_args(argv: list[str]) -> dict:
         raise SystemExit(f"unknown prompt(s) {unknown}; choose from {','.join(PROMPTS)}")
     if len(set(cfg["prompts"])) != len(cfg["prompts"]):
         raise SystemExit(f"--prompts names a prompt twice: {','.join(cfg['prompts'])}")
+    bad = [a for a in cfg["arms"] if a not in ("off", "ngram", "mtp", "ngram+mtp")
+           and not (a.startswith(DV) and a[len(DV):].strip())]
+    if bad:
+        raise SystemExit(f"unknown arm(s) {bad}\n{USAGE}")
     return cfg
 
 
@@ -158,12 +178,20 @@ def install_stats_tap(mtp) -> None:
     mtp.Speculator.stats = _stats
 
 
+_DRAFT_PROJ = {}  # each mtp-dv=<spec> arm's projection, built once (main)
+
+
 def set_spec(engine, mode: str) -> None:
     """Point the engine at `mode` for the NEXT request. Both caches go: the
-    speculation plan AND the depth it hangs off (module docstring)."""
-    os.environ["DRINKME_SPEC"] = mode
+    speculation plan AND the depth it hangs off (module docstring). An
+    mtp-dv=<spec> arm is `mtp` with that arm's draft-vocab projection on the
+    head; every other arm takes it off."""
+    os.environ["DRINKME_SPEC"] = "mtp" if mode.startswith(DV) else mode
     engine._spec_plan = None
     engine._mtp_depth = None
+    head = getattr(engine, "mtp_head", None)
+    if head is not None:
+        head.draft_proj = _DRAFT_PROJ.get(mode)
 
 
 def free_gib():
@@ -189,7 +217,9 @@ def run_once(engine, prompt, n_tokens):
 
     _LAST_STATS.clear()
     p = SampleParams(temperature=0.0, max_tokens=n_tokens)
-    r = complete(engine, GenerationRequest([{"role": "user", "content": prompt}], p), on_delta)
+    with PickTap() as tap:
+        r = complete(engine, GenerationRequest([{"role": "user", "content": prompt}], p), on_delta)
+    picks, margins = tap.take()
     wall = time.monotonic() - t0
     ttft = (t_first - t0) if t_first else wall
     dec = ((r.completion_tokens - 1) / (wall - ttft)
@@ -198,7 +228,7 @@ def run_once(engine, prompt, n_tokens):
     return {"text": r.text, "finish": r.finish_reason, "tokens": r.completion_tokens,
             "wall_s": round(wall, 2), "ttft_s": round(ttft, 2),
             "decode_toks_per_s": round(dec, 3), "spec": s,
-            "audit": _LAST_STATS.get("audit")}
+            "audit": _LAST_STATS.get("audit"), "picks": picks, "margins": margins}
 
 
 def warm_up(engine, arms: list[str], prompt_name: str, n_tokens: int, has_head: bool,
@@ -210,7 +240,7 @@ def warm_up(engine, arms: list[str], prompt_name: str, n_tokens: int, has_head: 
     out = {"requests_per_arm": 1, "prompt": prompt_name, "n_tokens": n_tokens,
            "timed": False, "decode_toks_per_s": {}}
     for a in arms:
-        if a in ("mtp", "ngram+mtp") and not has_head:
+        if needs_head(a) and not has_head:
             continue
         set_spec(engine, a)
         r = run(engine, PROMPTS[prompt_name], n_tokens)
@@ -220,15 +250,21 @@ def warm_up(engine, arms: list[str], prompt_name: str, n_tokens: int, has_head: 
     return out
 
 
-def identity(t_off: str, t_on: str):
-    """"IDENTICAL", or the FORK record: where the two texts first differ."""
+def identity(t_off: str, t_on: str, off: dict | None = None, on: dict | None = None):
+    """"IDENTICAL", or the FORK record: where the two texts first differ,
+    and, when both runs carry their picks and margins (run_once's PickTap),
+    where the picks part with each run's top-1 minus top-2 margin there
+    (agreement.fork: `near_tie` true when both are at most half a logit)."""
     if t_on == t_off:
         return "IDENTICAL"
     div = next((j for j, (x, y) in enumerate(zip(t_off, t_on)) if x != y),
                min(len(t_off), len(t_on)))
-    return {"verdict": "FORK", "first_divergence_char": div,
-            "off_context": t_off[max(0, div - 60):div + 40],
-            "on_context": t_on[max(0, div - 60):div + 40]}
+    rec = {"verdict": "FORK", "first_divergence_char": div,
+           "off_context": t_off[max(0, div - 60):div + 40],
+           "on_context": t_on[max(0, div - 60):div + 40]}
+    if off and on and off.get("picks") is not None and on.get("picks") is not None:
+        rec["picks"] = fork(off["picks"], on["picks"], off.get("margins"), on.get("margins"))
+    return rec
 
 
 def median(xs: list[float]) -> float:
@@ -279,11 +315,29 @@ def main(argv=None):
     has_head = engine.mtp_head is not None
     print(f"[ngram-ab] MTP head resident: {has_head}; free VRAM "
           f"{before} -> {free_gib()} GiB", flush=True)
+    dv = {}
+    for a in arms:
+        if not (a.startswith(DV) and has_head):
+            continue
+        from drinkme.serving import draft_vocab
+
+        conf = engine.model.config
+        text = conf.get_text_config() if hasattr(conf, "get_text_config") else conf
+        picked = draft_vocab.ids_from_spec(a[len(DV):], conf, int(text.vocab_size),
+                                           lambda key, msg: print(f"[ngram-ab] {msg}", flush=True))
+        if picked is None:
+            raise SystemExit(f"arm {a!r} names no subset")
+        proj, note = draft_vocab.make_projection(engine.mtp_head.lm_head, picked[0])
+        if proj is None:
+            raise SystemExit(f"arm {a!r}: {note}")
+        _DRAFT_PROJ[a] = proj
+        dv[a] = {"k": int(picked[0].numel()), "source": picked[1], "note": note}
+        print(f"[ngram-ab] {a} drafts over {note}; {picked[1]}", flush=True)
     report = {"model": cfg["model"], "revision": cfg["revision"], "pack": cfg["pack"],
               "arm": engine.arm, "meta": engine.meta, "arms": arms,
               "head_resident": has_head, "n_tokens": cfg["n_tokens"], "ctx": cfg["ctx"],
               "ngram_min": cfg["ngram_min"], "prompt_names": cfg["prompts"], "reps": reps,
-              "prompts": {}}
+              "draft_vocab": dv, "prompts": {}}
     fails, notes = [], []
     report["warmup"] = warm_up(engine, arms, cfg["prompts"][0], cfg["n_tokens"], has_head)
     for name in cfg["prompts"]:
@@ -291,7 +345,7 @@ def main(argv=None):
         runs: dict[str, list[dict]] = {}
         for rep in range(reps):
             for a in arms:
-                if a in ("mtp", "ngram+mtp") and not has_head:
+                if needs_head(a) and not has_head:
                     if rep == 0:
                         notes.append(f"{name}: arm {a} skipped — no MTP head resident")
                     continue
@@ -307,20 +361,26 @@ def main(argv=None):
                 if a == "off" and got not in (None, "off"):
                     fails.append(f"{name} rep {rep + 1}: the `off` arm reported mode {got!r} — "
                                  "the toggle did not take (stale plan cache?)")
-                if a != "off" and got != a:
-                    fails.append(f"{name} rep {rep + 1}: asked for {a!r}, engine served {got!r}")
+                want = "mtp" if a.startswith(DV) else a
+                if a != "off" and got != want:
+                    fails.append(f"{name} rep {rep + 1}: asked for {want!r}, engine served {got!r}")
         # identity per rep, against the same rep's off run
         offs = runs.get("off")
         for a, rs in runs.items():
             if offs is None or a == "off":
                 continue
             for r, o in zip(rs, offs):
-                r["identity"] = identity(o["text"], r["text"])
+                r["identity"] = identity(o["text"], r["text"], o, r)
                 if r["identity"] != "IDENTICAL":
+                    pk = r["identity"].get("picks") or {}
+                    where = (f"token {pk['at']}, margins {pk['margins']}, near-tie {pk['near_tie']}"
+                             if pk.get("at") is not None else "no pick part recorded")
                     notes.append(f"{name}/{a} rep {r['rep']}: FORK at char "
-                                 f"{r['identity']['first_divergence_char']} — near-tie "
-                                 "class, judge against the twin noise floor")
+                                 f"{r['identity']['first_divergence_char']} ({where})")
         entry = {a: summarize_cell(rs) for a, rs in runs.items()}
+        # the generated texts, per arm and rep, beside the cells (which keep
+        # the single-run receipt's fields): what a reader judges agreement on
+        report.setdefault("texts", {})[name] = {a: [r["text"] for r in rs] for a, rs in runs.items()}
         base = entry.get("off")
         for a, e in entry.items():
             if base is None or a == "off":

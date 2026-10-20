@@ -49,6 +49,13 @@ that reading about the ENGINE, the harness holds nothing on the device
 while the model sleeps: the Tap is unwrapped before level 2 and the captured
 logits rows live on the host.
 
+MTP is pinned OFF (DRINKME_SPEC=off), as in prefix_slots_verify.py. With a
+head loaded the prefill's last span and every verify window forward through
+the inner text model (mtp.forward_with_hidden), never the CausalLM wrapper
+the Tap wraps, so the run would see no prefill row and refuse. The head's
+weights never reach the prefill row, so the logits claim loses nothing;
+bench/mtp_gpu_acceptance.py is the head's instrument.
+
 Writes verification/sleep_wake_<model>_<host>_<date>.json.
 Run: uv run --no-sync python bench/sleep_wake_verify.py [--pack DIR]
      (--no-sync is not optional here — see AGENTS.md)
@@ -211,6 +218,7 @@ def main():
         sys.exit(f"[sleep] no such pack: {pack}")
 
     os.environ["DRINKME_SLOT_DIR"] = args.slot_dir
+    os.environ["DRINKME_SPEC"] = "off"  # see the module docstring
     if args.pin:
         os.environ["DRINKME_SLEEP_PIN"] = "1"
 
@@ -228,6 +236,9 @@ def main():
     if str(eng.device) == "cpu" and not os.environ.get("VERIFY_ALLOW_CPU"):
         # a CPU verify already produced a day of mislabeled numbers once
         sys.exit("[sleep] REFUSING to measure on CPU (VERIFY_ALLOW_CPU=1 to override)")
+    if eng.mtp_head is not None:
+        sys.exit("[sleep] MTP head loaded despite DRINKME_SPEC=off — the tap "
+                 "would miss the prefill row; refusing to report a pass")
     snaps.append(_snapshot("loaded"))
 
     tap = Tap(eng.model)
@@ -330,6 +341,7 @@ def main():
         "ctx": args.ctx,
         "prompt_tokens": res.prompt_tokens,
         "pinned": bool(args.pin),
+        "spec": os.environ["DRINKME_SPEC"],  # "off", pinned: see the module docstring
         "load_s": load_s,
         "sleep1_s": sleep1_s,
         "wake1_s": wake1_s,

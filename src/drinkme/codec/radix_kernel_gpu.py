@@ -146,9 +146,9 @@ def _decode_sip_lean(data, offsets, palette, block, n, M: tl.constexpr, E: tl.co
     radix_twin_bitpin.py the GEMV against its order-matched twin,
     bench/radix_lean_gate.py compares the two decoders tensor by tensor on
     a pack, and bench/radix_lean_interp.py runs both under the Triton
-    interpreter on the CPU. radix_ops._decoder selects it on a CUDA build
-    only (it was measured on NVIDIA only) and for whole-block rows only:
-    the GEMV around it is bitwise the scheduled decoder's there, and on a
+    interpreter on the CPU. radix_ops._decoder selects it on CUDA and ROCm
+    builds for whole-block rows only: the GEMV around it is bitwise the
+    scheduled decoder's there (an L4's and gfx1151's gates), and on a
     ragged row it is not (radix_ops._decoder's docstring). On CUDA the sip
     GEMV was ALU-bound under the previous lean decoder: an L4 held its
     72 W cap at about 1.1 GHz and an H100 reached 0.20 of its read
@@ -690,7 +690,19 @@ def _gemv(out, x, bias, data, offsets, palette, schedule, scale, C: tl.constexpr
     lane = tl.arange(0, B)
     acc = tl.zeros((B,), tl.float32)
     NB: tl.constexpr = triton.cdiv(C, B)
-    for tile in range(start, tl.minimum(start + TILES, NB)):
+    # A ragged row (C % B != 0) accumulates its whole blocks without the
+    # bounds select and its partial last block apart, with it. The twin's loop
+    # body is small enough to unroll where the decoder's stays rolled, and
+    # unrolled, its whole blocks are provably in bounds, so it contracted
+    # their products into FMAs the rolled loop computed as a multiply, a
+    # select and an add (sm_89, C = 5376 at the whole-row program; gfx1151 at
+    # the whole-row four-warp program): the same source written so both
+    # kernels see the same in-bounds blocks. The products keep the
+    # accumulator's register layout and order, so a bf16-valued activation
+    # (an exact fp32 product) sums as before. A whole-block row's loop is
+    # the one below with FULL = NB, and compiles to the same code.
+    FULL: tl.constexpr = NB if C % B == 0 else C // B
+    for tile in range(start, tl.minimum(start + TILES, FULL)):
         col = tile * B + lane
         if RAW:
             weight = _raw_weight(data, row, col, x, C)
@@ -698,7 +710,20 @@ def _gemv(out, x, bias, data, offsets, palette, schedule, scale, C: tl.constexpr
             weight = _decode_weight(data, offsets, palette, schedule, scale, row * NB + tile,
                                     tl.minimum(C - tile * B, B), row, col, C, M, E, WIDTHS, B, DECODER)
         value = _widen(tl.load(x + batch.to(tl.int64) * C + col, mask=col < C, other=0), DECODER)
-        acc += tl.where(col < C, value * weight, 0)
+        if C % B == 0:
+            acc += tl.where(col < C, value * weight, 0)
+        else:
+            acc += value * weight
+    if C % B != 0:
+        if start + TILES > FULL:  # this program holds the row's partial block
+            col = FULL * B + lane
+            if RAW:
+                weight = _raw_weight(data, row, col, x, C)
+            else:
+                weight = _decode_weight(data, offsets, palette, schedule, scale, row * NB + FULL,
+                                        C - FULL * B, row, col, C, M, E, WIDTHS, B, DECODER)
+            value = _widen(tl.load(x + batch.to(tl.int64) * C + col, mask=col < C, other=0), DECODER)
+            acc += tl.where(col < C, value * weight, 0)
     value = tl.sum(acc)
     if BIAS and SPLITS == 1:
         value += tl.load(bias + row).to(tl.float32)

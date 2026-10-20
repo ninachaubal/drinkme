@@ -29,16 +29,28 @@ So: pick K rows of the projection once, read only those. Off by default.
                                     measures held-out coverage (what fraction
                                     of real argmax picks the subset contains).
 
-ON THE COMPRESSED PATH THE LEVER IS DORMANT: no codec has a row-subset
-kernel — the capability registry (codec/registry.py, ROW_SUBSET rows all
-False) says so, and make_projection turns that into the
-documented fallback: one line, the full-vocabulary head kept. When a radix
-row-subset kernel lands it earns its registry row and a projection class
-here; gathering K rows into a private pack is NOT the way (K/R of the pack
-again in resident memory — ~250 MB at K=32k on the 27B — the fit check paying
-for a speed lever). The raw-`nn.Linear` fallback below DOES gather, because
-there is no row-selecting matmul to hand it to; that path is for tied/stock
-heads and its cost is stated at build time.
+ON THE COMPRESSED PATH the lever reads the packed head in place: a radix
+tensor's block directory addresses every row's blocks, so
+codec/radix_ops.gemv_rows runs the M=1 GEMV over K of the R rows and never
+touches the others (SubsetRadix below; the registry's (radix, 0,
+row_subset, triton) row, gated by bench/radix_subset_bitpin.py). Its K
+logits are the full head's at those rows, bit for bit, so the subset argmax
+is the full argmax restricted to the subset. Gathering K rows into a
+private pack is NOT the way (K/R of the pack again in resident memory —
+~250 MB at K=32k on the 27B — the fit check paying for a speed lever). Every
+other packed head (the raw fallback tensor, the CPU route, Metal) has no
+row-subset kernel, and make_projection turns the registry's no into the
+documented fallback: one line, the full-vocabulary head kept. The
+raw-`nn.Linear` fallback below DOES gather, because there is no
+row-selecting matmul to hand it to; that path is for tied/stock heads and
+its cost is stated at build time.
+
+What a K costs, measured on the 27B (Qwen3.8 vocabulary, 248,320 rows): the
+ids below about 95,700 are its Latin-script and code tokens and the ids above
+them CJK and other scripts, so DRINKME_MTP_DRAFT_VOCAB=96000 drops the other
+scripts and keeps 99.97% of the tokens of English prose and Python
+(this repo's docs, src and tests, tokenized), while 32768 keeps 93%
+(docs/serve-speculation.md has the served acceptance and speed at each).
 """
 
 from __future__ import annotations
@@ -71,7 +83,14 @@ def ids_from_env(config, vocab_size: int, warn) -> tuple[torch.Tensor, str] | No
     Never fatal and never silent: a typo must not take the server down, and it
     must not quietly change decode either — it says so and serves the full
     vocab, which is the default behaviour exactly."""
-    raw = os.environ.get("DRINKME_MTP_DRAFT_VOCAB", "").strip()
+    return ids_from_spec(os.environ.get("DRINKME_MTP_DRAFT_VOCAB", ""), config, vocab_size, warn)
+
+
+def ids_from_spec(raw: str, config, vocab_size: int, warn) -> tuple[torch.Tensor, str] | None:
+    """ids_from_env's parse of one value (<K> or a JSON path), for callers
+    holding the value rather than the environment (bench/ngram_gpu_ab.py's
+    mtp-dv arm)."""
+    raw = (raw or "").strip()
     if not raw:
         return None
     if raw.lstrip("+-").isdigit():
@@ -126,6 +145,33 @@ class SubsetDense:
         return torch.nn.functional.linear(x, self.weight, self.bias)
 
 
+class SubsetRadix:
+    """The restriction for a radix-packed head on the triton kernel family:
+    codec/radix_ops.gemv_rows reads the K rows' blocks of the resident pack
+    in place (no copy) and returns their logits, the full head's at those
+    rows bit for bit. The bias, when the head has one, is gathered in subset
+    order (K values)."""
+
+    def __init__(self, parent, ids: torch.Tensor):
+        dev = _pack_device(parent.p)
+        self.p = parent.p
+        self.ids = ids.to(dev)
+        self.rows = self.ids.to(torch.int32)
+        self.bias = None if parent.bias is None else parent.bias[self.ids].contiguous()
+        self.R = parent.R
+
+    @property
+    def read_ratio(self) -> float:
+        return self.ids.numel() / self.R
+
+    def __call__(self, x):
+        if x.numel() // x.shape[-1] != 1:
+            raise ValueError("SubsetRadix is the DRAFT projection and takes one row")
+        from ..codec import radix_ops
+
+        return radix_ops.gemv_rows(self.p, x.reshape(-1), self.rows, self.bias, x.dtype)
+
+
 def _pack_device(p: dict):
     """Where a runtime pack lives: any tensor in it says (they all share it);
     read that way rather than by a key one codec carries and another does
@@ -137,13 +183,14 @@ def make_projection(lm_head, ids: torch.Tensor):
     """(projection, note) for whatever kind of head this is, or (None, why).
 
     A CompressedLinear is asked of the capability registry FIRST
-    (codec/registry.py): a packed head whose codec has no
-    row-subset kernel for this kernel family — every codec, on every kernel,
-    today — gets (None, why) here, which install_draft_vocab
-    turns into the documented fallback: one line, the full-vocabulary head
-    kept. (Building a projection unconditionally would die on a dict
-    lookup in its constructor, and an explicit DRINKME_MTP_DEPTH=4 would
-    propagate that out of the loader.)"""
+    (codec/registry.py): a radix head on the triton kernel family gets
+    SubsetRadix; a packed head whose tensor kind has no row-subset kernel
+    for its kernel family (the raw fallback anywhere, any head on the CPU
+    route) gets (None, why) here, which install_draft_vocab turns into the
+    documented fallback: one line, the full-vocabulary head kept. (Building
+    a projection unconditionally would die on a dict lookup in its
+    constructor, and an explicit DRINKME_MTP_DEPTH=4 would propagate that
+    out of the loader.)"""
     from ..codec import registry
     from ..codec.swap import CompressedLinear
 
@@ -153,6 +200,10 @@ def make_projection(lm_head, ids: torch.Tensor):
                                   registry.ROW_SUBSET, kernel):
             return None, registry.unsupported_note(
                 lm_head.tensor_codec, lm_head.layout, registry.ROW_SUBSET, kernel)
+        if lm_head.tensor_codec == registry.RADIX and kernel == registry.TRITON:
+            p = SubsetRadix(lm_head, ids)
+            return p, (f"{ids.numel()} of {p.R} rows ({100 * p.read_ratio:.1f}%), read in place "
+                       "from the packed head (radix_ops.gemv_rows, no copy)")
         # a registry row flipped True without a projection class to serve it
         # is a bug in this file, not a served fallback
         raise NotImplementedError(

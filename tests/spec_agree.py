@@ -54,20 +54,32 @@ def top2_margin_ulps(logits: torch.Tensor) -> float:
     return float(gap / ulp)
 
 
-def capture(module):
+def capture(module, decided: bool = False):
     """Patch `module.sample_next` to also record (id, raw logits row) per
     emitted position, keyed by generated-position exactly as `gen_ids`
     reports it. Returns (picks, rows, restore); call `restore()` when done
     (a plain function, not a context manager, so callers that already run
     under their own try/finally — most of these tests do, for other spies —
-    can fold it in without nesting another `with`)."""
+    can fold it in without nesting another `with`).
+
+    `decided=True` records the row the pick is made on instead: the raw row
+    with the request's penalties applied (sampling._penalize, float32). A
+    penalty can bring two tokens within a near-tie that the raw row does
+    not show (its top two may not even be the candidates), so a run with
+    penalties reads its near-ties off this row."""
     picks: dict[int, int] = {}
     rows: dict[int, torch.Tensor] = {}
     real = module.sample_next
 
     def rec(logits, params, generator=None, prev_ids=None, gen_ids=None, **kw):
         pos = len(gen_ids) if gen_ids is not None else len(picks)
-        rows[pos] = logits.detach().clone()
+        if decided:
+            from drinkme.serving.sampling import _penalize
+
+            rows[pos] = _penalize(logits.detach(), params, prev_ids, gen_ids,
+                                  kw.get("state"), None)
+        else:
+            rows[pos] = logits.detach().clone()
         t = real(logits, params, generator, prev_ids=prev_ids, gen_ids=gen_ids, **kw)
         picks[pos] = t
         return t

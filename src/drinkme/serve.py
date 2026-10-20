@@ -266,7 +266,7 @@ def resolve_device(torch) -> str:
 
 
 MLX_RUNTIME_NOTICE = ("[drinkme] runtime mlx: no prefix cache, so every request prefills "
-                      "its whole prompt, and no speculative decoding (docs/metal.md).")
+                      "its whole prompt (docs/metal.md).")
 
 
 def apple_silicon() -> bool:
@@ -359,6 +359,11 @@ def _build_engine_mlx(repo: str, revision: str | None, pack_path: str | None,
     the loader itself (engine_mlx names the SoC); no SDPA announce — that
     probe is torch's. Things the MLX engine v0 does not do are refused here
     by name rather than accepted and ignored."""
+    from .serving import suffix_cache
+
+    if suffix_cache.enabled_from_env(warn=False):
+        raise exitcodes.Usage("drinkme serve: --suffix-cache is not implemented on the "
+                              "MLX engine (v0 has no prefix cache to reuse — docs/metal.md)")
     from .serving import engine_mlx
 
     if prefix_slots is not None and prefix_slots not in (0, 1):
@@ -599,6 +604,7 @@ def run(repo: str, revision: str | None, host: str = "127.0.0.1", port: int = DE
         auto_pack: bool = True, ctx: int | None = None,
         auth: str | None = None, prefix_slots: int | None = None,
         ctx_checkpoints: int | None = None,
+        suffix_cache: bool | None = None,
         advertised_ctx: int | None = None, spec: str | None = None,
         served_names: list[str] | None = None,
         generation_profile_flags: list[str] | None = None,
@@ -639,6 +645,11 @@ def run(repo: str, revision: str | None, host: str = "127.0.0.1", port: int = DE
     applied the way `spec` is, by WRITING DRINKME_CTX_CHECKPOINTS: the
     engine reads it at construction, and a level-2 wake constructs the engine
     again through the same loader, which must read the same count.
+
+    `suffix_cache` is --suffix-cache (serving/suffix_cache.py), off unless
+    asked for: True WRITES DRINKME_SUFFIX_CACHE=1, the way
+    `ctx_checkpoints` is applied, so a level-2 wake's engine reads it again;
+    None (the flag absent) leaves the environment alone.
 
     `spec` is --spec (n-gram speculation), same precedence again — and it is applied by
     WRITING DRINKME_SPEC, because the mode is read in two places deep inside
@@ -693,6 +704,8 @@ def run(repo: str, revision: str | None, host: str = "127.0.0.1", port: int = DE
         os.environ["DRINKME_SPEC"] = spec
     if ctx_checkpoints is not None:
         os.environ["DRINKME_CTX_CHECKPOINTS"] = str(ctx_checkpoints)
+    if suffix_cache:
+        os.environ["DRINKME_SUFFIX_CACHE"] = "1"
     if image_max_pixels is not None:
         os.environ["DRINKME_IMAGE_MAX_PIXELS"] = str(image_max_pixels)
     if tower_cache_gib is not None:

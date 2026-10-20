@@ -42,7 +42,8 @@ DRINKME_NO_AUTO_DEPS=1 HIP_VISIBLE_DEVICES='' CUDA_VISIBLE_DEVICES='' \
 It takes four to five minutes. Read pytest's printed verdict rather than the
 exit status: ROCm builds of torch can exit 0 after a failure. The suite hides
 accelerators, so passing it does not validate GPU kernel dispatch, dtype
-handling, or device placement. [Checks by change type](docs/checks.md) lists
+handling, or device placement; the [GPU lane](docs/testing.md#the-gpu-lane)
+runs it with the accelerator visible. [Checks by change type](docs/checks.md) lists
 the hardware checks each kind of change needs, and
 [versioning](docs/versioning.md) says what a change to the codec, a kernel, a
 metric or the engine string means for packs and published records.

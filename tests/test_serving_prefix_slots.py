@@ -80,15 +80,19 @@ def llama():
 
 @pytest.fixture(scope="module")
 def _torch_chunk_on_cpu():
-    """fla's chunk kernel is triton-only, so the hybrid's PREFILL dies on a
-    CPU tensor unless the pure-torch reference is swapped in — the same swap
-    tests/test_serving_mtp.py makes, and for the same reason."""
+    """fla's chunk and fused recurrent kernels are triton-only, so the
+    hybrid's PREFILL and DECODE die on a CPU tensor unless the pure-torch
+    references are swapped in — the same swap tests/test_serving_mtp.py
+    makes, and for the same reason."""
     from transformers.models.qwen3_5 import modeling_qwen3_5 as mod
 
-    fn = mod.torch_chunk_gated_delta_rule
-    mod.torch_chunk_gated_delta_rule = getattr(fn, "__wrapped__", fn)
+    names = ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule")
+    kernelized = {name: getattr(mod, name) for name in names}
+    for name, fn in kernelized.items():
+        setattr(mod, name, getattr(fn, "__wrapped__", fn))
     yield
-    mod.torch_chunk_gated_delta_rule = fn
+    for name, fn in kernelized.items():
+        setattr(mod, name, fn)
 
 
 @pytest.fixture(scope="module")

@@ -27,22 +27,51 @@ skip. The hardware checks each kind of change needs are in
 The suite takes about four to five minutes. Read pytest's printed verdict, not
 the exit status:
 TheRock's ROCm torch can clobber the exit code to 0 ([known behavior](dev-environment.md#known-behavior)).
-The warnings are Transformers' `device=` deprecation on rotary-embedding
-construction, a TorchScript deprecation, and FLA's "Triton is not supported on
-current platform" — the expected CPU fallback with accelerators hidden.
+The warning is FLA's "Triton is not supported on current platform" — the
+expected CPU fallback with accelerators hidden. A subset of the suite can
+also show a TorchScript deprecation.
 
 Expected skips on a Linux CPU run:
 
 | Where | Reason | Turned on by |
 |---|---|---|
 | `test_codec_bias_rounding.py`, `test_serving_sleep.py`, `test_codec_mc.py`, `test_radix_bounds.py`, `test_codec_registry.py`, `test_bootstrap.py` | Triton kernels, a real device's memory, or the real bootstrap self-test | A visible accelerator. These are not the acceptance gates; the `bench/` scripts are ([developer instruments](../bench/README.md)). `test_codec_mc.py` also wants the real Qwen3-8B pack under `DRINKME_HOME`. |
-| `test_metal_radix.py`, `test_serving_engine_mlx.py`, `test_identity_torch_free.py`, `test_pack_identity.py` | `mlx` is not installed (a Linux machine) | The `metal` lane on Apple silicon; `test_metal_radix.py` also wants `DRINKME_RADIX_MLX_TOY`, and so do the mlx tests in `test_identity_torch_free.py` and `test_pack_identity.py` (the plain toy and the `--identity` toy, `bench/radix_mlx_toy_build.py`). |
+| `test_metal_radix.py`, `test_serving_engine_mlx.py`, `test_mtp_mlx.py`, `test_identity_torch_free.py`, `test_pack_identity.py` | `mlx` is not installed (a Linux machine) | The `metal` lane on Apple silicon; `test_metal_radix.py` also wants `DRINKME_RADIX_MLX_TOY`, and so do the mlx tests in `test_identity_torch_free.py` and `test_pack_identity.py` (the plain toy and the `--identity` toy, `bench/radix_mlx_toy_build.py`). |
 | `test_serving_constrain.py` | `jsonschema` is not installed | `uv pip install jsonschema`. |
 
 An mlx-gated test never needs torch at collection or in-process to reach its
 own `pytest.importorskip("mlx.core")`: it loads a prebuilt toy from
 `DRINKME_RADIX_MLX_TOY` and skips by name, naming the missing variable and the
 builder flag, when torch is absent and the variable is unset.
+
+## The GPU lane
+
+The CPU suite hides the accelerator, so it never sees a test that passes
+only because no device is visible. Device-gated tests skip there, and some
+CPU tests take another path with a device visible: a kernel route chosen
+by the GPU's architecture, a CUDA graph capture that succeeds. The GPU lane
+is the same suite with the accelerator visible:
+
+```sh
+flock /tmp/drinkme-gpu.lock env DRINKME_TEST_LANE=gpu DRINKME_NO_AUTO_DEPS=1 \
+  OMP_NUM_THREADS=8 DRINKME_HOME=$(mktemp -d) \
+  .venv/bin/python -m pytest -q
+```
+
+With `DRINKME_TEST_LANE=gpu` the run refuses to start when torch sees no
+CUDA or ROCm device, for example in a shell that already hides it, and
+`DRINKME_TEST_LANE=cpu` refuses a visible one. Every run names its lane on
+the line above pytest's verdict: `drinkme lane: gpu (Radeon 8060S
+Graphics)`, or `drinkme lane: cpu (torch sees no CUDA or ROCm device;
+...)`. The lane dispatches Triton kernels, so run it on an otherwise idle
+accelerator, never beside a server someone is using; `flock` waits for
+other GPU work that takes the same lock.
+
+A release runs both lanes, and so does a change in the serving loop, kernel
+or image-input rows of [checks by change type](checks.md). On a Strix Halo
+(gfx1151, 2026-10-16) the GPU lane took 11 minutes and skipped 28 tests: the
+26 that need `mlx`, and the two in `test_codec_mc.py` that want a Qwen3-8B
+pack under `DRINKME_HOME`.
 
 ## The same suite on a Mac
 

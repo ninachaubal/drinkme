@@ -297,8 +297,8 @@ def check_table(receipt) -> int:
                 if rs.shape_class(R, C) != cls:
                     raise AssertionError(f"{cls}: the class's shape {R}x{C} is not in that class")
                 l = rs.select(R, C, 1024, widths[fam], override=f"table={box}")
-                want = tuple(cfg[k] for k in ("gemv_tiles", "gemv_warps", "mc_tiles", "mc_warps"))
-                if (l.gemv_tiles, l.gemv_warps, l.mc_tiles, l.mc_warps) != want:
+                want = tuple(cfg[k] for k in ("gemv_tiles", "gemv_warps", "mc_tiles", "mc_warps", "mc_scalar"))
+                if (l.gemv_tiles, l.gemv_warps, l.mc_tiles, l.mc_warps, l.mc_scalar) != want:
                     raise AssertionError(f"{box}/{fam}/{cls}: select() does not return the table's row")
                 if (l.family, l.box_class, l.source) != (fam, box, "table:" + box):
                     raise AssertionError(f"{box}/{fam}/{cls}: select() mislabels the row: {l}")

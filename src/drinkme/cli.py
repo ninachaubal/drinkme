@@ -324,6 +324,16 @@ def main(argv: list[str] | None = None) -> int:
                          "set): a slot is reused up to the prefix a prompt shares "
                          "with it, not only when the prompt extends it; 0 keeps "
                          "the extends-only rule")
+    sv.add_argument("--suffix-cache", action="store_true", default=None,
+                    help="Off by default: when a prompt parts from a "
+                         "prefix slot holding the same conversation (an early tool "
+                         "result truncated, a memory block in the system prompt "
+                         "rewritten), reuse the keys and values of what survives "
+                         "after the edit, moved to their new positions, and prefill "
+                         "only the edit and the new turn. The trade-off: outputs can "
+                         "differ from a full re-prefill (docs/serve.md#suffix-cache-reuse). "
+                         "For agents that edit their context. Or set "
+                         "DRINKME_SUFFIX_CACHE=1")
     sv.add_argument("--spec", default=None, metavar="MODE",
                     choices=["off", "mtp", "ngram", "ngram+mtp", "auto"],
                     help="which speculative proposer to serve with (or set "
@@ -534,7 +544,8 @@ def main(argv: list[str] | None = None) -> int:
         slots = packs.slots_estimate(a.prefix_slots)
         ranked = packs.rank_fits(budget_gib, candidates, ctx, slots,
                                  packs.checkpoints_estimate(a.ctx_checkpoints),
-                                 packs.graph_platform(runtime))
+                                 packs.graph_platform(runtime),
+                                 suffix=packs.suffix_estimate(a.suffix_cache))
         for line in packs.format_summary(budget_gib, source, ranked, local, root, ctx, slots,
                                          runtime=runtime, excluded=excluded):
             print(f"drinkme serve: {line}", file=sys.stderr)
@@ -675,7 +686,7 @@ def main(argv: list[str] | None = None) -> int:
         return serve.run(repo, rev, host=a.host, port=a.port, stock=a.stock,
                          pack_dir=a.pack_dir, auto_pack=not a.no_auto_pack, ctx=a.ctx,
                          auth=a.auth, prefix_slots=a.prefix_slots,
-                         ctx_checkpoints=a.ctx_checkpoints,
+                         ctx_checkpoints=a.ctx_checkpoints, suffix_cache=a.suffix_cache,
                          advertised_ctx=a.advertised_ctx, spec=a.spec,
                          served_names=a.served_model_name, generation_profile_flags=a.profile,
                          sleep_on_idle=a.sleep_on_idle, rope_scaling=a.rope_scaling,

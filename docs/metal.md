@@ -2,8 +2,8 @@
 
 drinkme serves and benches on Apple silicon through MLX. It reads the same
 packs as CUDA and ROCm, and its own Metal kernels decode the BF16 codec.
-The mlx runtime serves dense Qwen3 text models. It is tested on two
-machines, both on MLX 0.32.2:
+The mlx runtime serves dense Qwen3 text models and the Qwen3.5 / Qwen3.8
+text models, with speculative decoding on both. It is tested on two machines, both on MLX 0.32.2:
 
 - an Apple M4 with 24 GB, macOS 15.7.7;
 - a Mac mini with an Apple M6 (12-core GPU) and 32 GB, macOS 27.0.1.
@@ -40,6 +40,36 @@ With the `gulp` profile, the M4 decoded at MLX-LM's speed: 29.02 against 28.6
 tok/s on Qwen3-1.7B, and 12.46 against 12.47 on Qwen3-4B. Its weights were 3%
 smaller than `sip`'s (2.53 and 5.73 GB).
 
+### Speculative decoding
+
+On the M6, Qwen3.5-9B (`sip`, its MTP head served from the pack's `mtp/`
+sub-pack on the compressed arm and raw on stock), greedy, 256 new tokens,
+`enable_thinking` off, the [bench's speculation prompts](bench.md#speculation),
+median of three reps interleaved with plain decode:
+
+| Arm | Prompt | Plain | `--spec mtp`, 2 drafts | Ratio | Drafts accepted |
+|---|---|---:|---:|---:|---:|
+| drinkme | agent | 12.91 | 18.88 | 1.46× | 62% |
+| drinkme | chat | 12.93 | 21.33 | 1.65× | 75% |
+| drinkme | code | 12.97 | 21.40 | 1.65× | 76% |
+| MLX-LM BF16 | agent | 9.19 | 15.00 | 1.63× | 57% |
+| MLX-LM BF16 | chat | 9.27 | 17.37 | 1.87× | 73% |
+| MLX-LM BF16 | code | 9.23 | 18.31 | 1.98× | 81% |
+
+The stock arm ran at `--ctx 4096` to fit beside the desktop's applications.
+Two drafts per cycle is the mlx runtime's default (`engine_mlx.MTP_DEPTH`):
+four drafts, the torch runtime's default, gave 14.9 to 18.2 tok/s on drinkme
+and 14.8 to 20.1 on MLX-LM BF16. Greedy text with speculation on first
+differed from speculation off at a near-tie (top-2 margin 0 to 0.125 logits)
+on the agent and chat prompts on drinkme and on all three on MLX-LM BF16;
+drinkme's code transcript was identical. These numbers are from drinkme
+1.2.0, whose hybrid models run MLX-LM's Metal gated-delta kernel
+([the hybrid family on Metal](#the-hybrid-family-on-metal)).
+
+Qwen3-8B has no MTP head, so the default is n-gram lookup: on drinkme it went
+from 13.54 to 15.08 tok/s on the agent prompt, 13.85 to 16.53 on code, and
+13.47 to 13.29 on chat, with the same token ids as speculation off.
+
 ## Supported scope
 
 The mlx runtime serves dense Qwen3 text models (`model_type` `qwen3`) from
@@ -48,11 +78,20 @@ BF16 packs, `sip` or `gulp` ([pack format](pack-format.md)). Qwen3-1.7B,
 and 32B are the same family and the loader accepts them, but none of them has
 a Mac record. CUDA, ROCm, and Metal use the same on-disk pack format.
 
-Everything else is refused by name before any download or pack: the hybrid
-DeltaNet family (Qwen3.5, Qwen3.8, qwen3_next), every other `model_type`,
-FP8 checkpoints, and unsupported pack versions. The no-model picker lists
-Qwen3.8-27B and Qwen2.5-72B as unavailable on this runtime
-([models](models.md)).
+It also serves the Qwen3.5 / Qwen3.8 text models (`model_type` `qwen3_5`)
+when they are named with `--model`: MLX-LM's own `qwen3_5` text model, its
+GatedDeltaNet layers on MLX-LM's Metal kernel, with every packed Linear read
+by drinkme's kernels. The vision tower is not built, so images are refused as
+on the dense models. Qwen3.5-9B has run end to end on the M6 (the
+[speculation results](#speculative-decoding)); Qwen3.8-27B has not run on a
+Mac. The no-model picker offers this family on the mlx runtime too (since
+2026-10-16), even though the 27B has not been measured on a Mac yet; numbers
+from anyone who runs it are welcome.
+
+Everything else is refused by name before any download or pack: qwen3_next
+and the Qwen3.5 MoE, every other `model_type`, FP8 checkpoints, and
+unsupported pack versions. The no-model picker lists Qwen2.5-72B as
+unavailable on this runtime ([models](models.md)).
 
 The engine defaults to MLX on Darwin/arm64. `--runtime mlx` or
 `DRINKME_RUNTIME=mlx` selects it explicitly. `/v1/models` reports
@@ -72,21 +111,26 @@ split into `reasoning_content` with nothing leaking into `content`
   `cached_tokens` is zero. `--prefix-slots` above 1 and `--ctx-checkpoints`
   are refused. A long conversation pays its whole prefill on every turn: on
   the M6, a 16,266-token prompt to Qwen3-8B took 26 s to its first token.
-- **No speculative decoding.** `--spec` is accepted and has no effect. Bench
-  records from the mlx runtime carry no speculation metrics
-  ([speculation](bench.md#speculation)).
+- **Speculation, with differences from torch.** `--spec` and `DRINKME_SPEC`
+  work as on the torch runtime ([speculative decoding](serve-speculation.md)):
+  `auto` uses the checkpoint's MTP head when the model has one, otherwise
+  n-gram lookup. AUTO drafts two tokens per cycle here, not four. Bench
+  records carry the speculation pass in `raw.spec` but no
+  `<arm>_spec_decode_tok_s_*` metrics ([speculation](bench.md#speculation)).
 - **No sleep/wake.** `/sleep` and `/wake_up` return 501. `--sleep-on-idle`
   prints its boot line, but the server never sleeps.
 - **No rope scaling.** `--rope-scaling` is refused at load; the server stops
   with a `ValueError`.
 - **No image or video input.** Every image part is refused by name
   ([image input](serve.md#image-input) is torch-only).
-- **No multi-column kernel.** M > 1 (prefill) decodes each packed Linear to a
-  BF16 transient and runs it through `mx.matmul`.
+- **Prefill takes the dense arm.** M > 1 (prefill) decodes each packed Linear
+  to a BF16 transient and runs it through `mx.matmul`. Only a speculative
+  verify's 2 to 8 rows use the multi-column kernel, which reads each weight
+  once for every row.
 - **Packing runs on the CPU through torch.** Loading a pack with MLX does not
   use torch.
 
-On the mlx runtime, `drinkme serve` names the first two in its first line.
+On the mlx runtime, `drinkme serve` names the first in its first line.
 
 ## Setup
 
@@ -140,14 +184,24 @@ menu's Qwen3-8B, `~/.cache/drinkme/packs/Qwen--Qwen3-8B@b968826d9c46`. Copy a
 pack there. `serve` also takes `--pack-dir`; `bench` on the mlx runtime does
 not.
 
-**File cache can make the fit check refuse.** The check's host budget is
-`vm_stat`'s free, inactive, speculative and purgeable pages
-(`fit.parse_vm_stat`). After large files have been read, macOS can keep them
-as active file cache, which that sum does not count. On the M6, MLX-LM's
-BF16 Qwen3-8B (18.54 GiB × 1.1 headroom) was refused at 19.0 GiB host
-available while `memory_pressure` reported 90% free memory and 13.8 GiB of
-file-backed pages. `sudo purge` dropped the cache; host available rose to
-26.0 GiB and the load went ahead.
+**File cache counts as available.** macOS keeps a file read more than once,
+a model's own snapshot or pack included, as active file cache until
+something needs the memory. The fit check's host budget (`fit.parse_vm_stat`)
+is `vm_stat`'s free, inactive, speculative and purgeable pages plus that
+cache: the file-backed pages beyond what the inactive and speculative counts
+can hold. drinkme 1.1.2 and earlier left it out and refused loads that fit.
+On the M6, MLX-LM's BF16 Qwen3-8B (18.54 GiB × 1.1 headroom) was refused at
+19.0 GiB host available with 13.8 GiB of file-backed pages, until
+`sudo purge` dropped the cache (26.0 GiB). On an M4, a 4B snapshot read three
+times held the check near 10.9 GiB for 20 minutes; the counters recorded
+then now read 14.62 GiB.
+
+**A Mac nobody is using decodes at about half speed.** With no display or
+user activity, the M6 sat in dark wake between sleeps, woken by network
+traffic, and under `caffeinate -i` Qwen3-8B decoded at 7.95 tok/s. Under
+`caffeinate -s -i` the same run decoded at 14.3 tok/s. `pmset -g log` showed
+"Dark Wake Thermal Emergency" sleeps during the slow runs. Benchmark under
+`caffeinate -s -i`.
 
 **A sleeping Mac pauses the server.** On the M6, which had gone to sleep,
 `caffeinate -i` did not keep the machine awake. macOS woke it for about 25 s
@@ -169,6 +223,42 @@ projections stream through `mx.load`, one tensor evaluated at a time.
 The loader preserves tied weights and refuses parameters left uninitialized.
 It maps Transformers' `rope_parameters` to mlx-lm's rotary config fields.
 The loader rejects unsupported pack versions before reading tensors.
+
+### The hybrid family on Metal
+
+The Qwen3.5 / Qwen3.8 text models run mlx-lm's own `qwen3_5` text model. Its
+GatedDeltaNet layers call mlx-lm's Metal gated-delta kernel only outside
+training mode (`use_kernel=not self.training` in mlx-lm 0.31.3); in training
+mode they run `gated_delta_ops`, a Python loop over the prompt. MLX builds
+every module in training mode, and `mlx_lm.load` calls `model.eval()`.
+drinkme builds its own tree, so `engine_mlx.build_skeleton` calls it, and
+`MLXEngine` calls it again over the tree as served, after the packed modules
+and the MTP head are swapped in. The development builds before drinkme
+1.2.0, the first release to serve this family on the mlx runtime, made
+neither call.
+
+On the M6, Qwen3.5-9B `sip` on the fused path, speculation off, two runs of
+each build in ABBA order (the prefill is `engine._logits` over a fresh
+cache, as `serve` runs it; decode is 64 greedy steps after the 1,024-token
+prefill):
+
+| Build | Prefill, 1,024 tokens | Prefill, 4,096 tokens | MLX peak at 1,024 / 4,096 | Decode |
+|---|---:|---:|---|---:|
+| 1.2.0 (Metal kernel) | 904–912 tok/s | 1,014–1,019 tok/s | 13.60 / 15.10 GiB | 13.40–13.46 tok/s |
+| earlier build (`gated_delta_ops`) | 311 tok/s | 317–319 tok/s | 15.09 / 22.44 GiB | 13.01–13.07 tok/s |
+
+mlx-lm's BF16 model through the stock arm prefilled 1,024 tokens at 319
+tok/s on the earlier build and 1,095 on 1.2.0 (peak 19.47 and 17.65 GiB),
+and 4,096 tokens at 745 tok/s on 1.2.0.
+
+The kernel changes the arithmetic, and the two builds agree up to near-ties.
+Against the earlier build's greedy transcripts of 20 prompts, 1.2.0's
+teacher-forced top-1 agreed at 98.7% (the earlier build against its own
+transcripts, 99.1%), with a mean KL of 0.0006 nats and every disagreement at
+a top-1 minus top-2 margin of 0.125 logits or less. 15 of the 20
+free-running transcripts were identical, and the other five parted where
+the earlier build's margin was 0. `tests/test_mtp_mlx.py` checks on Metal
+that a prefill and a decode step reach the kernel.
 
 When a checkpoint includes bias, every module adds it to the fp32 accumulator
 before rounding once to BF16, matching plain `F.linear` and torch's
@@ -220,8 +310,9 @@ resident weights, one transient tensor, the KV cache and the prefill's
 activations at the full context, and headroom (`suggest.FIT_HEADROOM`).
 The budget is the smaller of Metal's recommended working set and the memory
 macOS would give the process now: `vm_stat`'s free, inactive, speculative
-and purgeable pages, plus what MLX already holds. The working set alone is
-16 GiB on a 24 GB M4 however much of it other applications use. The serve
+and purgeable pages and the active file cache, plus what MLX already holds.
+The working set alone is 16 GiB on a 24 GB M4 however much of it other
+applications use. The serve
 picker without `--model` (`packs.hardware_budget`) takes the same minimum,
 reading `vm_stat` through `fit.host_available_bytes`, and its one-line
 description names the bound: `host available 10.0 GiB, the smaller of mlx
@@ -366,6 +457,7 @@ Then, on the Mac (the metal lane does not install pytest; add it with
 DRINKME_RADIX_MLX_TOY=/path/to/radix_toy uv run --no-sync pytest \
   tests/test_metal_radix.py tests/test_serving_engine_mlx.py \
   tests/test_identity_torch_free.py tests/test_pack_identity.py -v
+uv run --no-sync pytest tests/test_mtp_mlx.py -v
 uv run --no-sync python bench/radix_bitpin_mlx.py --fixture qwen3_8b_fixture.npz
 uv run --no-sync python bench/radix_bitpin_mlx.py --selftest
 uv run --no-sync python bench/mlx_twin_bitpin.py --pack /path/to/pack
@@ -386,6 +478,11 @@ with the model's thinking on, up to 1,500 tokens each.
 - `DRINKME_RADIX_MLX_TOY`: the toy Qwen3 BF16 packs (`model/` + `pack/`, the
   `identity/` fixture and the `bias/` twin) for the four test files'
   end-to-end loads; those tests skip when it is unset.
+- `tests/test_mtp_mlx.py`: the hybrid family's toy with its MTP head, built
+  in-process with the metal lane's torch (`bench/mtp_mlx_toy_build.py`, or a
+  prebuilt one through `DRINKME_MTP_MLX_TOY`). On Metal it also checks that
+  the GatedDeltaNet layers run mlx-lm's kernel
+  ([the hybrid family on Metal](#the-hybrid-family-on-metal)).
 
 Do not loosen tolerances to make a new device pass. For a failure, record the
 tensor, seed, MLX version, and device, then compare fused and reference paths
@@ -403,7 +500,8 @@ On the M6, with MLX 0.32.2:
 - `bench/mlx_twin_bitpin.py` found every radix tensor bitwise the CPU oracle:
   253 of 253 in the Qwen3-8B pack (7,568,097,280 weights) and 196 of 196 in
   the Qwen3-1.7B pack. `--selftest` reported FAIL.
-- The four Metal test files above: 86 passed, none skipped.
+- The four Metal test files above: 132 passed, none skipped, at drinkme
+  1.2.0; `tests/test_mtp_mlx.py`: 22 passed, none skipped.
 - `bench/radix_metal_timing.py`: on the 8B's layer-0 projections and its
   output head's first 4,096 rows, the fused GEMV read 154 to 170 GB/s,
   against 159.5 GB/s for a plain 1 GiB read reduction. Its projected
@@ -411,6 +509,9 @@ On the M6, with MLX 0.32.2:
   over the BF16 weights; the bench measured 13.82 and 10.10.
 - `bench/serve_dialect_smoke.py` against Qwen3-8B: all six probes held.
   Three 256-token completions over HTTP took 18.11 to 18.18 s each.
+- Qwen3.5-9B (`sip`), at drinkme 1.2.0: `bench/mlx_twin_bitpin.py` found all
+  311 radix tensors of the pack bitwise the CPU oracle, and
+  `bench/serve_dialect_smoke.py` held on all six probes with MTP on.
 
 On the M4 with 24 GB, MLX 0.32.2: the BF16 codec's gate passed (all 65,536
 BF16 patterns through every compression profile, eight real Qwen3-8B tensors
@@ -434,5 +535,5 @@ difference smaller than the drift band is unresolved.
 
 - Qwen3-0.6B, 14B and 32B on a Mac.
 - The Metal cost of re-allocating after `mx.clear_cache()`.
-- Speculative decoding, prefix reuse, sleep/wake, rope scaling, image input
-  and a multi-column kernel do not exist on the mlx runtime.
+- Prefix reuse, sleep/wake, rope scaling and image input do not exist on
+  the mlx runtime ([limitations](#limitations)).

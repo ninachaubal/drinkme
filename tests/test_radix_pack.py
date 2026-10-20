@@ -426,12 +426,13 @@ def test_registry_rows_exist_and_cpu_dense_is_earned_here():
     assert registry.supported(registry.RAW, 0, registry.GEMV, registry.TRITON) is False
     # the row this file's gate earns; the TRITON rows are bench/radix_*_bitpin.py's
     assert registry.supported(registry.RADIX, 0, registry.DENSE, registry.CPU) is True
-    assert registry.supported(registry.RADIX, 0, registry.ROW_SUBSET, registry.TRITON) is False
-    # the Metal rows: earned by bench/radix_bitpin_mlx.py on an M4;
-    # no multi-column kernel there, M > 1 is the dense arm
+    assert registry.supported(registry.RADIX, 0, registry.ROW_SUBSET, registry.TRITON) is True
+    assert registry.supported(registry.RADIX, 0, registry.ROW_SUBSET, registry.CPU) is False
+    # the Metal rows: earned by bench/radix_bitpin_mlx.py; the multi-column
+    # row is the speculative verify's (prefill is the dense arm)
     assert registry.supported(registry.RADIX, 0, registry.GEMV, registry.METAL) is True
     assert registry.supported(registry.RADIX, 0, registry.DENSE, registry.METAL) is True
-    assert registry.supported(registry.RADIX, 0, registry.MC, registry.METAL) is False
+    assert registry.supported(registry.RADIX, 0, registry.MC, registry.METAL) is True
     assert "radix" in registry.describe(registry.RADIX, 0)
 
 

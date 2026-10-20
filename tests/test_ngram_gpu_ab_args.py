@@ -175,3 +175,30 @@ def test_the_warm_up_is_one_untimed_request_per_arm_before_any_rep(ab):
     assert seen == [("off", True, 8), ("ngram", True, 8)]
     assert w == {"requests_per_arm": 1, "prompt": "chat", "n_tokens": 8, "timed": False,
                  "decode_toks_per_s": {"off": 17.6, "ngram": 17.6}}
+
+
+def test_draft_vocab_arms_carry_their_subset(ab):
+    cfg = ab.parse_args(["--arms", "off,mtp,mtp-dv=96000,mtp-dv=~/sub.json"])
+    assert cfg["arms"] == ["off", "mtp", "mtp-dv=96000", "mtp-dv=~/sub.json"]
+    assert [ab.needs_head(a) for a in cfg["arms"]] == [False, True, True, True]
+    for bad in ("mtp-dv=", "mtpdv", "fast"):
+        with pytest.raises(SystemExit, match="unknown arm"):
+            ab.parse_args(["--arms", f"off,{bad}"])
+
+
+def test_set_spec_puts_each_arms_projection_on_the_head_and_takes_it_off(ab, monkeypatch):
+    class Head:
+        draft_proj = "stale"
+
+    class Engine:
+        mtp_head = Head()
+        _spec_plan = _mtp_depth = "cached"
+
+    monkeypatch.setattr(ab, "_DRAFT_PROJ", {"mtp-dv=96000": "P96", "mtp-dv=32768": "P32"})
+    monkeypatch.setenv("DRINKME_SPEC", "auto")  # restored to the suite's own value afterwards
+    e = Engine()
+    for arm, spec, proj in (("mtp-dv=96000", "mtp", "P96"), ("mtp", "mtp", None),
+                            ("mtp-dv=32768", "mtp", "P32"), ("off", "off", None)):
+        ab.set_spec(e, arm)
+        assert os.environ["DRINKME_SPEC"] == spec and e.mtp_head.draft_proj == proj, arm
+        assert e._spec_plan is None and e._mtp_depth is None

@@ -49,23 +49,25 @@ def _menu_model_type(repo: str) -> str | None:
 # ------------------------------------------------------- the no-model pick --
 
 
-@pytest.mark.parametrize("gib, expect", [(44.0, "Qwen/Qwen3-14B"), (48.0, "Qwen/Qwen3-14B"),
+@pytest.mark.parametrize("gib, expect", [(44.0, "Qwen/Qwen3.8-27B"), (48.0, "Qwen/Qwen3.8-27B"),
                                          (120.0, "Qwen/Qwen3-32B")])
 def test_a_mac_is_offered_a_model_its_runtime_serves(monkeypatch, capsys, gib, expect):
     """Three Mac budgets on
-    the mlx runtime — the pick is a family MLX serves, never the 27B or
-    the 72B, and the excluded rows are named in the summary."""
+    the mlx runtime — the pick is a family MLX serves and offers. The hybrid
+    27B IS offered since 2026-10-16 (Nina: "48gb mac offering the 27B is
+    correct even if we have not tested this"); the 72B never is, and the
+    excluded rows are named in the summary."""
     _mac(monkeypatch, gib)
     seen = _capture_run(monkeypatch)
     assert cli.main(["serve", "--runtime", "mlx"]) == 0
-    assert seen["repo"] == expect  # never 'Qwen/Qwen3.8-27B' at 44/48 or 'Qwen/Qwen2.5-72B-Instruct' at 120
+    assert seen["repo"] == expect  # never 'Qwen/Qwen2.5-72B-Instruct' at 120
     from drinkme import runtimes
 
     assert runtimes.supported("mlx", _menu_model_type(seen["repo"]))
     assert seen["kw"]["runtime"] == "mlx"
     err = capsys.readouterr().err
     assert "runtime: mlx" in err
-    assert "not offered on the mlx runtime: Qwen3.8-27B — model_type 'qwen3_5' is a hybrid" in err
+    assert "not offered on the mlx runtime: Qwen3.8-27B" not in err
     assert "not offered on the mlx runtime: Qwen2.5-72B — model_type 'qwen2' is not one the mlx runtime serves" in err
 
 
@@ -76,7 +78,7 @@ def test_the_platform_default_runtime_is_resolved_before_the_pick(monkeypatch):
     seen = _capture_run(monkeypatch)
     monkeypatch.setenv("DRINKME_RUNTIME", "mlx")
     assert cli.main(["serve"]) == 0
-    assert seen["repo"] == "Qwen/Qwen3-14B"
+    assert seen["repo"] == "Qwen/Qwen3.8-27B"  # the hybrid family is offered on mlx since 2026-10-16
 
 
 def test_the_torch_runtime_still_picks_the_showcase(monkeypatch):
@@ -90,8 +92,8 @@ def test_when_nothing_the_runtime_serves_fits_the_refusal_names_it(monkeypatch, 
     _mac(monkeypatch, 48.0)
     monkeypatch.setattr(serve, "run", lambda *a, **k: pytest.fail("must not serve"))
     monkeypatch.setattr(packs, "build_candidates", lambda local, gemma_ok=False: [
-        packs.Candidate("Qwen3.8-27B", "Qwen/Qwen3.8-27B", None, 38.0, False, None,
-                        True, None, None, model_type="qwen3_5")])
+        packs.Candidate("Qwen3-Next-80B-A3B", "Qwen/Qwen3-Next-80B-A3B-Instruct", None, 38.0, False, None,
+                        True, None, None, model_type="qwen3_next")])  # refused on mlx (qwen3_5 is offered since 10-16)
     assert cli.main(["serve", "--runtime", "mlx"]) == 2
     err = capsys.readouterr().err
     assert "no candidate the mlx runtime serves (1 excluded above)" in err
@@ -104,24 +106,28 @@ def test_filter_for_runtime_is_the_one_predicate():
     cands = [packs.Candidate("a", "x/a", None, 1.0, False, None, True, None, None, model_type="qwen3"),
              packs.Candidate("b", "x/b", None, 1.0, False, None, True, None, None, model_type="qwen3_5"),
              packs.Candidate("c", "x/c", None, 1.0, False, None, True, None, None, model_type=None),
-             packs.Candidate("d", "x/d", None, 1.0, False, None, True, None, None, model_type="llama")]
+             packs.Candidate("d", "x/d", None, 1.0, False, None, True, None, None, model_type="llama"),
+             packs.Candidate("e", "x/e", None, 1.0, False, None, True, None, None, model_type="qwen3_next")]
     kept, excluded = packs.filter_for_runtime(cands, "mlx")
-    assert [c.name for c in kept] == ["a"]
-    assert [(c.name, r == runtimes.refusal("mlx", c.model_type)) for c, r in excluded] == \
-        [("b", True), ("c", True), ("d", True)]
+    assert [c.name for c in kept] == ["a", "b"]
+    assert [(c.name, r == runtimes.offer_refusal("mlx", c.model_type)) for c, r in excluded] == \
+        [("c", True), ("d", True), ("e", True)]
+    # the pick's door is the loader's plus the not-offered families (none since 2026-10-16)
+    assert runtimes.refusal("mlx", "qwen3_5") is None
+    assert [c.name for c, r in excluded if r != runtimes.refusal("mlx", c.model_type)] == []
     kept, excluded = packs.filter_for_runtime(cands, "torch")
-    assert len(kept) == 4 and excluded == []
+    assert len(kept) == 5 and excluded == []
 
 
 def test_a_local_pack_carries_its_config_model_type(tmp_path, monkeypatch):
     """A locally packed model off the menu: its family comes from the
     cached config (packs._local_config), so the same filter applies."""
-    monkeypatch.setattr(packs, "_local_config", lambda repo, rev, pdir: {"model_type": "qwen3_5"})
+    monkeypatch.setattr(packs, "_local_config", lambda repo, rev, pdir: {"model_type": "qwen3_next"})
     monkeypatch.setattr(packs, "_mtp_head_gib", lambda pdir: None)
     local = [packs.LocalPack("some/hybrid", None, str(tmp_path), 10 * packs.GIB, True, None,
                              10 * packs.GIB, False)]
     cands = packs.build_candidates(local)
-    assert [c.model_type for c in cands if c.hf_repo == "some/hybrid"] == ["qwen3_5"]
+    assert [c.model_type for c in cands if c.hf_repo == "some/hybrid"] == ["qwen3_next"]  # a family mlx refuses
     kept, excluded = packs.filter_for_runtime(cands, "mlx")
     assert "some/hybrid" in [c.name for c, _ in excluded]
     assert "some/hybrid" not in [c.name for c in kept]
@@ -130,12 +136,16 @@ def test_a_local_pack_carries_its_config_model_type(tmp_path, monkeypatch):
 # ------------------------------------------------- serve --model's door --
 
 
-def test_an_explicit_unsupported_model_is_refused_before_any_download_or_pack(monkeypatch):
+def test_an_explicit_unsupported_model_is_refused_before_any_download_or_pack(monkeypatch, tmp_path):
     monkeypatch.setattr(serve, "ensure_pack", lambda *a, **k: pytest.fail("packed before the door"))
     monkeypatch.setattr(serve, "build_engine", lambda *a, **k: pytest.fail("loaded before the door"))
+    d = tmp_path / "next"  # a local checkpoint dir: the door reads its config, no hub
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps({"model_type": "qwen3_next"}))
     with pytest.raises(SystemExit) as ei:
-        serve.run("Qwen/Qwen3.8-27B", "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0", runtime="mlx")
-    assert str(ei.value).startswith("drinkme serve: Qwen/Qwen3.8-27B: model_type 'qwen3_5' is a hybrid DeltaNet family")
+        serve.run(str(d), None, runtime="mlx")
+    assert "model_type 'qwen3_next' is a hybrid DeltaNet family the mlx runtime does not serve" \
+        in str(ei.value)
     with pytest.raises(SystemExit) as ei:
         serve.run("Qwen/Qwen2.5-72B-Instruct", None, runtime="mlx")
     assert "model_type 'qwen2' is not one the mlx runtime serves" in str(ei.value)
@@ -148,6 +158,8 @@ def test_a_supported_explicit_model_passes_the_door(monkeypatch):
     monkeypatch.setattr(serve, "ensure_pack", lambda *a, **k: (_ for _ in ()).throw(Reached()))
     with pytest.raises(Reached):
         serve.run("Qwen/Qwen3-8B", None, runtime="mlx")
+    with pytest.raises(Reached):  # the hybrid family: served on mlx when named
+        serve.run("Qwen/Qwen3.8-27B", None, runtime="mlx")
     with pytest.raises(Reached):  # torch refuses nothing here; the loader decides
         serve.run("Qwen/Qwen3.8-27B", None, runtime="torch")
 
@@ -157,8 +169,10 @@ def test_refusal_for_repo_reads_a_local_checkpoint_dir_and_falls_toward_the_work
 
     d = tmp_path / "ckpt"
     d.mkdir()
+    (d / "config.json").write_text(json.dumps({"model_type": "qwen3_next", "architectures": ["X"]}))
+    assert runtimes.refusal_for_repo("mlx", str(d), None).startswith(f"{d}: model_type 'qwen3_next'")
     (d / "config.json").write_text(json.dumps({"model_type": "qwen3_5", "architectures": ["X"]}))
-    assert runtimes.refusal_for_repo("mlx", str(d), None).startswith(f"{d}: model_type 'qwen3_5'")
+    assert runtimes.refusal_for_repo("mlx", str(d), None) is None
     (d / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
     assert runtimes.refusal_for_repo("mlx", str(d), None) is None
     assert runtimes.refusal_for_repo("torch", str(d), None) is None
@@ -182,8 +196,11 @@ def test_the_predicate_matches_the_mlx_loaders_tables():
 
     assert runtimes.refusal("torch", None) is None and runtimes.refusal("torch", "anything") is None
     assert runtimes.refusal("mlx", "qwen3") is None
-    assert "hybrid DeltaNet" in runtimes.refusal("mlx", "qwen3_5")
+    assert runtimes.refusal("mlx", "qwen3_5") is None and runtimes.refusal("mlx", "qwen3_5_text") is None
+    assert runtimes.offer_refusal("mlx", "qwen3_5") is None  # offered since 2026-10-16
+    assert runtimes.offer_refusal("torch", "qwen3_5") is None and runtimes.offer_refusal("mlx", "qwen3") is None
     assert "hybrid DeltaNet" in runtimes.refusal("mlx", "qwen3_next")
+    assert "hybrid DeltaNet" in runtimes.refusal("mlx", "qwen3_5_moe")
     assert "not one the mlx runtime serves" in runtimes.refusal("mlx", "qwen2")
     assert "family unknown" in runtimes.refusal("mlx", None)
     with pytest.raises(ValueError):
@@ -192,7 +209,8 @@ def test_the_predicate_matches_the_mlx_loaders_tables():
     assert engine_mlx.SUPPORTED_MODEL_TYPES is runtimes.MLX_SUPPORTED_MODEL_TYPES
     assert engine_mlx.HYBRID_MODEL_TYPES is runtimes.MLX_HYBRID_MODEL_TYPES
     with pytest.raises(ValueError, match="hybrid DeltaNet"):
-        engine_mlx.refuse_unsupported({"model_type": "qwen3_5"})
+        engine_mlx.refuse_unsupported({"model_type": "qwen3_next"})
+    engine_mlx.refuse_unsupported({"model_type": "qwen3_5"})  # served
 
 
 def test_every_menu_row_names_its_family():

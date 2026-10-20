@@ -223,7 +223,14 @@ class GenerationRequest:
                 the dialect outside the generation lock
                 (video.VideoInput.prepare), in template order: videos[k] is
                 the k-th `{"type": "video"}` part. Empty, the default, for
-                a request without video."""
+                a request without video.
+    `conversation`
+                the conversation the client says this request belongs to:
+                OpenAI's `prompt_cache_key` (chat completions, responses),
+                the Anthropic `metadata.user_id`. "" when it sent none. Read
+                only by the suffix cache, to keep one conversation's reused
+                states out of another's (serving/suffix_cache.py, WHOSE
+                SLOT); nothing else about the generation depends on it."""
 
     messages: list[dict]
     sampling: SampleParams
@@ -233,6 +240,14 @@ class GenerationRequest:
     request_id: str = ""
     images: tuple[PreparedImage, ...] = ()
     videos: tuple[PreparedVideo, ...] = ()
+    conversation: str = ""
+
+
+def conversation_key(value) -> str:
+    """A request's conversation key as GenerationRequest.conversation takes
+    it: a non-empty string, else "" (the field was optional and ignored
+    before the suffix cache read it, so a wrong type stays ignored)."""
+    return value if isinstance(value, str) else ""
 
 
 @dataclass

@@ -8,6 +8,7 @@ radix_ops._decoder selects under DRINKME_RADIX_DECODER=lean; a tensor no
 lean decoder reads is skipped.
 
     python bench/radix_lean_gate.py --model Qwen3-8B --pack-dir DIR --json out.json
+    python bench/radix_lean_gate.py --model /path/to/checkpoint --pack-dir DIR --json out.json
 
 Claims, each over every radix tensor of the pack (--limit narrows):
 
@@ -65,7 +66,8 @@ def lean_for(p: dict) -> int | None:
     """The lean decoder radix_ops._decoder runs this tensor at under
     DRINKME_RADIX_DECODER=lean, or None when none reads it."""
     set_decoder("lean")
-    d = ro._decoder(tuple(int(w) for w in p["widths"]), int(p["C"]) % int(p["block_size"]) == 0)
+    C = int(p["C"])
+    d = ro._decoder(tuple(int(w) for w in p["widths"]), C % int(p["block_size"]) == 0, C % ro.LEAN_RAGGED_ALIGN == 0)
     set_decoder("")
     return d if d in LEAN else None
 
@@ -144,8 +146,12 @@ def main() -> None:
     try:
         from drinkme.serving.checkpoint import resolve_source
 
-        m = menu_model(a.model)
-        snap, rev = resolve_source(m.hf_repo, m.revision, a.pack_dir)
+        if os.path.isdir(os.path.expanduser(a.model)):
+            # a local checkpoint directory (the one the pack was cut from), as serve --model takes it
+            snap, rev = resolve_source(os.path.expanduser(a.model), None, a.pack_dir)
+        else:
+            m = menu_model(a.model)
+            snap, rev = resolve_source(m.hf_repo, m.revision, a.pack_dir)
         report["revision"] = rev
         gen = torch.Generator(device="cuda").manual_seed(1234)
         resident: dict = {}

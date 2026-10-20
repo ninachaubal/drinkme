@@ -1,5 +1,6 @@
 """The per-tensor launch schedule of the radix M=1 GEMV and mc kernels:
-which (blocks-per-program, warps) a tensor's gemv and mc run at,
+which (blocks-per-program, warps) a tensor's gemv and mc run at, and which
+accumulator the mc kernel holds (mc_scalar: radix_ops._gemv_mc's SCALAR),
 chosen at load from the BOX CLASS (the AMD gfx target whose rows serve this
 device — gfx1151 or gfx1102 — or cuda), the tensor's PROFILE FAMILY and
 its shape class. Triton-free on purpose —
@@ -64,11 +65,10 @@ box class's table has two rows per class:
                 the narrow class)
   scheduled   three or more tiers (balanced (2,3,8), gulp (2,2,4,8)):
               one block per program at one warp, on both platforms — the
-              gfx1151 sweep's row; two warps on gfx1102 (gulp at the
-              grid there); the family has not been swept on the 8B's
-              shapes on an NVIDIA card (the L40S 27B sweep
-              put gulp's best at trow/w4 with t1/w1 1.1–1.2x behind
-              per class: a candidate row, not a measured 8B one)
+              gfx1151 sweep's row, and on cuda the row a sweep of gulp
+              under its CUDA lean decoder on an L4 and an H100 put first
+              (_SCHEDULED_CUDA); two warps on gfx1102 (gulp at the
+              grid there)
 
 `family(widths)` is the rule; a profile with widths this table has not
 measured falls into one of the two by its tier count.
@@ -86,7 +86,12 @@ one of them:
 tiles = 0 means the whole row in one program (no split-K partials, no
 _finish launch, bias fused in-kernel); tiles = t > 0 means t consecutive
 blocks per program with split-K partials reduced by _finish (the `spike`
-override is tiles=1, warps=2 for every tensor and profile).
+override is tiles=1, warps=2 for every tensor and profile). mc_scalar
+True means the mc kernel sums each block's products into one fp32 scalar
+per column, False that it holds a [block] fp32 vector per column across the
+program's blocks (the M=1 kernel's order): a whole-row mc program at one
+warp spills the vectors from M = 4 on gfx1151 and holds the scalars without
+spilling.
 
 DRINKME_RADIX_SCHEDULE overrides the table for A/B runs:
   spike               tiles=1, warps=2 everywhere — the fixed-schedule
@@ -97,14 +102,14 @@ DRINKME_RADIX_SCHEDULE overrides the table for A/B runs:
   table=gfx1151 | table=gfx1102 | table=cuda
                       another box class's table (the cross-box A/B arm:
                       table=gfx1151 on the RX 7600 XT)
-  tiles=<n|row>,warps=<n>[,mc_tiles=<n|row>,mc_warps=<n>]
+  tiles=<n|row>,warps=<n>[,mc_tiles=<n|row>,mc_warps=<n>,mc_scalar=<0|1>]
                       one explicit config for every tensor (experiments)
   {"head": {...}, "square": {...}, ...}   or   @/path/to/table.json
                       a per-class table (another box's row, e.g. the one
                       bench/modal_nvidia2.py sweeps per NVIDIA card),
                       applied to every profile family: each class names
                       any subset of gemv_tiles / gemv_warps / mc_tiles /
-                      mc_warps (0 or "row" = whole row); what a class
+                      mc_warps / mc_scalar (0 or "row" = whole row); what a class
                       leaves unsaid comes from this box's row for the
                       tensor's family
 """
@@ -116,7 +121,7 @@ import json
 import os
 from dataclasses import dataclass, asdict
 
-SPIKE = dict(gemv_tiles=1, gemv_warps=2, mc_tiles=1, mc_warps=2)
+SPIKE = dict(gemv_tiles=1, gemv_warps=2, mc_tiles=1, mc_warps=2, mc_scalar=False)
 
 CLASSES = ("head", "narrow", "long", "wide", "square")
 FAMILIES = ("sip", "scheduled")
@@ -133,11 +138,24 @@ BOX_CLASSES = ("gfx1151", "gfx1102", "cuda")
 #   gemv: the whole row in one program at ONE warp won every class —
 #         0.936x (square) / 0.903x (narrow) / 0.916x (wide) / 0.950x (long,
 #         tied with t2/w1 within 0.1%) / 0.907x (head) of t1/w2's time.
-#   mc:   one block per program at ONE warp beat t1/w2's two warps at
-#         every M and class (M=2 0.97-0.99x, M=4 0.94x, M=6 0.86-0.91x,
-#         M=8 0.87-0.92x); multi-block mc programs spill their eight
-#         accumulators (t2/w1: 6-13x slower at M >= 4).
-_SIP_GFX1151 = dict(gemv_tiles=0, gemv_warps=1, mc_tiles=1, mc_warps=1)
+#   mc:   under the scheduled decoder one block per program at ONE warp
+#         beat t1/w2's two warps at every M and class (M=2 0.97-0.99x,
+#         M=4 0.94x, M=6 0.86-0.91x, M=8 0.87-0.92x); multi-block mc
+#         programs spill their vector accumulators (t2/w1: 6-13x slower at
+#         M >= 4). Under the lean sip decoder (radix_ops._decoder) the whole
+#         row at one warp with SCALAR accumulators is the pick on the
+#         Qwen3.8-27B sip pack (bench/verify_rows_linear.py --kernel-arms,
+#         every text-decoder radix Linear rotated over its layers): summed
+#         per step, 164.2 / 175.6 ms at M = 2 / 5 against 171.9 / 203.5 for
+#         one block per program with vector accumulators (the previous
+#         row), 188.6 at M = 5 for one block with scalar ones, and 214.8
+#         for the previous row under the scheduled decoder; per class at
+#         M = 5 it is 0.78-0.83x the previous row's time under the scheduled
+#         decoder on head, wide, long and square, 0.96x on narrow. On
+#         Qwen3-8B (bench/parity_rotation.py, layers 0 + 18 + lm_head) it
+#         was the fastest of the three at M = 5 and one block with scalar
+#         accumulators the fastest at M = 2.
+_SIP_GFX1151 = dict(gemv_tiles=0, gemv_warps=1, mc_tiles=0, mc_warps=1, mc_scalar=True)
 # sip on cuda — filled from the rotation sweeps on five Modal cards (the
 # same protocol):
 #   gemv: the whole row at FOUR warps on the A10 (three draws), A10G, L40S,
@@ -145,7 +163,7 @@ _SIP_GFX1151 = dict(gemv_tiles=0, gemv_warps=1, mc_tiles=1, mc_warps=1)
 #         two with four within 1-3%.
 #   mc:   t1/w1 on every card (the H100's picks wander among t1/w2, t1/w4,
 #         t1/w8 within 1-3% of it).
-_SIP_CUDA = dict(gemv_tiles=0, gemv_warps=4, mc_tiles=1, mc_warps=1)
+_SIP_CUDA = dict(gemv_tiles=0, gemv_warps=4, mc_tiles=1, mc_warps=1, mc_scalar=False)
 # scheduled — from the gfx1151 rotation sweep with balanced and with gulp
 # at the grid, same protocol.
 #   gemv: one block per program at ONE warp is balanced's pick on
@@ -154,9 +172,27 @@ _SIP_CUDA = dict(gemv_tiles=0, gemv_warps=4, mc_tiles=1, mc_warps=1)
 #         gulp; the whole-row program at one warp is 1.34x (balanced) and
 #         2.3x (gulp) slower per layer, 2.35x on gulp's lm_head.
 #   mc:   t1/w1 again: balanced 0.95/0.91/0.90/0.87x its t1/w2 at M=2/4/6/8.
-# The same row stands in for cuda (module docstring: not swept on the 8B
-# there).
-_SCHEDULED_ROW = dict(gemv_tiles=1, gemv_warps=1, mc_tiles=1, mc_warps=1)
+_SCHEDULED_ROW = dict(gemv_tiles=1, gemv_warps=1, mc_tiles=1, mc_warps=1, mc_scalar=False)
+# scheduled on cuda — the same row, measured for gulp under
+# _decode_gulp_lean_cuda on an L4 and an H100 (Qwen3-8B; the rotation over
+# layers 0 and 18 + lm_head, tiles {1, 2, 4, row} x warps {1, 2, 4, 8}, the
+# primer, 20 passes x 3 repeats; then the whole decode step in graph mode):
+#   gemv: summed over the set, t1/w1 is the rotation's fastest on both cards
+#         (next t1/w2: 1.063x on the H100, 1.024x on the L4) and the graph
+#         step's fastest of eight configs (19.52 ms on the H100, 69.10 ms
+#         on the L4; t1/w2 1.07x / 1.08x). Per class the rotation put
+#         trow/w1 at 0.48x on the H100's narrow class (no _finish launch),
+#         t1/w2 at 0.92x on its square class and t4/w1 at 0.93x on the
+#         L4's long class, but `drinkme bench` in graph mode, alternating
+#         in one container, ran narrow at trow/w1 at 0.99x the table's
+#         compressed tok/s on the H100 and 1.00x on the L4 (its compressed
+#         arm slid 6% through the run as the card heated against its
+#         72 W cap), and narrow + square at 0.98-0.99x on both: an eager
+#         rotation charges a small tensor's second launch that a CUDA
+#         graph replays nearly free.
+#   mc:   t1/w1 on every class of the L4, and of the H100 but narrow
+#         (the spike, t1/w2).
+_SCHEDULED_CUDA = dict(_SCHEDULED_ROW)
 # gfx1102 (Navi33: the RX 7600 XT / 7600 / 7700S / W7600) — filled from
 # a rotation sweep on an RX 7600 XT 16 GB
 # (the same protocol: primer, 20 passes x 3 repeats, layers 0 + 18 + lm_head,
@@ -181,9 +217,9 @@ _SCHEDULED_ROW = dict(gemv_tiles=1, gemv_warps=1, mc_tiles=1, mc_warps=1)
 #         sip's per class (0.25-0.33 of the wall): the profile is
 #         compute-bound on this part. mc as sip's pick (measured for gulp
 #         at t1/w1 only, as the control).
-_SIP_GFX1102 = {cls: dict(gemv_tiles=1, gemv_warps=1, mc_tiles=1, mc_warps=1) for cls in CLASSES}
-_SIP_GFX1102["narrow"] = dict(gemv_tiles=0, gemv_warps=2, mc_tiles=1, mc_warps=1)
-_SCHEDULED_GFX1102 = dict(gemv_tiles=1, gemv_warps=2, mc_tiles=1, mc_warps=1)
+_SIP_GFX1102 = {cls: dict(gemv_tiles=1, gemv_warps=1, mc_tiles=1, mc_warps=1, mc_scalar=False) for cls in CLASSES}
+_SIP_GFX1102["narrow"] = dict(gemv_tiles=0, gemv_warps=2, mc_tiles=1, mc_warps=1, mc_scalar=False)
+_SCHEDULED_GFX1102 = dict(gemv_tiles=1, gemv_warps=2, mc_tiles=1, mc_warps=1, mc_scalar=False)
 TABLES = {
     "gfx1151": {
         "sip": {cls: dict(_SIP_GFX1151) for cls in CLASSES},
@@ -195,7 +231,7 @@ TABLES = {
     },
     "cuda": {
         "sip": {cls: dict(_SIP_CUDA) for cls in CLASSES},
-        "scheduled": {cls: dict(_SCHEDULED_ROW) for cls in CLASSES},
+        "scheduled": {cls: dict(_SCHEDULED_CUDA) for cls in CLASSES},
     },
 }
 
@@ -337,15 +373,17 @@ class Launch:
     family: str  # "sip" | "scheduled"
     box_class: str  # the box class whose table the row came from (or would have): "gfx1151" | "gfx1102" | "cuda"
     source: str  # "table" | "table:<box class>" | "spike" | "env"
+    mc_scalar: bool = False  # the mc kernel's scalar accumulators (radix_ops._gemv_mc SCALAR)
 
     def as_dict(self) -> dict:
         return asdict(self)
 
     def describe(self) -> str:
-        """`gemv row/w1 mc 1/w1` — the boot-log form."""
+        """`gemv row/w1 mc 1/w1` — the boot-log form; ` scalar` after the mc
+        shape when its accumulators are scalars."""
         g = "row" if self.gemv_tiles == 0 else str(self.gemv_tiles)
         m = "row" if self.mc_tiles == 0 else str(self.mc_tiles)
-        return f"gemv {g}/w{self.gemv_warps} mc {m}/w{self.mc_warps}"
+        return f"gemv {g}/w{self.gemv_warps} mc {m}/w{self.mc_warps}" + (" scalar" if self.mc_scalar else "")
 
 
 def shape_class(R: int, C: int, block_size: int = 1024) -> str:
@@ -369,6 +407,18 @@ def family(widths) -> str:
     return "sip" if len(tuple(widths)) <= 2 else "scheduled"
 
 
+def _flag(value, key: str) -> bool:
+    """mc_scalar's value: 0 / 1 / false / true (a JSON bool too)."""
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true"):
+        return True
+    if text in ("0", "false"):
+        return False
+    raise ValueError(f"radix schedule: {key} is 0 or 1, not {value!r}")
+
+
 def _parse_override(spec: str) -> dict:
     out = {}
     for item in spec.split(","):
@@ -386,6 +436,8 @@ def _parse_override(spec: str) -> dict:
             out["mc_tiles"] = 0 if value == "row" else int(value)
         elif key == "mc_warps":
             out["mc_warps"] = int(value)
+        elif key == "mc_scalar":
+            out["mc_scalar"] = _flag(value, key)
         else:
             raise ValueError(f"DRINKME_RADIX_SCHEDULE: unknown key {key!r} in {spec!r}")
     return out
@@ -449,7 +501,7 @@ def select_twin(R: int, C: int, block_size: int = 1024, widths=(3, 8),
     row = TWIN_TABLES[box][base.shape_class]
     return Launch(gemv_tiles=row["gemv_tiles"], gemv_warps=row["gemv_warps"], mc_tiles=base.mc_tiles,
                   mc_warps=base.mc_warps, shape_class=base.shape_class, family=base.family, box_class=box,
-                  source="twin-table" if spec == "table" else "twin-table:" + box)
+                  source="twin-table" if spec == "table" else "twin-table:" + box, mc_scalar=base.mc_scalar)
 
 
 @functools.lru_cache(maxsize=8)
@@ -473,7 +525,7 @@ def _per_class_table(spec: str) -> dict:
         for key, value in row.items():
             if key not in SPIKE:
                 raise ValueError(f"DRINKME_RADIX_SCHEDULE: unknown key {key!r} for class {cls!r}")
-            cfg[key] = 0 if value == "row" else int(value)
+            cfg[key] = _flag(value, key) if key == "mc_scalar" else (0 if value == "row" else int(value))
         _validate({**SPIKE, **cfg})  # the given keys' values; the rest is filled per family at select()
         out[cls] = cfg
     return out
@@ -486,6 +538,8 @@ def _validate(cfg: dict) -> None:
     for key in ("gemv_warps", "mc_warps"):
         if cfg[key] not in (1, 2, 4, 8):
             raise ValueError(f"radix schedule: {key} must be 1, 2, 4 or 8")
+    if type(cfg.get("mc_scalar", False)) is not bool:
+        raise ValueError("radix schedule: mc_scalar must be a bool")
 
 
 for _table in TABLES.values():

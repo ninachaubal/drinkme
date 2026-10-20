@@ -942,3 +942,63 @@ def test_rebuild_computed_buffers_handles_per_layer_type_rotary_and_embed_scale(
     assert torch.equal(text.rotary_emb.full_attention_inv_freq, torch.full((4,), 6.0))
     assert float(text.embed_tokens.embed_scale) == 4.0
     assert text.embed_tokens.weight.is_meta  # the parameter is the stream-attach's job, untouched here
+
+
+def test_rebuild_computed_buffers_builds_a_rotary_on_the_device_it_is_given():
+    """A rotary whose class takes `device=` is built there, not built on the
+    CPU and moved: gemma-4's text rotary computes its tables on that device,
+    and its full-attention table differs from the CPU's in 18 of 256 entries
+    on gfx1151, so building it elsewhere changes the served logits."""
+    from types import SimpleNamespace
+    from drinkme.serving.engines import _rebuild_computed_buffers
+
+    seen = []
+
+    class Rot(torch.nn.Module):
+        def __init__(self, config, device=None):
+            super().__init__()
+            seen.append(device)
+            self.register_buffer("inv_freq", torch.ones(4, device=device), persistent=False)
+
+    class Text(torch.nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.config = config
+            self.rotary_emb = Rot(config)
+
+    with torch.device("meta"):
+        text = Text(SimpleNamespace())
+    seen.clear()
+    _rebuild_computed_buffers(text, SimpleNamespace(get_text_config=lambda: text.config), "meta")
+    assert seen == ["meta"] and text.rotary_emb.inv_freq.is_meta
+
+
+def test_rebuild_computed_buffers_puts_the_real_rotaries_on_the_device():
+    """The rebuilt rotaries of a real Qwen3.5 (text and vision) land on the
+    engine's device, with the class's own values. transformers 5.19's
+    Qwen3_5TextRotaryEmbedding accepts `device=` and ignores it, so a rebuild
+    that relied on the keyword left the 27B's inv_freq on the CPU under a GPU
+    model (a host-to-device copy every forward). `meta` stands in for the
+    accelerator: the one device a CPU run has that a constructor does not
+    put tensors on by default."""
+    from drinkme.serving.engines import _rebuild_computed_buffers
+    from test_serving_image_prompt import config
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
+
+    cfg = config()
+    with torch.device("meta"):
+        model = Qwen3_5ForConditionalGeneration(cfg)
+
+    def rotaries():
+        return {n: b for n, b in model.named_buffers() if n.endswith("inv_freq")}
+
+    names = sorted(rotaries())
+    assert any("visual" in n for n in names) and any("language_model" in n for n in names)
+    _rebuild_computed_buffers(model, cfg, "meta")
+    assert {n: b.device.type for n, b in rotaries().items()} == dict.fromkeys(names, "meta")
+
+    _rebuild_computed_buffers(model, cfg, "cpu")
+    own = Qwen3_5ForConditionalGeneration(cfg)
+    built = dict(own.named_buffers())
+    for n, b in rotaries().items():
+        assert b.device.type == "cpu" and torch.equal(b, built[n]), n
