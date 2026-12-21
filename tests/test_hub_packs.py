@@ -33,12 +33,15 @@ OTHER = "c" * 40
 
 
 def _not_found(what: str):
-    import httpx
+    """The error the Hub raises for a repo that does not exist. huggingface-
+    hub 2.x builds its errors on httpx2 (huggingface_hub/errors.py), not
+    httpx, which a clean environment no longer has."""
+    import httpx2
 
     from huggingface_hub.errors import RepositoryNotFoundError
 
-    return RepositoryNotFoundError(what, response=httpx.Response(
-        404, request=httpx.Request("GET", "https://huggingface.co/api/models/" + what)))
+    return RepositoryNotFoundError(what, response=httpx2.Response(
+        404, request=httpx2.Request("GET", "https://huggingface.co/api/models/" + what)))
 
 
 class FakeHub:
@@ -213,6 +216,22 @@ def test_no_pack_for_this_commit_is_one_line(hub, tmp_path, capsys):
     out = capsys.readouterr().out
     assert f"no published pack at {HUB}/v1/sip/{OTHER} — packing locally" in out
     assert hub.downloads == []
+
+
+def test_no_pack_repo_is_one_line_naming_it(hub, tmp_path, monkeypatch, capsys):
+    """A pack hub whose repo does not exist: the Hub's RepositoryNotFoundError
+    is "no published pack repo", not a hub that did not answer. hub_packs
+    turns any other exception into the latter, so this also fails if
+    _not_found cannot build the Hub's error (an import the environment
+    lacks would be swallowed there and read as an unanswered hub)."""
+    from huggingface_hub.errors import RepositoryNotFoundError
+
+    assert isinstance(_not_found("x/y"), RepositoryNotFoundError)
+    monkeypatch.setenv("DRINKME_PACK_HUB", "tester/no-such-repo")
+    assert hub_packs.fetch(REPO, AAA, _dest(tmp_path), "sip") is None
+    out = capsys.readouterr().out
+    assert "no published pack repo tester/no-such-repo — packing locally" in out
+    assert "did not answer" not in out and hub.downloads == []
 
 
 def test_a_profile_other_than_the_published_one_is_not_found(hub, tmp_path, capsys):

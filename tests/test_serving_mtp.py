@@ -26,7 +26,7 @@ CPU CAVEAT, load-bearing: gated-DeltaNet PREFILL goes through
 `torch_recurrent_gated_delta_rule`, and transformers' hub decorator binds both
 to fla's triton kernels at import (`chunk_gated_delta_rule`, and since
 transformers 5.16 `fused_recurrent_gated_delta_rule`), which die on a CPU
-tensor. The pure-torch references are still there as `__wrapped__`, and these
+tensor. The pure-torch references are still there (tests/torch_refs.py), and these
 tests swap both in. The engine loaders bind the decode rule themselves
 (serving/deltanet.py: the torch reference on the CPU, fla's fused kernel on an
 accelerator once it passes its probe); these tests build their engines
@@ -43,6 +43,7 @@ import torch
 from drinkme.serving import metrics, mtp
 from drinkme.serving.engine import GenerationRequest, SampleParams, complete
 from drinkme.serving.engines import HFEngine
+from tests.torch_refs import torch_reference
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
@@ -86,13 +87,12 @@ def _torch_chunk_on_cpu():
     of somewhere baffling."""
     from transformers.models.qwen3_5 import modeling_qwen3_5 as mod
 
-    # Two venv-dependent shapes exist for the same substance: the kernels-hub
-    # decorator wraps the torch reference (worktree venv, __wrapped__ present)
-    # or the name IS already the bare reference (main venv, no wrapper).
-    # Assert the INTENT — we run the torch reference — not the wrapping.
+    # The decorator's shapes differ by version and by whether `kernels` is
+    # installed (tests/torch_refs.py). Assert the INTENT — we run the torch
+    # reference — not the wrapping.
     kernelized = {name: getattr(mod, name) for name in DELTA_RULES}
     for name, fn in kernelized.items():
-        ref = getattr(fn, "__wrapped__", fn)
+        ref = torch_reference(fn)
         assert ref.__name__ == name
         assert ref.__module__.endswith("modeling_qwen3_5")
         setattr(mod, name, ref)
@@ -417,6 +417,37 @@ def test_verify_batch_rewind_matches_a_stepwise_run(toy):
             assert torch.equal(a.conv_states[0], b.conv_states[0]), f"conv layer {i}"
             drift = (a.recurrent_states[0] - b.recurrent_states[0]).abs().max().item()
             assert drift < 1e-7, f"recurrent layer {i} drifted {drift:.3e}"
+
+
+def test_a_rejected_verify_leaves_every_layer_counting_the_kept_tokens(toy):
+    """transformers 5.26 takes the text positions from
+    `Cache.get_seq_length()`, which reads layer 0: a DeltaNet layer on this
+    toy, whose count is its `cumulative_length_linear`. A 5-row verify
+    rewound to 2 must leave that count, and every other layer's, at the 10
+    tokens the cache holds, as a cache that only saw them counts; a count
+    left at 13 puts every later token 3 positions late."""
+    from transformers import StaticCache
+
+    model, _, _, cfg = toy
+    prompt = torch.tensor([[5, 7, 11, 13, 17, 19, 23, 29]])
+    rows = torch.tensor([[3, 41, 8, 62, 15]])
+    got = StaticCache(config=cfg, max_cache_len=64)
+    cap = mtp._Capture()
+    with torch.inference_mode():
+        model(prompt, past_key_values=got, use_cache=True, cache_position=torch.arange(8))
+        mtp._ACTIVE = cap
+        try:
+            model(rows, past_key_values=got, use_cache=True, cache_position=torch.arange(8, 13))
+        finally:
+            mtp._ACTIVE = None
+        assert int(got.get_seq_length()) == 13
+        cap.rows = 5
+        mtp._restore_rows(got, cap, keep=2)
+    assert hasattr(got.layers[0], "cumulative_length_linear")  # the layer get_seq_length reads
+    assert int(got.get_seq_length()) == 10
+    for i, layer in enumerate(got.layers):
+        count = getattr(layer, "cumulative_length_linear", None)
+        assert int(layer.cumulative_length if count is None else count) == 10, i
 
 
 # --------------------------------------------------------- THE greedy bar --
@@ -825,11 +856,18 @@ class _depth_env:
         mtp._warned.clear()
 
 
-def test_depth_past_the_fused_window_warns(toy, capsys):
+def test_depth_past_the_fused_window_is_held_to_it(toy, capsys):
+    assert mtp.FUSED_M_MAX - 1 == 7
     with mtp_depth(8):
-        assert mtp.depth_from_env() == 8
+        assert mtp.depth_from_env() == 7
     err = capsys.readouterr().err
-    assert "M=9" in err and "fused window" in err
+    assert "M=9" in err and "fused window" in err and "Using depth 7." in err
+    with mtp_depth(30):
+        assert mtp.depth_from_env() == 7
+    assert "M=31" in capsys.readouterr().err
+    with mtp_depth(7):
+        assert mtp.depth_from_env() == 7
+    assert "Using depth" not in capsys.readouterr().err
 
 
 def test_engine_without_a_head_is_untouched(toy, serial_runs):
@@ -1092,6 +1130,55 @@ def test_acceptance_stats_are_reported(toy):
     assert s["cycles"] > 0 and 0 < s["drafted"] <= 3 * s["cycles"]
     assert 0.0 <= s["acceptance"] <= 1.0
     assert s["accepted"] <= s["drafted"]
+    # per draft position: the counts sum to the totals, every cycle that
+    # drafted position i drafted 0..i-1 too, and a draft is accepted only
+    # after its predecessors were
+    assert len(s["drafted_at"]) == len(s["accepted_at"]) == 3
+    assert sum(s["drafted_at"]) == s["drafted"] and sum(s["accepted_at"]) == s["accepted"]
+    assert s["drafted_at"] == sorted(s["drafted_at"], reverse=True)
+    assert s["accepted_at"] == sorted(s["accepted_at"], reverse=True)
+    assert all(a <= d for a, d in zip(s["accepted_at"], s["drafted_at"]))
+
+
+def test_per_position_acceptance_under_forced_full_acceptance(toy, serial_runs):
+    """An oracle draft (always the serial loop's next tokens): every drafted
+    position is accepted but at the run's tail, so accepted_at follows
+    drafted_at position for position — the counters count what verify
+    decided, per position."""
+    model, tok, head, _ = toy
+    p = PROMPTS[5]
+    oracle = tok(serial_runs[p]["res"].text)["input_ids"]
+    eng = _engine(toy, with_mtp=True)
+
+    def truth(token, k):
+        try:
+            i = oracle.index(token)
+        except ValueError:
+            return [oracle[0]] * k
+        return (oracle[i + 1:i + 1 + k] + [0] * k)[:k]
+
+    spec = None
+    real_finish = mtp.Speculator.finish
+
+    def spy(self, appended):
+        nonlocal spec
+        spec = self
+        return real_finish(self, appended)
+
+    real = _force_draft(head, truth)
+    mtp.Speculator.finish = spy
+    try:
+        with mtp_depth(4):
+            _run(eng, _msgs(p))
+    finally:
+        head.draft = real
+        mtp.Speculator.finish = real_finish
+    s = spec.stats()
+    # every position accepted but where the oracle runs out at the run's
+    # end (its last cycle or two draft past the reference text)
+    assert len(s["drafted_at"]) == 4 and s["drafted_at"][0] >= s["cycles"] - 1
+    assert all(d - a <= 2 for a, d in zip(s["accepted_at"], s["drafted_at"])), s
+    assert s["accepted"] >= 0.8 * s["drafted"], s
 
 
 # ------------------------------------------------- the draft diet, lever 1 --

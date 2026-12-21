@@ -4,7 +4,7 @@
 `drinkme publish` shares that record on your atproto PDS. Publishing is optional;
 benchmarking needs no atproto account or authentication.
 
-Use the [installation instructions](../README.md#run-the-server) first. In an
+Use the [installation instructions](../README.md#quick-start) first. In an
 existing environment:
 
 ```sh
@@ -77,9 +77,9 @@ trees through the same Hugging Face `model.forward`:
 
 | Arm | Implementation | Purpose |
 |---|---|---|
-| Stock | Raw BF16 weights through drinkme's runtime: the same [DeltaNet recurrence kernel](serve-kernels.md#deltanet-recurrence-kernel) and [narrow GEMV](serve-kernels.md#narrow-gemv) as the other arms and the [stock GEMV](serve-kernels.md#stock-gemv) for every other Linear, no codec — not transformers' eager path | Baseline runtime |
+| Stock | Raw BF16 weights through drinkme's runtime: the same [DeltaNet recurrence kernel](serve-kernels.md#deltanet-recurrence-kernel) and [narrow GEMV](serve-kernels.md#narrow-gemv) as the other arms, the [stock GEMV](serve-kernels.md#stock-gemv) for every other Linear and, on an MoE model, the [stock experts](serve-kernels.md#stock-experts) route for its experts, no codec — not transformers' eager path | Baseline runtime |
 | Compressed | `pack_weight_served` and `swap.make_module`, using the packer's format and the serving kernels | Measure the compressed representation |
-| Twin | `RadixTwinLinear`: the uncompressed BF16 weight through the compressed arm's own kernels, with the decode replaced by a load of the raw weight, at the box's twin rows; a raw-fallback tensor is the same `RawLinear` as in the compressed arm | The order-matched control: the same kernels, reading raw BF16 |
+| Twin | `RadixTwinLinear`: the uncompressed BF16 weight through the compressed arm's own kernels, with the decode replaced by a load of the raw weight, at the box's twin rows; a raw-fallback tensor is the same `RawLinear` as in the compressed arm; an MoE model's experts the compressed arm served off records, the same routes over their raw BF16 parameters at the box's expert twin rows | The order-matched control: the same kernels, reading raw BF16 |
 
 The results site plots compressed/stock: the stock arm is closest to what a
 user runs without drinkme's compression. The twin/compressed comparison
@@ -146,6 +146,147 @@ arm's own kernel on gfx1151. For a comparison against another engine, run an
 external engine such as llama.cpp at BF16 on the same model
 (`bench/llamacpp_bench.py`).
 
+<a id="moe-models"></a>
+
+### MoE models
+
+An MoE model's compressed arm is its pack on disk: `drinkme pack` writes its
+experts as [expert records](pack-format.md#expert-records), and bench reads
+them through the serve loader with `--pack-dir`. The in-memory arm packs
+Linears only, so without `--pack-dir` bench refuses an MoE menu row before
+any arm loads, and names the two commands. Each arm's experts:
+
+| Arm | Experts at decode (fewer tokens than the prefill switch) | Experts at prefill |
+|---|---|---|
+| Stock | the box's [stock experts](serve-kernels.md#stock-experts) route: on gfx1151 the twin's row-group GEMV over the module's own BF16 parameters at the expert twin rows; elsewhere transformers' experts forward (`grouped_mm`) | transformers' experts forward over the same parameters |
+| Compressed | `CompressedExperts`: the per-pair row-subset GEMVs over the routed experts' records at one or two tokens, and on gfx1151 for a gated family, and on sm80 for `qwen3_moe`, the [grouped route](serve-kernels.md#moe-experts) from three (a verify's 2–4 rows on a fused module: the union route) | the records decoded to a transient, then transformers' forward |
+| Twin | `make_experts_twin`: the compressed routes over the raw BF16 parameters at the expert twin rows | transformers' forward over the raw parameters |
+
+A Qwen3.5 MoE block's shared expert (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B)
+is slot k+1 of the experts call in every arm where that call is drinkme's:
+the compressed arm's records carry it as their last slot, and the twin and,
+under the stock experts route `gemv`, the stock arm copy its three weights
+into their `[E+1]` raw records once per layer at load. Under the stock
+experts route `transformers` the stock arm keeps transformers' block and its
+shared MLP; the routing record's narrow count leaves that MLP's Linears out,
+so the arms still route alike.
+
+On gfx1151 the stock and twin arms therefore run the same experts call bit for
+bit, as they run the same Linear call. The routing record carries the stock
+experts route as `stock_experts` and the engine string as its `stock-experts`
+segment ([the engine string](#the-engine-string)). Each arm's decode-read bytes count
+k/E of the experts' bytes (k routed of E; for a record, its rows plus its
+palette whole; (k+1)/(E+1) of a record that carries the shared expert) and
+the router's `[E, H]` weight whole.
+
+Parity for an MoE model is judged by
+[`bench/moe_agreement.py`](../bench/moe_agreement.py), not by the near-tie
+rule of the dense gates: two correct BF16 forwards of an MoE can pick
+different experts at a near-tie in the router, and the hidden state then
+moves by more than a few BF16 steps. It teacher-forces 32 fixed prompts on
+stock's greedy continuation, one decode step at a time so the experts run
+their decode route, and compares KL and top-1 agreement with a BF16 noise
+floor measured first (the twin against stock, and transformers' eager
+experts against `grouped_mm`). On Qwen3-30B-A3B-Instruct-2507 the compressed
+arm's logits equal the twin's at the compressed tensors' own launch rows at
+every position, and the gate passes.
+
+On that model on a Strix Halo (gfx1151), three runs of `drinkme bench
+--model Qwen3-30B-A3B-Instruct-2507 --pack-dir <pack>` decoded at 25.0–25.1
+tok/s compressed, 21.8 twin and 21.5–21.7 stock: 1.15× the twin. The step is
+host-bound: of 39.8 ms a token, 17.5 ms remain with every compressed kernel
+stubbed (`bench/host_floor.py --pack-dir`), and a step launches about 4,000
+kernels (`bench/decode_step_profile.py`). llama.cpp's BF16 GGUF of the same
+revision decoded at 27.2 tok/s on its ROCm backend with flash attention
+(`llama-bench`, tg64). Prefill there was 319 tok/s compressed against 440
+stock, 0.72×: a 512-token prompt runs the transient route in every layer.
+
+On Ornith-1.5-35B-A3B (the Qwen3.5 MoE, its shared expert as slot k+1)
+on the same box, two runs decoded at 25.7 and 26.0 tok/s compressed, 22.5
+twin and 22.3–22.5 stock: 1.14–1.15× the twin. llama.cpp's BF16 GGUF of the
+same revision decoded at 26.7 tok/s there (tg64, flash attention), so the
+compressed arm reached 0.97 of it; prefill was 270 tok/s compressed against
+373 stock and 532 llama.cpp. 21.5 ms of its 38.65 ms a token is host time.
+Its parity gate passes: mean KL
+0.906× the twin floor's, top-1 +0.02 pp;
+its floors are about three times the 30B's (mean KL 4.6e-3 against 1.5e-3).
+Qwen3.6-35B-A3B, the same architecture, decoded at 25.8 tok/s compressed
+against 22.6 twin (1.14×) and 26.0 for llama.cpp (0.99 of it), and passes
+its gate at 1.22× the twin floor's mean KL, its worst prompt at 8.2× the
+floor against the 10× bound.
+
+Those figures predate the [fused decode kernels](serve-kernels.md#fused-decode-kernels),
+which take the host's launches out of the step. With them (the default on
+gfx1151, every arm alike) a step launches 689 kernels on Qwen3-30B-A3B and
+712 on the two 35B-A3B models, where it launched 4,008 and 3,471, and the
+same `drinkme bench` decoded at 38.2 tok/s compressed against 31.6 twin and
+31.5 stock (1.21× the twin) on the 30B, 39.9 against 32.7 and 32.7 (1.22×)
+on Ornith and 39.8 against 32.6 and 32.6 (1.22×) on Qwen3.6, where
+llama.cpp's BF16 decoded at 27.3, 26.5 and 26.7 the same day: 1.40, 1.51
+and 1.49 of it. Each fusion passed the
+parity gate on all three. The step
+now waits on the GPU, and the GPU on the weight reads.
+
+On NVIDIA-Nemotron-3.5-Lightning-30B-A3B (`nemotron_h`: Mamba2 mixers,
+non-gated experts, a sigmoid router), with the fusions on, three runs
+decoded at 36.8–37.3 tok/s compressed against 29.7–29.8 twin and 29.2–29.7
+stock: 1.24–1.25× the twin. llama.cpp's BF16 GGUF of the same revision
+decoded at 29.5 tok/s (`llama-bench`, tg64, flash attention), so the
+compressed arm reached 1.27 of it. Prefill (512 tokens) was 475 tok/s
+compressed against 843 stock and 901 llama.cpp, the transient route
+decoding 2.55 GB of records a layer. The [Mamba2
+prefill](serve-kernels.md#mamba2-prefill) route since then took a
+4,096-token prefill's time to first token from 3.55 to 2.75 s compressed and
+from 3.11 to 2.30 s stock; at 512 tokens, 501 and 901 tok/s.
+A step launches 1,292 kernels; with every compressed kernel stubbed it takes
+6.9 of 26.9 ms. Its parity gate passes with and
+without the `mamba` fusion and the router GEMV ([fused decode
+kernels](serve-kernels.md#fused-decode-kernels)); its floors are about 4.5
+times the 30B's (mean KL 6.9e-3 against 1.5e-3), and every arm's logits
+equal the twin's at the compressed tensors' launch rows at every position.
+With the Mamba2 prefill route
+on as well it passes at 1.06× the twin floor's mean KL and −0.06 pp top-1,
+the twin at the served rows still equal to the compressed arm at every
+position.
+
+A model whose BF16 stock arm cannot be resident on the box is judged
+against a full-sequence BF16 reference instead, transformers' forward over
+the whole teacher-forced sequence, which differs from a stepwise one by the
+prefill path (Mamba2's chunked scan against its recurrence, `grouped_mm`
+against the GEMVs) as well as the kernels. `bench/moe_agreement.py calib`
+measures that pair on a model that has both: on Lightning the twin stepwise
+against the full-sequence forward had mean KL 8.17e-3 and the stepwise
+stock reference 7.53e-3, against floor B's 6.93e-3; the compressed arm,
+7.72e-3, was 0.94× the twin's. A diagnostic of that form passes at 2× the
+pair's mean KL with no prompt above 10×.
+
+The two 35B-A3B models' MTP heads are served ([the Qwen3.5
+MoE](serve-speculation.md#the-qwen35-moe)), and a speculative verify runs
+its rows through fused pieces of its own
+([the speculative verify](serve-kernels.md#the-speculative-verify)), so the
+gate runs on that path too: `bench/moe_agreement.py arm --verify-rows M`
+feeds the reference continuation M rows at a time through the verify's
+trunk forward over serve's cache. At 2, 3 and 5 rows it passed on Ornith
+(mean KL 0.98, 0.98 and 1.06× the twin floor's; top-1 −0.16, −0.18 and
++0.06 pp) and on Qwen3.6 (1.16, 1.15 and 1.10×; −0.09, −0.10 and −0.13 pp),
+every prompt within 4.7×.
+
+The [grouped experts route](serve-kernels.md#moe-experts) took the
+compressed arm's experts below the transient switch, and that switch to
+1,280 tokens on Lightning, 2,400 on Qwen3-30B-A3B and 4,864 on the Qwen3.5
+MoE. With it on (`bench/moe_grouped_prefill_ab.py`, the bench prompt) the
+compressed prefill at 512 tokens went from 500 to 820 tok/s on Lightning,
+from 358 to 857 on Qwen3-30B-A3B and from 284 to 983 on Qwen3.6-35B-A3B,
+where llama.cpp's BF16 (`llama-bench` b10770, pp512) ran at 900 and 498;
+in one `drinkme bench` run on Lightning, 826 compressed against 899 stock,
+decode unchanged at
+37.9 tok/s. Its gate passed on all three, the stock step pinning the route
+off (`DRINKME_EXPERTS_GROUPED=0`) so the reference and floors stay as they
+were measured: mean KL 1.10, 1.46 and 1.42× the twin floor's (the fusions on
+for both Qwens), 1.08, 1.57 and 1.18× through 6-, 6- and 5-row verifies,
+and the twin at the served
+rows equal to the compressed arm at every position under the route.
+
 The harness uses its own greedy loop. It does not exercise the server's
 sampler, prefix cache, or HTTP path; only the [speculation pass](#speculation)
 runs the server's engine. For client-visible timing,
@@ -155,8 +296,9 @@ use `drinkme serve` with the [endpoint instruments](../bench/README.md).
 
 ### Speculation
 
-On torch, when the checkpoint has an MTP head (on the menu, Qwen3.8-27B;
-MiMo's config names a head but its checkpoint carries no `mtp.*` tensors),
+On torch, when the checkpoint has an MTP head (on the menu, Qwen3.8-27B,
+Ornith-1.5-35B-A3B and Qwen3.6-35B-A3B; MiMo's config names a head but its
+checkpoint carries no `mtp.*` tensors),
 bench also times decode with speculation on, the way `drinkme serve --spec
 mtp` runs it: the checkpoint's head drafts and the model verifies. The pass
 runs on each measured stock and compressed arm after that arm's plain
@@ -196,21 +338,24 @@ routine `drinkme serve` applies to a loaded model
 ([`serving/kernel_route.py`](../src/drinkme/serving/kernel_route.py)): the
 DeltaNet decode recurrence is bound to FLA's fused kernel when the startup
 probe passes, large ROCm prefill convolutions use FLA after their own probe,
-raw Linears below the codec's row threshold use the Triton GEMV, and the
-raw Linears at or above it make their one-row call through the box's
-stock GEMV, or in the compressed and twin arms through its
+a Mamba2 mixer's prefill on ROCm uses FLA's conv and chunked scan after
+theirs ([Mamba2 prefill](serve-kernels.md#mamba2-prefill)), raw Linears
+below the codec's row threshold use the Triton GEMV, and the raw Linears at
+or above it make their one-row call through the box's stock GEMV, or in the
+compressed and twin arms through its
 [raw GEMV](serve-kernels.md#raw-gemv). `DRINKME_DELTANET_KERNEL`,
-`DRINKME_DELTANET_CONV`, `DRINKME_NARROW_GEMV`, `DRINKME_STOCK_GEMV` and
-`DRINKME_RAW_GEMV` apply to every arm.
+`DRINKME_DELTANET_CONV`, `DRINKME_MAMBA_PREFILL`, `DRINKME_NARROW_GEMV`,
+`DRINKME_STOCK_GEMV` and `DRINKME_RAW_GEMV` apply to every arm.
 The run prints one line per arm, for example `stock arm: deltanet fla,
 narrow 96, conv fla`, and a `routing:` summary beside the ratio; each arm's route is
 recorded as `raw.<arm>_routing` with `deltanet_kernel` (`fla`, `torch`, or
 `none` for a model without DeltaNet layers), `deltanet_conv` (the same three
 values for [prefill convolution](serve-kernels.md#deltanet-prefill-convolution)), `narrow_gemv` (false only under
 `DRINKME_NARROW_GEMV=0`), `narrow_count`, `stock_gemv` (`linear`,
-`mv` or `triton`) and `raw_gemv` (`twin` or `stock`). The two GEMV fields are the box's
+`mv` or `triton`), `raw_gemv` (`twin` or `stock`), `mamba_prefill` (`fla` or `torch`, present only for a model with Mamba2 mixers: the [Mamba2 prefill](serve-kernels.md#mamba2-prefill)) and, for an MoE model only, `moe_router` (`stable`: the [MoE router](serve-kernels.md#moe-router)) and `stock_experts` (`gemv`, or transformers' experts implementation: the [stock experts](serve-kernels.md#stock-experts) route). The two GEMV fields and `stock_experts` are the box's
 modes, the same in every arm: the stock arm holds no codec tensor for the
-raw GEMV to apply to.
+raw GEMV to apply to, and the compressed and twin arms no BF16 experts module
+for the stock experts route.
 
 Arms that route differently produce no record: the run stops with
 `drinkme: refusing to write the record`, naming each arm's route, before the differing arm
@@ -232,8 +377,8 @@ implementation that ran, or `none`, with the version wherever that
 implementation has one:
 
 ```
-drinkme <semver> / torch <version>[+<accel tag>] / deltanet <fla <ver> | torch | none> / conv <fla <ver> | torch | none> / narrow-gemv <triton | torch> / stock-gemv <mv | linear | triton> / raw-gemv <twin | stock> / decode <eager | cudagraph>
-drinkme <semver> / mlx <version>
+drinkme <semver> / torch <version>[+<accel tag>] / deltanet <fla <ver> | torch | none> / conv <fla <ver> | torch | none> / narrow-gemv <triton | torch> / stock-gemv <mv | linear | triton> / raw-gemv <twin | stock> / decode <eager | cudagraph>[ / stock-experts <gemv | grouped_mm | batched_mm | eager>][ / fused <norm | attn | moe | deltanet | mamba>[+...]][ / mamba-prefill <fla <ver> | torch>][ / experts <grouped | pair>][ / qsa <batched | reference>][ / ngram <mapped | device>]
+drinkme <semver> / mlx <version>[ / experts <grouped | long | transient>][ / head radix]
 ```
 
 The runtime version is `torch.__version__` verbatim, accelerator tag included.
@@ -254,20 +399,82 @@ a tied `lm_head` ([raw GEMV](serve-kernels.md#raw-gemv)) — `twin` for the
 twin arm's Triton GEMV, `stock` for the `stock-gemv` call; `decode` is the
 step path the decode figures ran on: `cudagraph` when every arm replayed a
 captured CUDA graph ([CUDA graphs](serve-kernels.md#cuda-graphs)), `eager`
-otherwise. Records written before the decode segment existed have seven
-segments and decoded eager. A run whose arms took different step paths
+otherwise; `stock-experts`, on an MoE model only, is what the stock arm's
+BF16 experts ran ([stock experts](serve-kernels.md#stock-experts)): `gemv`
+for the twin's row-group GEMV at decode, or the transformers experts
+implementation. A dense record has no such segment. `fused`, only when any
+ran, names the [fused decode kernels](serve-kernels.md#fused-decode-kernels)
+every arm ran, joined by `+` in the order `norm`, `attn`, `moe`, `deltanet`,
+`mamba`; a record without it fused nothing. `mamba-prefill`, on a model with
+Mamba2 mixers only, is the mixers' prefill convolution and chunked scan every
+arm ran ([Mamba2 prefill](serve-kernels.md#mamba2-prefill)): FLA's kernels
+with FLA's version, or transformers' torch references. It is independent of
+`deltanet` and `conv`, which stay DeltaNet's. Reading rule: an absent
+`mamba-prefill` segment means the model has no Mamba2 mixers; a Mamba
+model's record from a drinkme release before the segment existed ran the
+torch references; `mamba-prefill none` appears only on records written
+between the Mamba2 prefill route's introduction and the segment becoming
+Mamba-only (`parse_engine` still reads it). `experts`, on an MoE model only
+(after `mamba-prefill` when
+there is one, so Qwen3-30B-A3B's string ends `/ decode eager / stock-experts
+gemv / fused norm+attn+moe / experts grouped`), is
+the route the compressed and twin arms' experts took below the transient
+switch ([MoE experts](serve-kernels.md#moe-experts)): `grouped` for the pairs
+sorted by expert on the device and each expert's rows decoded once per
+chunk of its tokens, `pair` for the per-pair row-subset GEMVs
+(`DRINKME_EXPERTS_GROUPED=0`, and every target but gfx1151 and, for
+`qwen3_moe`, sm80). An MoE record
+without it ran the per-pair GEMVs. Its noun is short because the lexicon caps
+the string at 256 characters and the longest a menu model writes, Lightning's with its mamba-prefill segment, runs to 234 with a two-digit minor.
+`qsa`, on a `qwen4_exp` or `qwen4_moe` model only, is the route of its QSA (sparse
+attention) indexer: `batched` for drinkme's batched indexer
+(`serving/qsa.py`), `reference` for transformers' own indexer
+(`DRINKME_QSA=reference`).
+`ngram`, on a model with a PLE n-gram table only (`qwen4_exp`, `qwen4_moe`)
+and last, is where every arm held that table
+([Qwen4's n-gram table](models.md#qwen4s-n-gram-table)): `mapped` for a table
+read per lookup from the checkpoint file, `device` for a parameter on the
+device. Arms
+that held it differently write no record: a stock arm loaded with
+`--stock-loader from_pretrained` always holds the table on the device, so
+beside the other arms under the Linux default such a run needs
+`DRINKME_NGRAM_TABLE=device`. Reading rule: a string without the segment is a
+model without the table, or a Qwen4 record written by a 1.3.0 development
+build before the segment existed, which held the table on the device unless
+that run set `DRINKME_NGRAM_TABLE=mapped` (the record does not show the
+setting). Qwen4-35B-A3B, not a menu model, writes at most 250 characters with
+the segment and a two-digit minor, and 238 with the routes it took on gfx1151
+(`... / stock-experts gemv / fused moe / experts pair / qsa batched / ngram
+mapped`).
+Records written before
+the decode segment existed have seven segments and decoded eager. A run whose arms took different step paths
 (a capture that failed on one arm only) is written locally, marked
 `raw.unpublishable`, and refused by `drinkme publish`.
 For example, `drinkme 1.0.0 / torch 2.12.0a0+rocm7.13.0a20260411 / deltanet
 fla 0.5.2 / conv fla 0.5.2 / narrow-gemv triton / stock-gemv triton /
 raw-gemv twin` is a hybrid model on fla's kernels under ROCm on gfx1151; `drinkme
 1.0.0 / torch 2.12.0+cu128 / deltanet none / conv none / narrow-gemv triton /
-stock-gemv linear / raw-gemv stock` a dense model under CUDA. The segments are composed
+stock-gemv linear / raw-gemv stock` a dense model under CUDA; `drinkme 1.3.0 / torch
+2.12.0a0+rocm7.13.0a20260411 / deltanet none / conv none / narrow-gemv triton / stock-gemv
+triton / raw-gemv twin / decode eager / stock-experts gemv / fused norm+attn+moe / experts grouped`
+is Qwen3-30B-A3B on gfx1151, and `drinkme 1.3.0 /
+torch 2.12.0a0+rocm7.13.0a20260411 / deltanet none / conv none / narrow-gemv triton / stock-gemv triton /
+raw-gemv twin / decode eager / stock-experts gemv / fused moe+mamba / mamba-prefill fla 0.5.2 / experts grouped` is
+NVIDIA-Nemotron-3.5-Lightning-30B-A3B on gfx1151. The segments are composed
 from `raw.<arm>_routing` by `bench.engine_string`; `bench.parse_engine`
 inverts them, refuses a `deltanet`/`conv` disagreement on whether DeltaNet
 layers exist, and rejects anything outside the grammar. The MLX arms are not
 routed (both routes are torch concepts), so the mlx form names the runtime
-only; `environment.platform` says `metal`. Within a major version, new
+(`environment.platform` says `metal`) and, on an MoE model only, the
+`experts` segment: `grouped`, `long` or `transient`, the route the compressed
+and twin arms' experts took below the transient switch, which the two arms
+must agree on (docs/metal.md, "MoE on Metal"); `long` is the grouped route
+with the long program, chunks of up to 256 pairs on a GPU with neural
+accelerators. Last, `head radix` says the compressed arm's tied embedding
+table was coded at load and its head ran the radix GEMV (docs/metal.md, "The
+coded tied head"); without it the head was the raw table's matmul, as in every
+earlier mlx record. `drinkme 1.3.0 / mlx 0.32.2 / experts long / head radix`
+is Marco-Nano-Instruct on an M6. Within a major version, new
 segments may be appended to the end of either form; existing segments do not
 change meaning.
 
@@ -547,7 +754,9 @@ submitted measurement.
 
 The bandwidth wall is the measured read bandwidth divided by the bytes one
 decode step reads: the model's Linears, packed or raw, and one row of the
-token embedding. It is the decode rate if every token read those bytes once.
+token embedding; on an MoE model also k/E of its experts (the routing-uniform
+expectation of the k experts a token reads of E) and its routers' weights. It
+is the decode rate if every token read those bytes once.
 A vision model's tower and the embedding rows a step does not look up are
 resident, so they count toward memory (`<arm>_weights_gb`), but a text
 decode step never reads them, so they do not count toward the wall. Each arm

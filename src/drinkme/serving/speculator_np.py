@@ -4,11 +4,13 @@ is tested on any machine (tests/test_speculator_np.py, over a numpy toy
 model); the half that runs a model is serving/mtp_mlx.py.
 
 The state machine is serving/mtp.py's Speculator restated for the MLX
-engine (serving/engine_mlx.py), which has no prefix cache, no images, no
-CUDA graphs and no chunked prefill, so the parts of the torch one that
-exist for those are not here: the head's KV always holds entries
-0..W-2 of THIS request, contiguous, and is dropped with the request. What
-is the same, by construction:
+engine (serving/engine_mlx.py), which has no images, no CUDA graphs and no
+chunked prefill, so the parts of the torch one that exist for those are not
+here. Without a prefix slot the head's KV holds entries 0..W-2 of THIS
+request, contiguous, and is dropped with the request; with one, `begin`
+starts the head at the reuse point over the history the slot kept
+(mtp_mlx.HeadKV, which may have holes), and the engine keeps what the
+request leaves for the next one. What is the same, by construction:
 
   * the cycle: draft k tokens (the checkpoint's MTP head, or serving/
     ngram.py's lookup, or the lookup first and the head for the cycles it
@@ -47,7 +49,10 @@ The engine hands this module two objects (serving/mtp_mlx.py's):
   head    entries; reset(); crop(n); run(pieces, rows, first): the head over
           entries first.. (pieces: hidden slices, concatenated along the
           row axis); draft(h, token, first, k) -> rows [token, d_0 ..];
-          draft_sampled(h, token, first, k, propose) -> (rows, q rows).
+          draft_sampled(h, token, first, k, propose) -> (rows, q rows);
+          adopt(history, start): the head's KV starts at entry `start` over
+          a prefix slot's `history` (only asked for with start > 0 or a
+          history: a request with neither calls reset(), as it always did).
 """
 
 from __future__ import annotations
@@ -168,11 +173,12 @@ class _FanOut:
 class Speculator:
     """The accept/commit state machine for ONE generation on the MLX engine.
 
-    Invariants at every cycle boundary (mtp.Speculator's, without a prefix
-    slot): the trunk's cache holds tokens 0..W-1 and the token at W has been
-    emitted but not written; `h_last` is the trunk's hidden state at W-1;
-    the head's KV holds entries 0..W-2 (entry p = (h_p, t_{p+1}) at rope
-    position p, so its count is the next entry's index). The terminal
+    Invariants at every cycle boundary (mtp.Speculator's): the trunk's cache
+    holds tokens 0..W-1 and the token at W has been emitted but not written;
+    `h_last` is the trunk's hidden state at W-1; the head's KV holds entries
+    up to W-2 (entry p = (h_p, t_{p+1}) at rope position p, so its `entries`
+    is the next entry's index) — all of 0..W-2 without a prefix slot, and
+    with one those below the reuse point that the slot's history held. The terminal
     k == 0 cycle leaves entry W-1 unbuilt: the request ends on its token.
     """
 
@@ -227,26 +233,32 @@ class Speculator:
         return self.head is not None
 
     # -- after prefill ------------------------------------------------------
-    def begin(self, ids: list[int], hidden=None) -> None:
+    def begin(self, ids: list[int], hidden=None, start: int = 0, history=None) -> None:
         """The prompt is in the trunk's cache. `hidden` (a head only) is the
-        trunk's hidden state at every prompt position: the head is seeded
-        with entries 0..n-2 (entry p needs t_{p+1}), and h_{n-1} waits for
-        the first draft step, where t_n is the token the trunk just
-        picked."""
+        trunk's hidden state at every prompt position from `start` on — the
+        positions the prefill ran; a prefix slot served the ones below it —
+        and the head is seeded with entries start..n-2 (entry p needs
+        t_{p+1}) over `history`, the head KV the slot kept for its earlier
+        entries (head.adopt); h_{n-1} waits for the first draft step, where
+        t_n is the token the trunk just picked. With start 0 and no history
+        the head starts empty (head.reset), as it always has."""
         n = len(ids)
         self.written = self._n0 = n
-        self.h_last = None if hidden is None else hidden[:, n - 1:n]
+        self.h_last = None if hidden is None else hidden[:, n - 1 - start:n - start]
         self._open = False
         if self.lookup is not None:
             self.lookup.reset(ids)
         if self.head is None:
             return
-        self.head.reset()
+        if start == 0 and history is None:
+            self.head.reset()
+        else:
+            self.head.adopt(history, start)
         if hidden is None:
             raise ValueError("begin: a head drafts from the trunk's hidden states, "
                              "and prefill handed none")
-        if n >= 2:
-            self.head.run([hidden[:, :n - 1]], self.target.rows(ids[1:n]), 0)
+        if n - start >= 2:
+            self.head.run([hidden[:, :n - 1 - start]], self.target.rows(ids[start + 1:n]), start)
 
     @property
     def bailed(self) -> bool:
@@ -427,11 +439,13 @@ class Speculator:
     def finish(self, appended: int) -> int:
         """The request stopped with `appended` of the last cycle's tokens
         delivered: rewind the trunk's cache to exactly those (mtp.Speculator.
-        finish) and return the true written length. The cache dies with the
-        request on this engine, and the rewind is lazy (mlx builds the
-        graph; nothing reads it), so this costs nothing on the way out — it
-        is here so `written` never describes a cache holding more than it
-        claims, which a trip mid-request relies on."""
+        finish) and return the true written length. The rewind is lazy (mlx
+        builds the graph; the next forward reads it), so it costs nothing on
+        the way out; it is here so `written` never describes a cache holding
+        more than it claims, which a trip mid-request relies on, and so a
+        prefix slot keeps a cache whose length is the ids it records (the
+        cache's own offset, engine_mlx's prefix cache) — the head's KV
+        cropped with it."""
         if self._open:
             keep = min(appended, self._rows - 1) + 1
             if keep != self._rows:

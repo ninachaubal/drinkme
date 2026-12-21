@@ -26,10 +26,10 @@ minor or major version, and what they do to packs and published records.
 |---|---|---|---|---|
 | [Codec / pack format](#codec--pack-format) | `codec/radix.py`, `radix_pack.py`, `radix_native.cpp`, `pack.py`, `identity.py`, the module classes in `swap.py` | `test_radix.py`, `test_radix_pack.py`, `test_radix_bounds.py`, `test_pack.py`, `test_pack_*.py`, `test_codec_registry.py`, `test_bits_per_weight.py`, `test_bench_arm_wiring.py`, `test_unsupported_format.py`, `test_stream_compressed_arms.py`, `test_serving_pack_iter.py` | Required | `radix_gemv_bitpin.py`, `radix_mc_bitpin.py`, `radix_schedule_bitpin.py`; `radix_bitpin_mlx.py` on Metal |
 | [Kernel / launch schedule](#kernel--launch-schedule) | `codec/radix_kernel_gpu.py`, `radix_gpu.py`, `radix_ops.py`, `ops.py`, `radix_schedule.py`, `decode.py` (the narrow GEMV) | `test_codec_mc.py`, `test_codec_bias_rounding.py`, `test_radix_twin.py`, `test_radix_bounds.py`, `test_radix_schedule.py`, `test_swap_prefill_dense.py`, `test_hotloop_equivalence.py` (the kernel-dispatching parts skip) | Required | the codec gates, `parity_rotation.py`, `hotloop_gpu_acceptance.py`, `greedy_ab_smoke.sh`, `logits_row_identity.py` |
-| [Serving loop](#serving-loop) | `serving/engines.py`, `kvcache.py`, `slotstore.py`, `ctx_checkpoints.py`, `suffix_cache.py`, `sleep.py`, `mtp.py`, `spec_env.py`, `ngram.py`, `speculative.py`, `sampling.py`, `template.py`, `think.py`, `prefill.py`, `segmented_attention.py`, `suffix_attention.py`, `cudagraph.py`, `deltanet.py`, `deltanet_conv.py`, `kernel_route.py`, `draft_vocab.py` | `test_serving_engines.py`, `test_serving_kvcache.py`, `test_serving_prefix_slots.py`, `test_serving_ctx_checkpoints.py`, `test_serving_suffix_cache.py`, `test_serving_slotstore.py`, `test_serving_sleep.py`, `test_serving_mtp*.py`, `test_serving_ngram.py`, `test_serving_speculative.py`, `test_serving_gemma_spec.py`, `test_spec_agree.py`, `test_serving_sampling*.py`, `test_serving_template.py`, `test_serving_think.py`, `test_hotloop_equivalence.py`, `test_serving_prefill_chunk.py`, `test_serving_prefill_bound.py`, `test_serving_suffix_attention.py`, `test_serving_deltanet*.py`, `test_cudagraph_policy.py` | Cache, speculation and sleep changes | one per feature (below) |
+| [Serving loop](#serving-loop) | `serving/engines.py`, `kvcache.py`, `slotstore.py`, `ctx_checkpoints.py`, `suffix_cache.py`, `sleep.py`, `mtp.py`, `spec_env.py`, `ngram.py`, `speculative.py`, `sampling.py`, `template.py`, `tokenizer_engine.py`, `think.py`, `prefill.py`, `segmented_attention.py`, `suffix_attention.py`, `cudagraph.py`, `deltanet.py`, `deltanet_conv.py`, `mamba_prefill.py`, `kernel_route.py`, `draft_vocab.py` | `test_serving_engines.py`, `test_serving_kvcache.py`, `test_serving_prefix_slots.py`, `test_serving_ctx_checkpoints.py`, `test_serving_suffix_cache.py`, `test_serving_slotstore.py`, `test_serving_sleep.py`, `test_serving_mtp*.py`, `test_serving_ngram.py`, `test_serving_speculative.py`, `test_serving_gemma_spec.py`, `test_spec_agree.py`, `test_serving_sampling*.py`, `test_serving_template.py`, `test_tokenizer_engine.py`, `test_serving_think.py`, `test_hotloop_equivalence.py`, `test_serving_prefill_chunk.py`, `test_serving_prefill_bound.py`, `test_serving_suffix_attention.py`, `test_serving_deltanet*.py`, `test_mamba_prefill.py`, `test_cudagraph_policy.py` | Cache, speculation and sleep changes | one per feature (below) |
 | [Image input](#image-input) | `serving/vision.py`, `video.py`, `image_prompt.py`, `tower_cache.py`, `mrope.py`, the tower tables in `arms.py`, the image paths of `serving/engines.py`, `prefill.py`, `mtp.py` and the dialects | `test_serving_vision.py`, `test_serving_vision_urls.py`, `test_serving_vision_tower.py`, `test_serving_vision_attention.py`, `test_serving_image_prompt.py`, `test_serving_video.py`, `test_serving_video_prompt.py`, `test_serving_media_reuse.py`, `test_serving_tower_cache.py`, `test_serving_mrope.py`, `test_serving_gemma_vision.py`, `test_serving_glimmer_vision.py`, `test_serving_head_logits.py` | Tower, attention, patch-embedding, prefill and cache changes | `vision_dispatch.py`, `vision_attention_check.py`, `vision_selftest.py`, `vision_bitpin.py`, `gemma_vision_gate.py`, `glimmer_vision_gate.py`, `vision_smoke.py` |
 | [HTTP adapter](#http-adapter) | `serving/http.py`, `responses.py`, `messages.py`, `tools.py`, `tool_formats.py`, `constrain.py`, `detok.py`, `control.py`, `capability.py` | `test_serving_http.py`, `test_serving_responses.py`, `test_serving_messages.py`, `test_serving_tools.py`, `test_serving_tool_formats.py`, `test_serving_glimmer_channel.py`, `test_serving_constrain.py`, `test_serving_detok.py`, `test_serving_control.py`, `test_serving_capability.py`, `test_serving_advertised_ctx.py`, `test_serving_overflow_wording.py`, `test_serving_wiring.py` | Not for protocol structure and validation | `serve_dialect_smoke.py` for a dialect change; the real-client smokes |
-| [MLX runtime](#mlx-runtime) | `serving/engine_mlx.py`, `mtp_mlx.py`, `speculator_np.py`, `sampling_np.py`, `arms_mlx.py`, `metal/gemv_radix.py`, `metal/dense_radix.py`, `metal/twin_radix.py` | Linux: `test_radix_mlx_toy_reference.py`, `test_serving_engine_mlx_fit_check.py`, `test_serving_engine_mlx_eval_mode.py`, `test_twin_radix.py`, `test_speculator_np.py`. Mac: `test_serving_engine_mlx.py`, `test_mtp_mlx.py`, `test_metal_radix.py`, the mlx halves of `test_identity_torch_free.py` and `test_pack_identity.py` | Required, on a Mac | `radix_bitpin_mlx.py --fixture`, `radix_metal_timing.py`, `serve_dialect_smoke.py` |
+| [MLX runtime](#mlx-runtime) | `serving/engine_mlx.py`, `mtp_mlx.py`, `speculator_np.py`, `sampling_np.py`, `arms_mlx.py`, `metal/gemv_radix.py`, `metal/dense_radix.py`, `metal/twin_radix.py`, `metal/experts_radix.py`, `metal/route.py` | Linux: `test_metal_route.py`, `test_radix_mlx_toy_reference.py`, `test_serving_engine_mlx_fit_check.py`, `test_serving_engine_mlx_eval_mode.py`, `test_twin_radix.py`, `test_speculator_np.py`. Mac: `test_serving_engine_mlx.py`, `test_mtp_mlx.py`, `test_metal_radix.py`, `test_metal_experts.py`, the mlx halves of `test_identity_torch_free.py` and `test_pack_identity.py` | Required, on a Mac | `radix_bitpin_mlx.py --fixture`, `radix_metal_timing.py`, `serve_dialect_smoke.py`; `moe_experts_bitpin_mlx.py` for the experts kernels |
 | [Benchmarking and publishing](#benchmarking-and-publishing) | `bench.py`, the timing half of `arms.py`, `fit.py`, `detect.py`, `suggest.py`, `probe.py`, `publish/`, `lexicons/` | `test_bench*.py`, `test_fit.py`, `test_detect.py`, `test_suggest.py`, `test_arms_*.py`, `test_publish_*.py`, `test_modal_sweep.py`, `test_bench_script_references.py` | When measured values change | `drinkme bench --dry-run`, a real `drinkme bench`, `publish_e2e.py`, `fit72b_acceptance.sh`, `modal_fresh_box.py` |
 | [Bootstrap, CLI, selection](#bootstrap-cli-selection) | `bootstrap.py`, `bootstrap_selftest.py`, `cli.py`, `packs.py`, `check.py`, `serve.py` input validation, `serving/checkpoint.py` | `test_bootstrap.py`, `test_cli_entry.py`, `test_cli_serve_no_model.py`, `test_packs.py`, `test_check.py`, `test_unsupported_format.py`, `test_serving_checkpoint.py`, `test_serving_wiring.py` | When what gets installed changes | `drinkme bootstrap --dry-run` and `--detect-only` |
 | [Docs](#docs) | `docs/`, `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `bench/README.md` | none | No | links, names and numbers (below) |
@@ -100,6 +100,54 @@ still present.
   greedy tokens on the bench prompt. A narrow GEMV change also runs
   `bench/narrow_linear_numerics.py`, the row identity and float64 error on
   the menu's real narrow weights.
+- A change to an MoE experts route (`codec/swap_experts.py`, the expert
+  twin rows `radix_schedule.EXPERT_TWIN_ROWS`, the stock experts route
+  `swap.STOCK_EXPERTS`, a router in `serving/moe_router.py`, the grouped
+  route's kernels in `codec/radix_ops.py`) runs
+  `test_moe_experts.py` and `test_nemotron_serve.py` in the GPU lane, the
+  twin gate with `--only experts` (which covers the grouped route's GEMV at
+  every expert width and the whole route over each measured model's
+  records), and `bench/moe_agreement.py` on a real
+  MoE pack: the parity gate, teacher-forced KL and top-1 against BF16 noise
+  floors it measures first, not the near-tie rule
+  ([MoE models](bench.md#moe-models)). Read its printed `VERDICT`. A change
+  to the grouped route, or to a family's switch, also runs
+  `bench/moe_grouped_route.py` (one layer, every route, real routes) and
+  `bench/moe_grouped_switch.py` (where it meets the transient route in whole
+  forwards) on that family's pack.
+- A change to an MoE family's pack layout or checkpoint mapping
+  (`codec/experts.py`'s tables, the walker's per-expert fusion in
+  `serving/engines.stream_checkpoint`, a family's `arms._TEXT_WRAP` or
+  `_NON_TEXT_TOWERS` entry) runs `test_moe_pack.py`, `test_moe_qwen3_5.py`
+  and `test_nemotron_pack.py`: each family's toy packed, `drinkme verify`,
+  `verify --upstream` MATCH, and the compressed tree's logits on the CPU
+  bitwise the streamed stock arm's and transformers'. A real checkpoint of
+  the family then gets `drinkme pack` and `verify --upstream`.
+- A change to the fused decode kernels (`serving/fusion.py`,
+  `serving/fusion_kernels.py`, the fused experts kernels in
+  `codec/radix_ops.py`) runs `test_fusion.py` in both lanes,
+  `bench/decode_launches.py` on the packs whose step it changes (launches
+  a step by module, the host floor), `bench/moe_agreement.py arm --name`
+  on each MoE pack against the floors measured before (read its
+  `VERDICT`), and `bench/fused_agreement.py` (the near-tie rule, fusions
+  off against on) on a dense pack. A fusion's default target joins
+  `fusion.DEFAULTS` only once those pass there. The gate's reference and
+  floors are measured with every fusion off (its stock step pins them
+  off), and a fused arm's exactness is `stock --configs twin-served
+  --suffix=-<name>` under the arm's knobs: bitwise the arm at every
+  position. A fusion that binds only on a family no dense model has (the
+  `mamba` fusion, the sigmoid router's GEMV) has no dense pack to check.
+- A change to a speculative verify's fused pieces (the T-row attention, the
+  DeltaNet verify glue, the experts' union route or the grouped route past
+  it:
+  [the speculative verify](serve-kernels.md#the-speculative-verify)) or to an
+  MoE MTP head runs `test_moe_mtp.py` and `test_fusion.py` in both lanes,
+  `bench/mtp_verify_cost.py` (the verify's cost per row, each piece added in
+  turn), `bench/moe_agreement.py arm --verify-rows M` on each MoE pack at the
+  verify widths served (read its `VERDICT`), `bench/ngram_gpu_ab.py` off
+  against mtp on a dense Qwen3.5 pack with `DRINKME_FUSED_VERIFY=0` and
+  without (every fork a near-tie), and, for a head's pack layout,
+  `bench/mtp_head_bitpin.py --gpu` and `drinkme verify --upstream`.
 - A hot-loop change runs `bench/hotloop_gpu_acceptance.py` through
   `hotloop_gpu_ab.sh` (both arms, byte-equal results).
 - Output agreement: `bench/greedy_ab_smoke.sh` (compressed and `--stock`
@@ -115,6 +163,12 @@ still present.
 Cache, speculation, and sleep changes require hardware acceptance. CPU tests
 suffice for sampling, template, and thinking-parser changes when they cover the
 affected token IDs.
+
+- Tokenizer engine (`serving/tokenizer_engine.py`, or a toks, tokenizers or
+  transformers version change): `bench/tokenizer_engine_ids.py` (CPU) on
+  every tokenizer on the machine. Its VERDICT passes when every tokenizer
+  whose ids differ between toks and the Hugging Face tokenizer anywhere is
+  one `auto` keeps on `hf`.
 
 - Prefix cache: `bench/prefix_cache_verify.py` (warm vs cold over the wire,
   one slot, and the cached-token counts turn by turn),
@@ -149,6 +203,14 @@ affected token IDs.
 - A served-speed claim: `bench/serve_drive.py` or `serve_timing_ab.py` against
   a test port with the cache on ([server timing](bench.md#server-timing)).
 - Chunked prefill: `bench/prefill_dispatch.py`, `bench/prefill_chunk_8b.py`.
+- Mamba2 prefill (`serving/mamba_prefill.py`): `test_mamba_prefill.py` in
+  both lanes, `bench/nemotron_mamba.py route` on real layers (the route
+  against the fp64 recurrence beside the torch references: single shot,
+  chunked over the cache, one-token steps after it; and the mixer's time by
+  length), `bench/moe_agreement.py arm --name` on a nemotron_h pack against
+  the floors (its stock step keeps the torch references), and
+  `bench/mamba_prefill_ab.py` per arm for prefill tok/s, TTFT and the
+  per-block split.
 - CUDA graphs (`serving/cudagraph.py`, and any change to what the decode or
   verify step runs on CUDA): `bench/cuda_graph_gate.py` per arm on a CUDA
   card, then `--compare` (graph replay bitwise equal to the eager static
@@ -270,6 +332,10 @@ collection or in-process to reach it.
   must FAIL).
 - Timing through `bench/radix_metal_timing.py`.
 - `bench/serve_dialect_smoke.py` against a Mac test port.
+- For `metal/experts_radix.py`: `bench/moe_experts_bitpin_mlx.py --pack <pack
+  or a slice of it> --layers <L>` over each MoE family's records
+  (`--selftest` must FAIL), and `bench/moe_experts_mlx.py` for its timing
+  against mlx-lm's `SwitchGLU`.
 
 Follow [Metal hardware verification](metal.md#hardware-verification) and record
 the device, MLX version, and `computePath: fused`.

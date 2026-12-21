@@ -2,7 +2,12 @@
 
 THE CLAIM, rooted at the checkpoint rather than at the pack: every tensor in
 `<pack>/mtp` decodes to the EXACT bf16 bytes the checkpoint ships under
-`mtp.<name>.weight`. radix_mc_bitpin.py --pack-dir gates a pack dir against
+`mtp.<name>.weight` — and an MoE head's expert record (the sub-pack's
+meta.json `experts` block: the Qwen3.5 MoE head's) to the bytes of the
+checkpoint tensors its rows were gathered from, in row order (the fused 3D
+tensor, or every per-expert piece; the shared expert's Linears last:
+codec/experts.plan_sources over the checkpoint's own headers, so the
+mapping is re-derived here rather than read back from the pack). radix_mc_bitpin.py --pack-dir gates a pack dir against
 its own oracle (and works on `<pack>/mtp` unchanged — point it there for the
 mc/forward claims on the GPU); this one closes the other half, the one the
 head diet is actually asserting: the head the server drafts with is the head
@@ -62,6 +67,33 @@ def checkpoint_head(repo: str, revision: str | None) -> dict:
     return out
 
 
+def record_truth(repo: str, revision: str | None, records: dict):
+    """({record name -> a function returning the uint16 bytes [slots*R, C]
+    the checkpoint holds for it}, the family's head table), the bytes
+    gathered from the shards one record at a time (codec/pack._gather_record
+    over plan_sources' mapping of the head's checkpoint tensors)."""
+    import json as _json
+
+    import torch
+
+    from drinkme.arms import snapshot_dir
+    from drinkme.codec import experts as ex
+    from drinkme.codec.pack import _gather_record, _shard_headers
+
+    snap = snapshot_dir(repo, revision)
+    with open(os.path.join(snap, "config.json")) as f:
+        cfg = _json.load(f)
+    text = cfg.get("text_config") or cfg
+    heads = {t: v for t, v in _shard_headers(snap).items() if ex.head_name(t) is not None}
+    plan = ex.plan_sources(heads, ex.head_name, records, ex.head_parts(text.get("model_type")))
+
+    def load(name):
+        w = _gather_record(records[name], plan[name], repo)
+        return w.view(torch.int16).numpy().view(np.uint16)
+
+    return {name: (lambda n=name: load(n)) for name in records}, ex.head_parts(text.get("model_type"))
+
+
 def main() -> int:
     argv = sys.argv[1:]
 
@@ -101,9 +133,13 @@ def main() -> int:
 
     t0 = time.perf_counter()
     truth = checkpoint_head(repo, revision)
+    from drinkme.codec.experts import records_of_block
+
+    records = records_of_block(hm.get("experts"), mtp_pack_dir(pack_dir))
+    gathered, parts = record_truth(repo, revision, records) if records else ({}, None)
     failures, n, elements = [], 0, 0
     for name, pack in iter_pack_dir(mtp_pack_dir(pack_dir)):
-        want = truth.get(name)
+        want = gathered[name]() if name in gathered else truth.get(name)
         if want is None:
             failures.append({"tensor": name, "claim": "present",
                              "detail": "no such tensor in the checkpoint"})
@@ -124,11 +160,22 @@ def main() -> int:
         if use_gpu:
             import torch
 
-            from drinkme.codec.swap import make_module
+            from drinkme.codec.swap import make_module, to_device_radix, to_device_raw
 
-            mod = make_module(pack, None, "cuda")
-            W = mod._dense_weight().view(torch.int16).cpu().numpy().view(np.uint16)
-            p = mod.p
+            if name in records:
+                # an expert record: the device decode the prefill route runs
+                # (radix_ops.decode_weight), or the raw fallback's weight
+                from drinkme.codec import radix_ops
+
+                p = (to_device_radix(pack, "cuda") if pack.get("codec") == "radix"
+                     else to_device_raw(pack, "cuda"))
+                dense = radix_ops.decode_weight(p) if pack.get("codec") == "radix" else p["weight"]
+                W = dense.view(torch.int16).cpu().numpy().view(np.uint16)
+                del dense
+            else:
+                mod = make_module(pack, None, "cuda")
+                W = mod._dense_weight().view(torch.int16).cpu().numpy().view(np.uint16)
+                p = mod.p
             if selftest and n == 0:
                 W = W.copy()
                 W[0, 0] ^= 1
@@ -145,7 +192,12 @@ def main() -> int:
         del got
     dt = time.perf_counter() - t0
 
-    missed = sorted(set(truth) - set(hm["tensors"]))
+    from drinkme.codec.experts import source_rows
+
+    # the raw remainder: checkpoint weights neither packed as Linears nor a
+    # source of a record (a per-expert piece, a shared expert's Linear)
+    sourced = {t for t in truth if records and source_rows(f"{t}.weight", records, parts) is not None}
+    missed = sorted(set(truth) - set(hm["tensors"]) - sourced)
     verdict = "FAIL" if failures else "PASS"
     for f in failures:
         print(f"  MISMATCH {f}")

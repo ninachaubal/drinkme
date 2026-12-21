@@ -19,6 +19,7 @@ import re
 import sys
 
 from . import MEASUREMENT, __version__, exitcodes, spec_pass
+from .codec.experts import IN_MEMORY_EXPERTS_REFUSAL, family_parts
 from .codec.identity import is_commit_sha
 from .detect import Hardware, detect, force_ipv4, hardware_gtt_hint
 from .fit import (GB, STOCK_LOADER_STREAM, STOCK_LOADERS, stock_arm_fits,
@@ -283,7 +284,10 @@ def run(publishable_only_detect: bool = False, model_name: str | None = None,
         "metrics": [],
     }
 
-    if s.ratio is None:
+    # no menu point fits: a bare `bench` has nothing to run. `--model` names
+    # its own point, which needs no menu point (a menu whose other rows this
+    # machine cannot size — not cached, the Hub not asked — must not refuse it)
+    if s.ratio is None and not model_name:
         if runtime == "mlx":
             from .arms_mlx import measure_bandwidth
         else:
@@ -428,6 +432,9 @@ def _run_point(hw: Hardware, m, runtime: str, base_result: dict,
     its refusal, or an OOM out of the load, lands as stock.outcome
     failed_load with the message in stock.error and the compressed arm
     still runs."""
+    if runtime != "mlx" and not pack_dir and family_parts(m.model_type) is not None:
+        # an MoE row's compressed arm is its pack on disk (codec/experts.py)
+        raise exitcodes.Usage("drinkme bench: " + IN_MEMORY_EXPERTS_REFUSAL.format(model=m.hf_repo))
     if runtime == "mlx":
         from .arms_mlx import run_arms
     else:
@@ -637,7 +644,9 @@ def _run_point(hw: Hardware, m, runtime: str, base_result: dict,
     # composed from the routing record the arms agreed on (the MLX arms
     # are not routed: their form names the runtime only)
     result["environment"].update(_engine_env(runtime, None if runtime == "mlx" else record_routing(raw),
-                                             None if runtime == "mlx" else record_decode_step(raw)))
+                                             None if runtime == "mlx" else record_decode_step(raw),
+                                             experts=raw.get("experts_prefill") if runtime == "mlx" else None,
+                                             head=raw.get("compressed_head") if runtime == "mlx" else None))
 
     twin_txt = (f"twin {raw['twin_decode_tok_s']}" if raw.get("twin_decode_tok_s") is not None
                 else f"twin {raw['twin_outcome']}")
@@ -681,10 +690,12 @@ def _run_point(hw: Hardware, m, runtime: str, base_result: dict,
                                          for arm, rec in routed if rec is not None))
     evidence = {"roundtrip": "verified by a fresh round trip",
                 "pack": "verified (the pack's hashes matched at load)"}.get(raw.get("verification"), "verified")
+    coded = (" · the tied head coded at load, its round trip checked before the raw table went"
+             if raw.get("compressed_head") == "radix" else "")
     print(f"  read {_gb_s(bwd['read_bytes_s'])} GB/s · bit-exact gate: "
           f"{raw['verified_tensors']}/{raw['swapped_linears']} tensors {evidence}"
           f" (a record is never written otherwise) · "
-          f"{raw['weighted_bpw']} bpw (weighted; {raw['mean_bpw']} mean over tensors)")
+          f"{raw['weighted_bpw']} bpw (weighted; {raw['mean_bpw']} mean over tensors){coded}")
     if "unpublishable" in raw:
         print(f"  source {resolved}: {raw['unpublishable']}")
     return result
@@ -798,11 +809,58 @@ def record_decode_step(raw: dict) -> str:
 # with its noun, so the string is greppable by segment
 # (lexicons/README.md, docs/bench.md#the-engine-string). After the
 # version-carrying segments, every kernel segment is `<noun> <impl>[ <version>]`:
-#   drinkme <semver> / torch <version>[+<accel tag>] / deltanet <fla <ver> | torch | none> / conv <fla <ver> | torch | none> / narrow-gemv <triton | torch> / stock-gemv <mv | linear | triton> / raw-gemv <twin | stock>[ / decode <eager | cudagraph>]
-#   drinkme <semver> / mlx <version>
+#   drinkme <semver> / torch <version>[+<accel tag>] / deltanet <fla <ver> | torch | none> / conv <fla <ver> | torch | none> / narrow-gemv <triton | torch> / stock-gemv <mv | linear | triton> / raw-gemv <twin | stock>[ / decode <eager | cudagraph>[ / stock-experts <gemv | grouped_mm | batched_mm | eager>][ / fused <norm|attn|moe|deltanet|mamba>[+...]][ / mamba-prefill <fla <ver> | torch>][ / experts <grouped | pair>][ / qsa <batched | reference>][ / ngram <mapped | device>]]
+#   drinkme <semver> / mlx <version>[ / experts <grouped | long | transient>][ / head radix]
 # The decode segment (the step path the decode figures ran on,
 # serving/cudagraph.py) was appended after the seven-segment form was
 # published; a record without it predates graph mode and decoded eager.
+# The stock-experts segment (what the stock arm's bf16 MoE experts ran,
+# serving/kernel_route.py's stock_experts) follows it on an MoE model only,
+# so a dense record's string is as it was. The fused segment (the fused
+# decode kernels every arm ran, serving/fusion.py's names joined by "+",
+# kernel_route's "fused") follows them when any fusion ran; a record without
+# it fused nothing. The mamba-prefill segment (the Mamba2 mixers' prefill
+# conv and scan every arm ran, kernel_route's "mamba_prefill",
+# serving/mamba_prefill.py: fla's kernels with fla's version, or
+# transformers' torch references) follows, on a model with Mamba2 mixers
+# only: an absent segment means the model has none, and a Mamba model's
+# record from a release before the route ran the torch references.
+# `mamba-prefill none` was written for every other model between the
+# route's introduction and the segment becoming Mamba-only; parse_engine
+# still accepts it. The experts segment (the
+# route the codec arms' experts took below the transient switch,
+# kernel_route's "experts_prefill", codec/swap_experts.py: grouped, or the
+# per-pair GEMVs) follows, on an MoE model only, after mamba-prefill
+# when there is one; an MoE record without it ran the per-pair GEMVs. Its
+# noun is the short one: the longest string a menu MoE model writes
+# (Lightning's, with fla's mamba-prefill segment) is 234 of the lexicon's
+# 256 characters with a two-digit drinkme minor
+# (tests/test_engine_string.py). The qsa segment (the route of a qwen4_exp
+# model's QSA indexer, kernel_route's "qsa", serving/qsa.py: batched for
+# drinkme's batched indexer, reference for transformers' indexer loop under
+# DRINKME_QSA=reference) comes next, on a qwen4_exp model only. The ngram
+# segment (where a Qwen4 tree's PLE n-gram table was loaded, kernel_route's
+# "ngram_table", serving/ngram_layout.placement: mapped from the checkpoint
+# file, or on the device) comes last, on a model with an n-gram table only. A
+# Qwen4 record without it was written by a 1.3.0 development build before the
+# segment, its table on the device unless that run set DRINKME_NGRAM_TABLE=
+# mapped (docs/bench.md). Qwen4-35B-A3B's string with it stays under 256 with
+# a two-digit minor (tests/test_engine_string.py).
+# The mlx form's experts segment, on an MoE model only (appended to the
+# two-segment form, versioning.md's minor), is the same noun for the same
+# question on that runtime (serving/experts_mlx.py, metal/route.py's
+# experts_mlx_route): the route the codec arms' experts took for 2 <= T below
+# the transient switch — grouped (metal/experts_radix's grouped program,
+# chunks of 32 pairs), long (that program with experts_radix's long program:
+# chunks of up to 256 pairs, those past 32 decoded once for all of them; NAX
+# only), or transient with the grouped route off (DRINKME_MLX_EXPERTS_GROUPED=0: the
+# records decoded whole to bf16, mlx-lm's gather_mm over them). The decode
+# step (T = 1) has one route on this runtime and no segment; a dense mlx
+# record's string is as it was. The mlx form's head segment (last, after
+# experts when there is one) says the compressed arm's tied embedding table
+# was coded at load and its head ran the radix GEMV (engine_mlx's THE CODED
+# TIED HEAD, arms_mlx.head_route); absent, the head was the raw table's
+# mx.matmul, as every mlx record before it.
 ENGINE_SEP = " / "
 DECODE_STEPS = ("eager", "cudagraph")
 DELTANET_KERNELS = ("fla", "torch", "none")
@@ -819,10 +877,32 @@ STOCK_GEMV_IMPLS = ("linear", "mv", "triton")
 # (the compressed and twin arms' tied lm_head, a raw fallback;
 # swap.RAW_GEMV_MODES): the twin arm's Triton kernel, or the stock GEMV
 RAW_GEMV_IMPLS = ("twin", "stock")
+# stock-experts' impl: what a bf16 MoE experts module ran (swap.
+# STOCK_EXPERTS): "gemv", the twin's row-group GEMV over its own parameters
+# below the prefill switch, or the transformers experts implementation
+# config._experts_implementation named (grouped_mm, batched_mm, eager)
+STOCK_EXPERTS_IMPLS = ("gemv", "grouped_mm", "batched_mm", "eager")
+# fused's names: serving/fusion.FUSIONS, in that order
+FUSED_NAMES = ("norm", "attn", "moe", "deltanet", "mamba")
+# mamba-prefill's impl: serving/mamba_prefill.route's answer
+MAMBA_PREFILL_KERNELS = ("fla", "torch", "none")
+# experts' impl: kernel_route's experts_prefill, the codec arms' experts route
+# below the transient switch (codec/swap_experts.py, THE GROUPED ROUTE)
+EXPERTS_ROUTES = ("grouped", "pair")
+# qsa's route: kernel_route's qsa, serving/qsa.ROUTES (qwen4_exp's indexer)
+QSA_ROUTES = ("batched", "reference")
+# ngram's placement: kernel_route's ngram_table, serving/ngram_table.live's answer
+NGRAM_PLACEMENTS = ("mapped", "device")
+# the mlx form's experts impl: engine_mlx.experts_prefill_route's answer
+# (metal/route.py GROUPED, TRANSIENT, LONG)
+MLX_EXPERTS_ROUTES = ("grouped", "transient", "long")
+# the mlx form's head impl: arms_mlx.head_route's answer when it is not None
+MLX_HEAD_IMPLS = ("radix",)
 
 
 def engine_string(runtime: str, runtime_version: str, routing: dict | None = None,
-                  fla_version: str | None = None, decode: str | None = None) -> str:
+                  fla_version: str | None = None, decode: str | None = None,
+                  experts: str | None = None, head: str | None = None) -> str:
     """Compose the record's environment.engine. `runtime_version` is the
     runtime's own version string verbatim (torch.__version__ carries the
     accelerator tag: 2.12.0+rocm7.1, 2.12.0+cu128). For torch, `routing`
@@ -831,15 +911,43 @@ def engine_string(runtime: str, runtime_version: str, routing: dict | None = Non
     route_kernels always supplies it; a routing dict without the key is
     refused rather than silently written as `conv torch`); `fla_version`
     names the fla that ran, carried by every segment whose impl is fla
-    (`deltanet fla <ver>`, `conv fla <ver>`); `stock_gemv` (the raw
+    (`deltanet fla <ver>`, `conv fla <ver>`, `mamba-prefill fla <ver>`); `stock_gemv` (the raw
     Linears' one-row call) and `raw_gemv` (a codec tree's raw
     Linears' one-row call) are refused when missing the same way.
     `decode` (record_decode_step's answer) appends the decode segment;
-    None leaves the seven-segment form. mlx: the runtime only —
-    environment.platform already says metal."""
-    head = f"drinkme {__version__}{ENGINE_SEP}{runtime} {runtime_version}"
+    None leaves the seven-segment form. A routing record with
+    `stock_experts` (an MoE tree's) appends the stock-experts segment after
+    decode, which it then needs, and one with `fused` (kernel_route's: the
+    fused decode kernels that ran) the fused segment after that; one with
+    `mamba_prefill` of fla or torch (a Mamba2 tree's; absent, or "none" in
+    a legacy routing dict, writes no segment) the mamba-prefill segment,
+    and one with `experts_prefill` (an MoE tree's) the experts segment
+    after it; one with `qsa` (a qwen4_exp tree's: serving/qsa.py's route)
+    the qsa segment, and one with `ngram_table` (a tree with an n-gram
+    table: ngram_table.live's answer) the ngram segment, last. mlx: the
+    runtime — environment.platform already says metal — and, on an MoE
+    model (`experts`: engine_mlx.experts_prefill_route's answer,
+    MLX_EXPERTS_ROUTES), the experts
+    segment, and with `head` (arms_mlx.head_route's answer, MLX_HEAD_IMPLS:
+    the tied table coded at load) the head segment after it."""
+    lead = f"drinkme {__version__}{ENGINE_SEP}{runtime} {runtime_version}"
     if runtime == "mlx":
-        return head
+        out = lead
+        if experts is not None:
+            if experts not in MLX_EXPERTS_ROUTES:
+                raise ValueError(f"engine_string: the mlx experts route {experts!r} is not one of "
+                                 f"{MLX_EXPERTS_ROUTES}")
+            out += f"{ENGINE_SEP}experts {experts}"
+        if head is not None:
+            if head not in MLX_HEAD_IMPLS:
+                raise ValueError(f"engine_string: the mlx head {head!r} is not one of {MLX_HEAD_IMPLS}")
+            out += f"{ENGINE_SEP}head {head}"
+        return out
+    if head is not None:
+        raise ValueError("engine_string: `head` is the mlx form's")
+    if experts is not None:
+        raise ValueError("engine_string: `experts` is the mlx form's; the torch runtime's experts "
+                         "segment comes from the routing record (experts_prefill)")
     if routing is None:
         raise ValueError("engine_string: the torch runtime's engine string needs the routing record")
     kernel = routing["deltanet_kernel"]
@@ -873,11 +981,65 @@ def engine_string(runtime: str, runtime_version: str, routing: dict | None = Non
     if decode is not None and decode not in DECODE_STEPS:
         raise ValueError(f"engine_string: decode {decode!r} is not one of {DECODE_STEPS}")
     narrow = f"narrow-gemv {NARROW_GEMV_IMPLS[bool(routing['narrow_gemv'])]}"
-    segments = (head, f"deltanet {impl(kernel)}", f"conv {impl(conv)}", narrow,
+    segments = (lead, f"deltanet {impl(kernel)}", f"conv {impl(conv)}", narrow,
                 f"stock-gemv {stock}", f"raw-gemv {raw}")
     if decode is not None:
         segments += (f"decode {decode}",)
+    experts = routing.get("stock_experts")
+    if experts is not None:
+        if experts not in STOCK_EXPERTS_IMPLS:
+            raise ValueError(f"engine_string: stock_experts {experts!r} is not one of {STOCK_EXPERTS_IMPLS}")
+        if decode is None:
+            raise ValueError("engine_string: the stock-experts segment follows the decode segment, "
+                             "and no decode step was given")
+        segments += (f"stock-experts {experts}",)
+    fused = routing.get("fused")
+    if fused:
+        if not _fused_ok(fused):
+            raise ValueError(f"engine_string: fused {fused!r} is not names of {FUSED_NAMES} joined by '+'")
+        if decode is None:
+            raise ValueError("engine_string: the fused segment follows the decode segment, "
+                             "and no decode step was given")
+        segments += (f"fused {fused}",)
+    mamba = routing.get("mamba_prefill", "none")
+    if mamba not in MAMBA_PREFILL_KERNELS:
+        raise ValueError(f"engine_string: mamba_prefill {mamba!r} is not one of {MAMBA_PREFILL_KERNELS}")
+    if mamba != "none":
+        if decode is None:
+            raise ValueError("engine_string: the mamba-prefill segment follows the decode segment, "
+                             "and no decode step was given")
+        segments += (f"mamba-prefill {impl(mamba)}",)
+    if "experts_prefill" in routing:
+        route = routing["experts_prefill"]
+        if route not in EXPERTS_ROUTES:
+            raise ValueError(f"engine_string: experts_prefill {route!r} is not one of {EXPERTS_ROUTES}")
+        if decode is None:
+            raise ValueError("engine_string: the experts segment follows the decode segment, "
+                             "and no decode step was given")
+        segments += (f"experts {route}",)
+    if "qsa" in routing:
+        if routing["qsa"] not in QSA_ROUTES:
+            raise ValueError(f"engine_string: qsa {routing['qsa']!r} is not one of {QSA_ROUTES}")
+        if decode is None:
+            raise ValueError("engine_string: the qsa segment follows the decode segment, "
+                             "and no decode step was given")
+        segments += (f"qsa {routing['qsa']}",)
+    if "ngram_table" in routing:
+        if routing["ngram_table"] not in NGRAM_PLACEMENTS:
+            raise ValueError(f"engine_string: ngram_table {routing['ngram_table']!r} is not one of "
+                             f"{NGRAM_PLACEMENTS}")
+        if decode is None:
+            raise ValueError("engine_string: the ngram segment follows the decode segment, "
+                             "and no decode step was given")
+        segments += (f"ngram {routing['ngram_table']}",)
     return ENGINE_SEP.join(segments)
+
+
+def _fused_ok(fused: str) -> bool:
+    """FUSED_NAMES joined by '+', each once, in FUSED_NAMES' order."""
+    names = fused.split("+")
+    return (all(n in FUSED_NAMES for n in names) and len(set(names)) == len(names)
+            and names == sorted(names, key=FUSED_NAMES.index))
 
 
 def _engine_head(engine: str) -> tuple[list[list[str]], dict]:
@@ -902,8 +1064,17 @@ def parse_engine(engine: str) -> dict:
     """engine_string's inverse: the segments back to their fields —
     {drinkme, runtime, runtime_version} plus, for torch, {deltanet_kernel,
     fla_version (when any segment's impl is fla), deltanet_conv,
-    narrow_gemv, stock_gemv, raw_gemv}, and `decode` when the string
-    carries the decode segment (eager | cudagraph). Raises
+    narrow_gemv, stock_gemv, raw_gemv}, `decode` when the string
+    carries the decode segment (eager | cudagraph), `stock_experts`
+    when it carries the stock-experts segment after it (an MoE model's),
+    `fused` when it carries the fused segment, `mamba_prefill` when it
+    carries the mamba-prefill segment (fla | torch, or none in a string
+    written between the Mamba2 prefill route's introduction and the segment
+    becoming Mamba-only), `experts_prefill` when it
+    carries the experts segment after it, `qsa` when it carries the qsa
+    segment, and `ngram_table` (mapped | device) when it carries the ngram
+    segment, last; a string without it is a model without an n-gram table
+    or a record from before the segment (docs/bench.md). Raises
     ValueError for anything outside the grammar, for a
     `deltanet`/`conv` pair that disagrees on whether the model has DeltaNet
     layers (`deltanet none` must pair with `conv none`), and for two fla
@@ -911,11 +1082,21 @@ def parse_engine(engine: str) -> dict:
     cannot misread one."""
     words, out = _engine_head(engine)
     if out["runtime"] == "mlx":
-        if len(words) != 2:
-            raise ValueError(f"engine {engine!r}: the mlx form is 'drinkme <semver> / mlx <version>'")
+        rest = words[2:]
+        if rest and len(rest[0]) == 2 and rest[0][0] == "experts" and rest[0][1] in MLX_EXPERTS_ROUTES:
+            out["experts_prefill"] = rest[0][1]
+            rest = rest[1:]
+        if rest and len(rest[0]) == 2 and rest[0][0] == "head" and rest[0][1] in MLX_HEAD_IMPLS:
+            out["head"] = rest[0][1]
+            rest = rest[1:]
+        if rest:
+            raise ValueError(f"engine {engine!r}: the mlx form is 'drinkme <semver> / mlx <version>"
+                             f"[ / experts {'|'.join(MLX_EXPERTS_ROUTES)}][ / head {'|'.join(MLX_HEAD_IMPLS)}]'")
         return out
-    if len(words) not in (7, 8):
-        raise ValueError(f"engine {engine!r}: the torch form has seven segments, or eight with decode")
+    if len(words) not in (7, 8, 9, 10, 11, 12, 13, 14):
+        raise ValueError(f"engine {engine!r}: the torch form has seven segments, eight with decode, "
+                         "and up to six more after it (stock-experts, fused, mamba-prefill, experts, "
+                         "qsa, ngram)")
     fla_versions = set()
     for seg, noun, key in ((words[2], "deltanet", "deltanet_kernel"), (words[3], "conv", "deltanet_conv")):
         if seg[:1] != [noun]:
@@ -943,16 +1124,62 @@ def parse_engine(engine: str) -> dict:
     if len(raw) != 2 or raw[0] != "raw-gemv" or raw[1] not in RAW_GEMV_IMPLS:
         raise ValueError(f"engine {engine!r}: the seventh segment is not 'raw-gemv twin|stock'")
     out["raw_gemv"] = raw[1]
-    if len(words) == 8:
+    if len(words) >= 8:
         decode = words[7]
         if len(decode) != 2 or decode[0] != "decode" or decode[1] not in DECODE_STEPS:
             raise ValueError(f"engine {engine!r}: the eighth segment is not 'decode eager|cudagraph'")
         out["decode"] = decode[1]
+    tail = words[8:]
+    if tail and tail[0][:1] == ["stock-experts"]:
+        experts = tail.pop(0)
+        if len(experts) != 2 or experts[1] not in STOCK_EXPERTS_IMPLS:
+            raise ValueError(f"engine {engine!r}: the stock-experts segment is not "
+                             f"'stock-experts {'|'.join(STOCK_EXPERTS_IMPLS)}'")
+        out["stock_experts"] = experts[1]
+    if tail and tail[0][:1] not in (["mamba-prefill"], ["experts"], ["qsa"], ["ngram"]):
+        fused = tail.pop(0)
+        if len(fused) != 2 or fused[0] != "fused" or not _fused_ok(fused[1]):
+            raise ValueError(f"engine {engine!r}: the segment after decode is not "
+                             f"'stock-experts <impl>', 'fused <{'|'.join(FUSED_NAMES)}>[+...]' "
+                             "'mamba-prefill <impl>', 'experts <route>', 'qsa <route>' or "
+                             "'ngram <placement>'")
+        out["fused"] = fused[1]
+    if tail and tail[0][:1] == ["mamba-prefill"]:
+        mamba = tail.pop(0)
+        if len(mamba) == 3 and mamba[1] == "fla" and mamba[2]:
+            if out.get("fla_version", mamba[2]) != mamba[2]:
+                raise ValueError(f"engine {engine!r}: the fla segments name different fla versions")
+            out["fla_version"] = mamba[2]
+        elif len(mamba) != 2 or mamba[1] not in ("torch", "none"):
+            raise ValueError(f"engine {engine!r}: the mamba-prefill segment is not "
+                             "'mamba-prefill fla <ver>|torch|none'")
+        out["mamba_prefill"] = mamba[1]
+    if tail and tail[0][:1] == ["experts"]:
+        experts = tail.pop(0)
+        if len(experts) != 2 or experts[1] not in EXPERTS_ROUTES:
+            raise ValueError(f"engine {engine!r}: the experts segment is not "
+                             f"'experts {'|'.join(EXPERTS_ROUTES)}'")
+        out["experts_prefill"] = experts[1]
+    if tail and tail[0][:1] == ["qsa"]:
+        indexer = tail.pop(0)
+        if len(indexer) != 2 or indexer[1] not in QSA_ROUTES:
+            raise ValueError(f"engine {engine!r}: the qsa segment is not 'qsa {'|'.join(QSA_ROUTES)}'")
+        out["qsa"] = indexer[1]
+    if tail and tail[0][:1] == ["ngram"]:
+        table = tail.pop(0)
+        if len(table) != 2 or table[1] not in NGRAM_PLACEMENTS:
+            raise ValueError(f"engine {engine!r}: the ngram segment is not "
+                             f"'ngram {'|'.join(NGRAM_PLACEMENTS)}'")
+        out["ngram_table"] = table[1]
+    if tail:
+        raise ValueError(f"engine {engine!r}: segments after the ngram segment, or out of order: "
+                         f"{' '.join(tail[0])!r}")
     return _check_deltanet_pair(engine, out)
 
 
 def _engine_env(runtime: str = "torch", routing: dict | None = None,
-                decode: str | None = None) -> dict:
+                decode: str | None = None, experts: str | None = None,
+                head: str | None = None) -> dict:
     """The lexicon's `engine` and `platform` environment fields — the one
     place the record says which COMPUTE PLATFORM ran the decode (the
     lexicon's word for it is `platform`: cuda | rocm | metal) and, in `engine`, which runtime
@@ -963,10 +1190,14 @@ def _engine_env(runtime: str = "torch", routing: dict | None = None,
     The mlx runtime's code never imports torch, and a metal environment made before
     the lane carried torch has none (docs/metal.md): asking torch here would
     crash `bench --runtime mlx` AFTER all three arms have run — the whole
-    measurement done, then lost assembling this dict."""
+    measurement done, then lost assembling this dict. `experts` (mlx only):
+    the experts route the codec arms agreed on (arms_mlx's
+    `experts_prefill`), None for a dense model; `head` (mlx only): the
+    compressed arm's head (arms_mlx's `compressed_head`), None for a raw one."""
     if runtime == "mlx":
         import mlx.core as mx
-        return {"engine": engine_string("mlx", mx.__version__), "platform": "metal"}
+        return {"engine": engine_string("mlx", mx.__version__, experts=experts, head=head),
+                "platform": "metal"}
     import torch
 
     if getattr(torch.version, "hip", None):
@@ -976,7 +1207,8 @@ def _engine_env(runtime: str = "torch", routing: dict | None = None,
     else:
         platform = "cuda"
     fla_version = None
-    if routing is not None and "fla" in (routing["deltanet_kernel"], routing.get("deltanet_conv")):
+    if routing is not None and "fla" in (routing["deltanet_kernel"], routing.get("deltanet_conv"),
+                                         routing.get("mamba_prefill")):
         # the arms bound an fla kernel, so the import that route made succeeds here
         import fla
         fla_version = str(getattr(fla, "__version__", "?"))

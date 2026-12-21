@@ -15,7 +15,9 @@ C tokens bounds all of those by C; attention over a long CACHED prefix is
 bounded separately, by serving/segmented_attention.py.
 
 HOW. `run` walks ids[start:] in spans of `chunk` tokens, each an extend of
-the same cache at its own cache_position — the extends-only reuse
+the same cache at its own position (the cache_position passed; from
+transformers 5.26 the model reads it off the cache's own count,
+Cache.get_seq_length) — the extends-only reuse
 engines.py already does across requests, so the DeltaNet recurrent and conv
 state carry across chunks exactly as they carry across turns. Only the LAST
 span computes the logits row; the spans before it call the decoder

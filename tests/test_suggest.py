@@ -85,7 +85,7 @@ def test_16gb_vram_validated_on_a_7600xt():
 def test_24gb_vram():
     # 24 GiB card = 25.77 GB decimal.
     s = suggest(25.77, memory_gb=25.77, memory_kind="vram")
-    assert names(s) == ("Qwen3-8B", "Qwen3-14B")
+    assert names(s) == ("Ornith-1.5-9B", "Qwen3-14B")
 
 
 def test_48gb_vram_fit_is_the_27b_either_gate_state():
@@ -139,14 +139,15 @@ def test_estimates_are_flagged():
     assert any("Qwen3-14B" in n and "estimate" in n for n in s.notes)
 
 
-@pytest.mark.parametrize("name", ["Muse-Glimmer-30B", "MiMo-V2.6-Distill-Qwen-9B"])
+@pytest.mark.parametrize("name", ["Muse-Glimmer-30B", "MiMo-V2.6-Distill-Qwen-9B",
+                                  "Ornith-1.5-35B-A3B"])
 def test_a_row_not_auto_eligible_resolves_by_name_but_never_picks_itself(name):
     """Muse-Glimmer-30B: on the menu so `bench --model` /
     `serve --model` resolve it, off every automatic pick — a little larger
     than the 27B showcase, it would otherwise outrank it on the very budgets
     the tests above validate. MiMo-V2.6-Distill-Qwen-9B is the
     same kind of row: it would otherwise take the 8B's seat on a 16-24 GB
-    budget."""
+    budget. (Ornith-1.5-9B did too until 1.3.0, where Nina accepted its seat.)"""
     from drinkme.cli import resolve_model
 
     g = row(name)
@@ -165,7 +166,9 @@ def test_auto_eligible_is_an_explicit_opt_in():
     automatic pick until marked. The rows left out today, by name."""
     assert not Model("x", "o/x", None).auto_eligible
     assert {m.name for m in MODELS if not m.auto_eligible} == {
-        "Muse-Glimmer-30B", "granite-4.2-8b", "MiMo-V2.6-Distill-Qwen-9B"}
+        "Muse-Glimmer-30B", "granite-4.2-8b", "MiMo-V2.6-Distill-Qwen-9B",
+        "Qwen3-30B-A3B-Instruct-2507", "Ornith-1.5-35B-A3B", "Qwen3.6-35B-A3B",
+        "ThinkingCap-Qwen3.6-27B", "NVIDIA-Nemotron-3.5-Lightning-30B-A3B", "Marco-Nano-Instruct"}
 
 
 # ---- where a row's sizes come from ----
@@ -173,7 +176,7 @@ def test_auto_eligible_is_an_explicit_opt_in():
 
 def test_a_menu_row_carries_no_size():
     assert {f.name for f in dataclasses.fields(Model)} == {
-        "name", "hf_repo", "revision", "gated", "auto_eligible", "model_type"}
+        "name", "hf_repo", "revision", "gated", "auto_eligible", "model_type", "sampling"}
 
 
 @pytest.mark.parametrize("m", MODELS, ids=lambda m: m.name)
@@ -297,10 +300,10 @@ def test_the_pick_uses_the_packs_own_size():
 def test_a_row_whose_checkpoint_cannot_be_sized_is_left_out_and_said(checkpoint_table):
     del checkpoint_table["Qwen/Qwen3-14B"]
     s = suggest(25.77, memory_gb=25.77, memory_kind="vram")
-    assert names(s) == ("Qwen3-8B", None)
+    assert names(s) == ("Ornith-1.5-9B", None)
     assert any(n.startswith("not considered: Qwen3-14B") for n in s.notes)
     pick, notes = serve_pick(25.77)
-    assert pick.name == "Qwen3-8B" and any("not considered: Qwen3-14B" in n for n in notes)
+    assert pick.name == "Ornith-1.5-9B" and any("not considered: Qwen3-14B" in n for n in notes)
     checkpoint_table.clear()
     pick, notes = serve_pick(25.77)
     assert pick is None and "no menu model could be sized" in notes[-1]
@@ -398,7 +401,7 @@ def test_checkpoint_bytes_is_none_when_nothing_answers_and_asks_again_later(monk
 
 def test_serve_pick_largest_comfortable_compressed_fit():
     assert serve_pick(8)[0].name == "Qwen3-4B"
-    assert serve_pick(16)[0].name == "Qwen3-8B"
+    assert serve_pick(16)[0].name == "Ornith-1.5-9B"  # takes Qwen3-8B's seat (1.3.0)
     assert serve_pick(133.14)[0].name == "Qwen2.5-72B"  # the 395's GTT budget, 124 GiB decimal
     pick, notes = serve_pick(1)
     assert pick is None and "--model" in notes[0]
@@ -467,12 +470,12 @@ PICKS = [
      'Qwen3-4B', 'Qwen3-4B', 'Qwen3-4B'),
     ('16 GiB card', 17.18, 17.18, 'vram', 'torch',
      ('Qwen3-4B', 'Qwen3-8B', None), ('Qwen3-4B', (), 'Qwen3-8B', None),
-     'Qwen3-8B', 'Qwen3-8B', 'Qwen3-8B'),
+     'Ornith-1.5-9B', 'Ornith-1.5-9B', 'Ornith-1.5-9B'),
     ('20 GiB card', 21.47, 21.47, 'vram', 'torch',
-     ('Qwen3-8B', None, None), ('Qwen3-8B', (), None, None),
-     'Qwen3-8B', 'Qwen3-8B', 'Qwen3-8B'),
+     ('Qwen3-8B', 'Ornith-1.5-9B', None), ('Qwen3-8B', (), 'Ornith-1.5-9B', None),
+     'Ornith-1.5-9B', 'Ornith-1.5-9B', 'Ornith-1.5-9B'),
     ('24 GiB card', 25.77, 25.77, 'vram', 'torch',
-     ('Qwen3-8B', 'Qwen3-14B', None), ('Qwen3-8B', (), 'Qwen3-14B', None),
+     ('Ornith-1.5-9B', 'Qwen3-14B', None), ('Ornith-1.5-9B', (), 'Qwen3-14B', None),
      'Qwen3-14B', 'Qwen3-14B', 'Qwen3-14B'),
     ('32 GiB card', 34.36, 34.36, 'vram', 'torch',
      ('Qwen3-14B', None, None), ('Qwen3-14B', (), None, None),
@@ -502,10 +505,10 @@ PICKS = [
      ('Qwen3-4B', 'Qwen3-8B', None), ('Qwen3-4B', (), 'Qwen3-8B', None),
      'Qwen3-8B', 'Qwen3-8B', 'Qwen3-8B'),
     ('20 GB card', 20.0, 20.0, 'vram', 'torch',
-     ('Qwen3-8B', None, None), ('Qwen3-8B', (), None, None),
-     'Qwen3-8B', 'Qwen3-8B', 'Qwen3-8B'),
+     ('Qwen3-8B', 'Ornith-1.5-9B', None), ('Qwen3-8B', (), 'Ornith-1.5-9B', None),
+     'Ornith-1.5-9B', 'Ornith-1.5-9B', 'Ornith-1.5-9B'),
     ('30 GB card', 30.0, 30.0, 'vram', 'torch',
-     ('Qwen3-8B', 'Qwen3-14B', None), ('Qwen3-8B', (), 'Qwen3-14B', None),
+     ('Ornith-1.5-9B', 'Qwen3-14B', None), ('Ornith-1.5-9B', (), 'Qwen3-14B', None),
      'Qwen3-14B', 'Qwen3-14B', 'Qwen3-14B'),
     ('40 GB card', 40.0, 40.0, 'vram', 'torch',
      ('Qwen3-14B', None, None), ('Qwen3-14B', (), None, None),
@@ -545,13 +548,13 @@ PICKS = [
      ('Qwen3-4B', 'Qwen3-8B', None), ('Qwen3-4B', (), 'Qwen3-8B', None),
      'Qwen3-8B', 'Qwen3-8B', 'Qwen3-8B'),
     ('Mac 24 GB', 19.33, 25.77, 'unified', 'mlx',
-     ('Qwen3-8B', 'Qwen3-14B', 'cliff'), ('Qwen3-8B', (), 'Qwen3-14B', 'cliff'),
-     'Qwen3-8B', 'Qwen3-8B', 'Qwen3-8B'),
+     ('Qwen3-8B', 'Ornith-1.5-9B', None), ('Qwen3-8B', (), 'Ornith-1.5-9B', None),
+     'Ornith-1.5-9B', 'Ornith-1.5-9B', 'Ornith-1.5-9B'),
     ('Mac 32 GB', 25.77, 34.36, 'unified', 'mlx',
-     ('Qwen3-8B', 'Qwen3-14B', None), ('Qwen3-8B', (), 'Qwen3-14B', None),
+     ('Ornith-1.5-9B', 'Qwen3-14B', None), ('Ornith-1.5-9B', (), 'Qwen3-14B', None),
      'Qwen3-14B', 'Qwen3-14B', 'Qwen3-14B'),
     ('Mac 36 GB', 28.99, 38.65, 'unified', 'mlx',
-     ('Qwen3-8B', 'Qwen3-14B', None), ('Qwen3-8B', (), 'Qwen3-14B', None),
+     ('Ornith-1.5-9B', 'Qwen3-14B', None), ('Ornith-1.5-9B', (), 'Qwen3-14B', None),
      'Qwen3-14B', 'Qwen3-14B', 'Qwen3-14B'),
     ('Mac 48 GB', 38.66, 51.54, 'unified', 'mlx',
      ('Qwen3-14B', 'Qwen3.8-27B', 'cliff'), ('Qwen3-14B', (), 'Qwen3.8-27B', 'cliff'),
@@ -617,3 +620,13 @@ def test_the_picker_on_every_machine_class(machine, budget, memory, kind, runtim
     cands, _ = packs.filter_for_runtime(packs.build_candidates([]), runtime)
     ranked = packs.rank_fits(budget * 1e9 / packs.GIB, cands, packs.ctx_estimate(None), 1)
     assert next((f.candidate.name for f in ranked if f.fits), None) == noarg
+
+
+def test_ornith_9b_is_auto_eligible_and_both_ornith_rows_carry_the_cards_coding_sampling():
+    from drinkme.suggest import sampling_default
+
+    assert row("Ornith-1.5-9B").auto_eligible and not row("Ornith-1.5-35B-A3B").auto_eligible
+    for name in ("Ornith-1.5-9B", "Ornith-1.5-35B-A3B"):
+        assert sampling_default(row(name).hf_repo) == {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+    assert {m.name for m in MODELS if m.sampling} == {"Ornith-1.5-9B", "Ornith-1.5-35B-A3B"}
+    assert sampling_default("Qwen/Qwen3-8B") == {} and sampling_default("not/on-menu") == {}

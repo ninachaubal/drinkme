@@ -71,14 +71,16 @@ markers for its reasoning channel:
 | `minimax` | _(none declared)_ | `<think>` | `</think>` |
 | `mistral` | _(none declared)_ | `<think>` | `</think>` |
 | `glm` | _(none declared)_ | `<think>` | `</think>` |
-| `qwen-xml` | _(none declared)_ | `<think>` | `</think>` |
+| `qwen-xml` | `<tool_call>`, `</tool_call>`, `<think>`, `</think>` | `<think>` | `</think>` |
 | `json` | _(none declared)_ | `<think>` | `</think>` |
 
 
 An empty declaration does not establish that a family's markers are ordinary
 tokens. Gemma's and Muse Glimmer's special tokens and the cached Qwen tokenizers
 have been checked; other families need tokenizer inspection before enabling
-their tested flag.
+their tested flag. A declaration is resolved per tokenizer, so one row can
+serve two vocabularies: `qwen-xml`'s four markers are plain text in Qwen3.x
+and special in Qwen4-35B-A3B, and only Qwen4 keeps them.
 
 At load, `serving/control.py` resolves each declaration against the tokenizer.
 Only markers represented by a single special ID are retained, and the server

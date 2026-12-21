@@ -554,6 +554,38 @@ def test_relocate_moves_spans_both_ways_without_overwriting_a_row_unread(toy):
     assert all(layer.live == 17 == int(layer.cumulative_length) for layer in full)
 
 
+def test_the_linear_layers_count_where_the_full_layers_stand_through_a_reuse(toy):
+    """transformers 5.26 takes the text positions from Cache.get_seq_length,
+    which reads layer 0: a linear layer here, counting its tokens in
+    cumulative_length_linear. Each step of a reuse that moves the full
+    layers (relocate's rewind to the prefix, advance, restore_linear) moves
+    every linear layer's count to where they stand: the middles and the
+    tail are prefilled at their own positions, as 5.19's cache_position
+    put them."""
+    from drinkme.serving.kvcache import LiveStaticCache
+
+    model, _ = toy
+    cache = LiveStaticCache(config=model.config, max_cache_len=128)
+    with torch.inference_mode():
+        model(torch.tensor([seq(random.Random(2), 60)]), past_key_values=cache,
+              use_cache=True, cache_position=torch.arange(60))
+        snap = cc.snapshot(cache, -1)
+        sc.relocate(cache, [(30, 34, 20)], None, None, model.model.rotary_emb, prefix=10,
+                    three=False)
+    linear = [layer for layer, k in zip(cache.layers, cc.kinds(cache)) if k == cc.LINEAR]
+    assert linear and cc.kinds(cache)[0] == cc.LINEAR
+
+    def counts():
+        return {int(layer.cumulative_length_linear) for layer in linear} | {int(cache.get_seq_length())}
+
+    assert counts() == {10}
+    sc.advance(cache, 24)
+    assert counts() == {34} and cc.length(cache) == 34
+    with torch.inference_mode():
+        sc.restore_linear(cache, snap)
+    assert counts() == {34}
+
+
 # ------------------------------------------------------------ THE ENGINE --
 
 
@@ -1255,7 +1287,7 @@ def test_forwards_and_the_plain_paths_cost():
 
 
 def test_a_forward_is_priced_so_a_short_move_with_a_middle_is_refused():
-    """The 27B gate's losing shape (verification/scr-gate-2026-10-04): the
+    """The 27B gate's losing shape: the
     client dropped the reasoning, so 29 tokens of answer survive after a
     4-token middle, before a 100-token tool result. Moving them saves 32
     tokens and costs a forward: at 128 tokens a forward that is a loss; at

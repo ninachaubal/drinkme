@@ -174,6 +174,33 @@ def test_adapter_maps_the_forward_call_onto_fla(modeling):
     assert ad.__name__ == "fla_recurrent_gated_delta_rule"
 
 
+def test_the_probe_runs_both_call_shapes_the_forwards_send(toy, modeling):
+    """transformers 5.26's GatedDeltaNet forward hands the recurrence q and
+    k with the grouped key heads (num_k_heads; the rule repeats them), where
+    5.19's repeated them to the value heads first. The probe builds both
+    shapes and runs each through both arms. fla cannot run on the CPU, so
+    the torch reference stands in for the adapter here: what is pinned is
+    the call shapes, not fla's answer (the GPU lane's probe is that)."""
+    mod = deltanet.deltanet_modules(toy)[0]
+    assert mod.num_k_heads < mod.num_v_heads  # the toy groups its key heads
+    grouped, repeated = deltanet.probe_inputs(mod), deltanet.probe_inputs(mod, mod.num_v_heads)
+    assert grouped["q"].shape[2] == grouped["k"].shape[2] == mod.num_k_heads
+    assert repeated["q"].shape[2] == repeated["k"].shape[2] == mod.num_v_heads
+    for t in (grouped, repeated):
+        assert t["v"].shape[2] == t["g"].shape[2] == t["beta"].shape[2] == t["h0"].shape[1] == mod.num_v_heads
+    ref = deltanet.torch_reference(modeling)
+    seen = []
+
+    def arm(q, k, v, **kw):
+        seen.append((q.shape[2], k.shape[2], v.shape[2]))
+        return ref(q, k, v, **kw)
+
+    d32, dm, dtype = deltanet.probe(arm, ref, mod, "cpu")
+    assert (d32, dm, dtype) == (0.0, 0.0, "float32")
+    hk, hv = mod.num_k_heads, mod.num_v_heads
+    assert seen == [(hk, hk, hv), (hv, hv, hv)]
+
+
 def test_reference_is_transformers_own(modeling):
     """The reference the route restores is transformers' pure-torch loop —
     if a transformers bump renames or moves it, this fails here."""

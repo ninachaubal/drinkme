@@ -57,6 +57,8 @@ from __future__ import annotations
 
 from collections import deque
 
+from .spec_env import BAIL_FLOOR, BAIL_WINDOW
+
 
 class SpeculativeAudit:
     """Running sums an `audit` sink accumulates as speculative_sample decides
@@ -215,7 +217,7 @@ class AcceptanceWindow:
     window. Speculation resuming is a fresh window (mtp.Speculator.rearm):
     the old one's evidence was about the region that tripped it."""
 
-    def __init__(self, size: int = 32, floor: float = 0.15):
+    def __init__(self, size: int = BAIL_WINDOW, floor: float = BAIL_FLOOR):
         self.size, self.floor = size, floor
         self._hits: deque[int] = deque(maxlen=size)
         self.tripped = False

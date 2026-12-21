@@ -228,6 +228,103 @@ def test_an_embedded_image_processor_config_is_part_of_the_identity(tmp_path):
         checkpoint.resolve_pack_source(_meta(pack)["hfRepo"], None, _meta(pack), pack)
 
 
+def _with_tokenizer_compat(model: str) -> dict:
+    """Give a toy checkpoint Qwen4-35B-A3B's layout: its HF tokenizer and
+    chat template in tokenizer-compat/ (here the toy's own, moved), and a
+    second subfolder that is not identity.EMBED_SUBFOLDERS'. Returns the
+    tokenizer-compat/ files' bytes by embedded name."""
+    compat = os.path.join(model, "tokenizer-compat")
+    os.makedirs(compat)
+    shutil.copyfile(os.path.join(model, "tokenizer.json"), os.path.join(compat, "tokenizer.json"))
+    with open(os.path.join(compat, "tokenizer_config.json"), "w") as f:
+        json.dump({"tokenizer_class": "TokenizersBackend", "eos_token": "</s>"}, f)
+    with open(os.path.join(compat, "chat_template.jinja"), "w") as f:
+        f.write("{% for m in messages %}{{ m['content'] }}{% endfor %}")
+    os.makedirs(os.path.join(model, "other"))
+    with open(os.path.join(model, "other", "tokenizer.json"), "w") as f:
+        f.write("{}")
+    return {f"tokenizer-compat/{n}": open(os.path.join(compat, n), "rb").read()
+            for n in sorted(os.listdir(compat))}
+
+
+def test_a_pack_embeds_tokenizer_compat_and_no_other_subfolder(tmp_path):
+    """identity.EMBED_SUBFOLDERS, by rule: tokenizer-compat/'s files are
+    embedded byte for byte under their folder, recorded in `embedded.files`
+    by `<folder>/<name>`, and part of the source digest; another subfolder's
+    are not embedded."""
+    model = str(tmp_path / "model")
+    _toy_checkpoint(model, seed=17)
+    compat = _with_tokenizer_compat(model)
+    pack = str(tmp_path / "pack")
+    pack_model(model, None, pack, progress=_quiet)
+    meta = _meta(pack)
+    files = meta["embedded"]["files"]
+    assert {n for n in files if "/" in n} == set(compat)
+    for name, blob in compat.items():
+        with open(os.path.join(embedded_dir(pack), name), "rb") as f:
+            assert f.read() == blob, name
+        assert files[name] == hashlib.sha256(blob).hexdigest()
+    assert not os.path.exists(os.path.join(embedded_dir(pack), "other"))
+    assert identity.embedded_digest(embedded_dir(pack)) == meta["source"]["digest"] == \
+        identity.content_digest(model)
+    lines = []
+    verify_pack(pack, progress=lines.append)
+    assert f"embedded checkpoint: {len(files)} files verified" in lines[0]
+
+
+def test_verify_covers_tokenizer_compat(tmp_path):
+    """One flipped byte in an embedded tokenizer-compat/ file fails the hash
+    gate; a consistent tamper (hash and manifest re-recorded) fails the
+    identity."""
+    model = str(tmp_path / "model")
+    _toy_checkpoint(model, seed=19)
+    _with_tokenizer_compat(model)
+    pack = str(tmp_path / "pack")
+    pack_model(model, None, pack, progress=_quiet)
+    name = "tokenizer-compat/chat_template.jinja"
+    p = os.path.join(embedded_dir(pack), name)
+    blob = open(p, "rb").read()
+    open(p, "wb").write(blob + b" ")
+    with pytest.raises(ValueError, match=f"hash mismatch: {EMBED_SUBDIR}/{name}"):
+        verify_pack(pack, progress=_quiet)
+    _rewrite_hash(pack, name)
+    with pytest.raises(ValueError, match="embedded checkpoint mismatch"):
+        verify_pack(pack, progress=_quiet)
+    with pytest.raises(checkpoint.PackSourceMismatch, match="embedded checkpoint mismatch"):
+        checkpoint.resolve_pack_source(_meta(pack)["hfRepo"], None, _meta(pack), pack)
+
+
+def test_a_checkpoint_without_the_folder_keeps_its_identity(tmp_path, monkeypatch):
+    """tokenizer-compat/ joined IDENTITY_FILES after every top-level name,
+    at the same identity version: a checkpoint without the folder digests
+    exactly as under the top-level list alone, so no other pack's source
+    digest moves. Adding the folder moves it."""
+    model = str(tmp_path / "model")
+    _toy_checkpoint(model, seed=23)
+    now = identity.content_digest(model)
+    top = tuple(n for n in identity.IDENTITY_FILES if "/" not in n)
+    monkeypatch.setattr(identity, "IDENTITY_FILES", top)
+    assert identity.content_digest(model) == now
+    monkeypatch.undo()
+    _with_tokenizer_compat(model)
+    assert identity.content_digest(model) != now
+
+
+@pytest.mark.parametrize("name", ["other/tokenizer.json", "tokenizer-compat/../meta.json",
+                                  "tokenizer-compat/sub/x.json", "/tokenizer-compat/x.json"])
+def test_embedded_names_below_the_top_level_are_the_one_folder_only(source, tmp_path, name):
+    _, embedded = source
+    pack = str(tmp_path / "p")
+    shutil.copytree(embedded, pack)
+    meta = _meta(pack)
+    meta["embedded"]["files"][name] = "0" * 64
+    meta["manifestSha256"] = identity.manifest_digest(meta)
+    with open(os.path.join(pack, "meta.json"), "w") as f:
+        json.dump(meta, f)
+    with pytest.raises(ValueError, match="not a bare file name"):
+        verify_pack(pack, progress=_quiet)
+
+
 def test_a_named_local_checkpoint_that_differs_is_still_refused(source, tmp_path):
     """--model naming an existing directory must be the pack's model even
     though a self-contained load does not read it."""
@@ -343,6 +440,9 @@ def test_the_bench_still_reads_the_real_snapshot(two_models, fake_hub, tmp_path)
 # ------------------------------------------------------------------ MLX --
 
 
+_MISSING = object()
+
+
 @pytest.fixture
 def fake_mlx(monkeypatch):
     """engine_mlx imported over stand-in mlx / mlx_lm modules (no Mac here;
@@ -377,7 +477,19 @@ def fake_mlx(monkeypatch):
               "mlx_lm.models.qwen3", "mlx_lm.models.cache", "mlx_lm.models.base",
               "mlx_lm.utils", "mlx_lm.sample_utils"):
         monkeypatch.setitem(sys.modules, n, fake(n))
-    for n in [k for k in sys.modules if k.startswith(("drinkme.serving.engine_mlx", "drinkme.metal"))]:
+    # importing a submodule also sets it as an attribute of its parent
+    # package, and `from drinkme.serving import engine_mlx` reads that
+    # attribute before sys.modules: on a machine with the real mlx, later
+    # tests would get this fake-built module unless the attribute goes back
+    # to what it was
+    gone = [k for k in sys.modules if k.startswith(("drinkme.serving.engine_mlx", "drinkme.metal"))]
+    parents = {}
+    for n in gone:
+        parent_name, _, leaf = n.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None:
+            parents[(parent_name, leaf)] = (parent, parent.__dict__.get(leaf, _MISSING))
+    for n in gone:
         monkeypatch.delitem(sys.modules, n)
     import importlib
 
@@ -385,6 +497,11 @@ def fake_mlx(monkeypatch):
     yield e
     for n in [k for k in sys.modules if k.startswith(("drinkme.serving.engine_mlx", "drinkme.metal"))]:
         sys.modules.pop(n, None)
+    for (_, leaf), (parent, was) in parents.items():
+        if was is _MISSING:
+            parent.__dict__.pop(leaf, None)
+        else:
+            setattr(parent, leaf, was)
 
 
 def test_mlx_loader_reads_everything_from_the_embedded_checkpoint(source, tmp_path, offline,
@@ -402,7 +519,7 @@ def test_mlx_loader_reads_everything_from_the_embedded_checkpoint(source, tmp_pa
         def resident_bytes(self):
             return 0
 
-    def stream(model_, snap, packed, tie, name=None):
+    def stream(model_, snap, packed, tie, name=None, records=None, parts=None):
         from drinkme.codec.pack import _shard_headers
 
         seen["snap"], seen["packed"] = snap, set(packed)
@@ -423,6 +540,7 @@ def test_mlx_loader_reads_everything_from_the_embedded_checkpoint(source, tmp_pa
     e._stream_checkpoint = stream
     e._check_materialized = lambda *a: None
     e.device_name = lambda: "fake"
+    e._host_budget = lambda: None  # darwin-only; int() of a fake array on a Mac
     e.MLXEngine = Engine
     e.load_compressed_mlx(model, None, pack, path="reference")
     meta = _meta(pack)

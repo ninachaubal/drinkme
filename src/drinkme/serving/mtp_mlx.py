@@ -16,8 +16,13 @@ stream in name for name. The embedding and the output head are the
 trunk's: the head holds a reference to the trunk outside its module tree,
 so its parameters are its own 15 tensors. Its KV is one mlx-lm KVCache
 for the request; entry p sits at rope position p, which is the cache's
-offset, because the engine's head history is always entries 0..W-2 of this
-request (no prefix cache on this engine).
+offset. Without a prefix slot that history is entries 0..W-2 of this
+request. With one (engine_mlx's prefix cache) the head's KV is kept with the
+slot between requests, and a request that reuses r positions of it starts
+the head at entry r over the entries the slot's history still holds below
+it: HeadKV, a KVCache whose offset is the next entry's position and whose
+rows may be fewer, with a hole where no request ran the head (torch's
+mtp.HeadKV; a hole costs acceptance, never a token).
 
 The norms: HF stores every Qwen3.5 RMSNorm weight zero-centred (its norm
 multiplies by 1 + w), mlx-lm's nn.RMSNorm by w, so each of the head's
@@ -171,6 +176,19 @@ class _capturing:
 # ----------------------------------------------------------------- the target --
 
 
+def no_rewind(model) -> str | None:
+    """Why a verify over `model` could not be rewound, or None (mtp.no_rewind's
+    rule on this runtime): a rejected draft is undone by restoring each
+    recurrent layer's state to the accepted row, and MLXTarget captures
+    GatedDeltaNet state only, so nemotron_h's tree (Mamba-2 mixers) decodes
+    serially under every proposer."""
+    if E._model_kind(model) == E.NEMOTRON:
+        n = sum(1 for layer in E.trunk(model).layers if getattr(layer, "block_type", None) == "M")
+        return (f"this model's {n} Mamba-2 layers have no verify rewind on the mlx runtime (the "
+                "verify captures GatedDeltaNet state only)")
+    return None
+
+
 class MLXTarget:
     """speculator_np's `target` over one request on an MLX engine: the
     engine's model and the request's mlx-lm prompt cache."""
@@ -255,6 +273,105 @@ _HEAD_NORMS = ("pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight", "nor
                "q_norm.weight", "k_norm.weight")
 
 
+def _headkv_class():
+    from mlx_lm.models.cache import KVCache
+
+    class HeadKV(KVCache):
+        """The head's KV as a prefix slot keeps it (module docstring, THE HEAD):
+        mlx-lm's KVCache with its `offset` the NEXT ENTRY'S position — the
+        rope offset mlx-lm's attention reads before it writes, and the
+        head's `entries` — and `rows` the rows its buffer holds, which a hole
+        makes fewer. `spans` lists the [a, b) entries those rows are, in row
+        order. The keys are stored rotated at their own positions
+        (qwen3_5.Attention rotates before update_and_fetch), so a hole needs
+        no bookkeeping in the rows themselves, and the mask of a multi-row
+        run is mlx's bottom-right "causal" over the rows held."""
+
+        def __init__(self):
+            super().__init__()
+            self.rows = 0
+            self.spans: list[list[int]] = []
+
+        @classmethod
+        def of(cls, kv) -> "HeadKV":
+            """A plain KVCache's rows (entries 0..offset-1) as a HeadKV, by
+            reference."""
+            h = cls()
+            h.keys, h.values, h.rows, h.offset = kv.keys, kv.values, kv.offset, kv.offset
+            h.spans = [[0, kv.offset]] if kv.offset else []
+            return h
+
+        def update_and_fetch(self, keys, values):
+            pos, s = self.offset, int(keys.shape[2])
+            self.offset = self.rows  # the buffer's write position
+            out = super().update_and_fetch(keys, values)
+            self.rows = self.offset
+            self.offset = pos + s
+            if self.spans and self.spans[-1][1] == pos:
+                self.spans[-1][1] = pos + s
+            else:
+                self.spans.append([pos, pos + s])
+            return out
+
+        def size(self):
+            return self.rows
+
+        @property
+        def state(self):
+            return self.keys[..., :self.rows, :], self.values[..., :self.rows, :]
+
+        @state.setter
+        def state(self, v):
+            raise NotImplementedError("a HeadKV is never loaded from a saved state")
+
+        def trim(self, n):
+            """Drop the newest n entries — a speculative cycle's, always in
+            the newest span (speculator_np's crops)."""
+            n = min(int(n), self.rows)
+            if n <= 0:
+                return 0
+            a, b = self.spans[-1] if self.spans else (0, 0)
+            if n > b - a or b != self.offset:
+                raise RuntimeError(f"head KV trim of {n} entries crosses a hole "
+                                   f"(spans {self.spans}, next entry {self.offset})")
+            self.spans[-1][1] = b - n
+            if self.spans[-1][1] == a:
+                self.spans.pop()
+            self.rows -= n
+            self.offset -= n
+            return n
+
+        def keep_below(self, n: int) -> None:
+            """Drop every entry at or past n: the tokens after the reuse point
+            are about to change."""
+            kept, rows = [], 0
+            for a, b in self.spans:
+                if a >= n:
+                    break
+                kept.append([a, min(b, n)])
+                rows += min(b, n) - a
+            self.spans, self.rows = kept, rows
+            self.offset = min(self.offset, n)
+
+        @property
+        def entries(self) -> int:
+            return sum(b - a for a, b in self.spans)
+
+    return HeadKV
+
+
+_HEADKV = None
+
+
+def headkv_class():
+    """HeadKV: the head's KV with holes, mlx-lm's KVCache subclassed at first
+    use (mlx-lm is imported lazily here, as everywhere on this engine)."""
+    global _HEADKV
+    if _HEADKV is None:
+        _HEADKV = _headkv_class()
+    return _HEADKV
+
+
 class MTPHeadMLX(nn.Module):
     """The draft head (module docstring), speculator_np's `head`.
     Submodules are named as the checkpoint names them under `mtp.`."""
@@ -279,6 +396,28 @@ class MTPHeadMLX(nn.Module):
 
         self.cache = KVCache()
         self.entries = 0
+
+    def adopt(self, history, start: int) -> None:
+        """This request's head KV with a prefix slot (module docstring, THE
+        HEAD): the slot's `history` (a KVCache or HeadKV of its earlier
+        entries, or None) cut to the entries below `start`, the next entry
+        this request runs, which is the head's `entries` from here on."""
+        cls = headkv_class()
+        if history is None:
+            c = cls()
+        else:
+            c = history if isinstance(history, cls) else cls.of(history)
+            c.keep_below(start)
+        c.offset = start
+        self.cache, self.entries = c, start
+
+    def history(self):
+        """The head's KV for a prefix slot to keep (adopt's input next
+        time), or None when it holds nothing."""
+        c = self.cache
+        if c is None or c.offset == 0:
+            return None
+        return c if isinstance(c, headkv_class()) else headkv_class().of(c)
 
     def crop(self, n: int) -> None:
         if n > 0:
@@ -436,6 +575,12 @@ def load_head(model, args, snap: str, pack_dir: str | None = None,
     return head
 
 
+def moe_head(config: dict) -> bool:
+    """The family's MTP head carries a sparse block (the Qwen3.5 MoE's: its
+    text config routes experts), which MTPHeadMLX does not build."""
+    return bool(E.text_config(config).get("num_experts"))
+
+
 def head_for_engine(model, args, config: dict, snap: str, pack_dir: str | None,
                     path: str | None, fits) -> MTPHeadMLX | None:
     """The head the engine serves with, or None — engines._mtp_head's
@@ -452,8 +597,19 @@ def head_for_engine(model, args, config: dict, snap: str, pack_dir: str | None,
         _warn_once("family", f"MTP requested but {config.get('model_type', '?')} has no MTP "
                              "head — decoding without it")
         return None
+    pinned = spec_env.depth_from_env(10 ** 9) is not None
+    if moe_head(config):
+        # the Qwen3.5 MoE's head is a decoder layer with the family's sparse
+        # block, its experts records in the pack's `mtp/` sub-pack: not
+        # served on this runtime yet (MTPHeadMLX builds the dense layer)
+        line = (f"{config.get('model_type')}'s MTP head is an MoE layer, which the mlx runtime does "
+                "not serve yet")
+        if pinned:
+            raise ValueError(f"{line} (DRINKME_MTP_DEPTH is pinned)")
+        _warn_once("moe", f"{line} — decoding without it")
+        return None
     # a pinned depth (its ceiling is the plan's to judge: none here)
-    if spec_env.depth_from_env(10 ** 9) is not None:
+    if pinned:
         return load_head(model, args, snap, pack_dir, path)
     if not head_tensors(snap):
         _warn_once("nohead", f"{snap} carries no mtp.* tensors — decoding without MTP")

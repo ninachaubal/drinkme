@@ -492,7 +492,9 @@ def test_a_text_request_makes_the_calls_it_always_made(toy, spec, chunk, monkeyp
     for _mod, first, kwargs in rec.calls:
         assert first == "Tensor", rec.calls
         assert "position_ids" not in kwargs and "inputs_embeds" not in kwargs, rec.calls
-        assert set(kwargs) <= {"past_key_values", "use_cache", "cache_position",
+        # `cache`: transformers 5.26's wrapper hands its decoder the cache
+        # under that name (drinkme's own calls still say past_key_values)
+        assert set(kwargs) <= {"past_key_values", "cache", "use_cache", "cache_position",
                                "attention_mask", "logits_to_keep"}, kwargs
 
 

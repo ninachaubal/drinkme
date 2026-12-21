@@ -433,6 +433,7 @@ def test_registry_rows_exist_and_cpu_dense_is_earned_here():
     assert registry.supported(registry.RADIX, 0, registry.GEMV, registry.METAL) is True
     assert registry.supported(registry.RADIX, 0, registry.DENSE, registry.METAL) is True
     assert registry.supported(registry.RADIX, 0, registry.MC, registry.METAL) is True
+    assert registry.supported(registry.RADIX, 0, registry.TILE, registry.METAL) is True
     assert "radix" in registry.describe(registry.RADIX, 0)
 
 

@@ -28,6 +28,9 @@ THE KEY. (tensor_codec, layout, op, kernel):
                          prefill arm, and every bit gate
              GEMV        the M=1 kernel (radix_ops.gemv_fused)
              MC          the multi-column kernel, 2 <= M <= ops.MC_MAX
+             TILE        the tile kernel (metal/tile_radix: 3..32 rows, the
+                         weights decoded into threadgroup memory and
+                         multiplied on the matrix units); Metal only
              ROW_SUBSET  the draft-vocab row selection (radix_ops.gemv_rows:
                          the M=1 GEMV over K of R rows; radix on triton
                          only, every other key keeps the full head)
@@ -45,10 +48,13 @@ THE KEY. (tensor_codec, layout, op, kernel):
                          is a known fact, not an unknown one
              METAL       the MLX arm (drinkme.metal): the radix tensor (metal/
                          gemv_radix's M=1 GEMV, its multi-column GEMV for the
-                         speculative verify's 2..MC_MAX rows, and metal/
+                         speculative verify's 2..MC_MAX rows, metal/
+                         tile_radix's tile kernel for 3..32 rows, and metal/
                          dense_radix's decode-to-weight dispatch whose
                          transient bf16 weight is the prefill's dense arm —
-                         gated by bench/radix_bitpin_mlx.py) and the raw
+                         gated by bench/radix_bitpin_mlx.py and
+                         bench/radix_tile_bitpin_mlx.py; metal/route.py
+                         picks among them) and the raw
                          fallback (engine_mlx
                          .RawLinear: mlx's own bf16 matmul, DENSE only, as on
                          every kernel), nothing else
@@ -56,15 +62,16 @@ THE KEY. (tensor_codec, layout, op, kernel):
 A key NOT in the table is unsupported. That is the conservative direction: a
 new codec or kernel earns its True by having its gate run
 (bench/radix_gemv_bitpin.py, bench/radix_mc_bitpin.py,
-bench/radix_schedule_bitpin.py, bench/radix_bitpin_mlx.py),
+bench/radix_schedule_bitpin.py, bench/radix_bitpin_mlx.py,
+bench/radix_tile_bitpin_mlx.py),
 not by being assumed — and the False rows are written out so that a reader
 can tell "decided against" from "nobody has looked".
 """
 
 from __future__ import annotations
 
-DENSE, GEMV, MC, ROW_SUBSET = "dense", "gemv", "mc", "row_subset"
-OPS = (DENSE, GEMV, MC, ROW_SUBSET)
+DENSE, GEMV, MC, TILE, ROW_SUBSET = "dense", "gemv", "mc", "tile", "row_subset"
+OPS = (DENSE, GEMV, MC, TILE, ROW_SUBSET)
 
 TRITON, CPU, METAL = "triton", "cpu", "metal"
 KERNELS = (TRITON, CPU, METAL)
@@ -98,6 +105,7 @@ TABLE: dict[tuple[str, int, str, str], bool] = {
     (RADIX, 0, MC, TRITON): True,      # radix_ops.gemv_mc — bench/radix_mc_bitpin.py PASS:
     #                                    210 synthetic (tensor, M)
     #                                    cases + the real packs within the oracle bound
+    (RADIX, 0, TILE, TRITON): False,   # no tile kernel on the torch arm (M > MC_MAX is DENSE there)
     (RADIX, 0, ROW_SUBSET, TRITON): True,  # radix_ops.gemv_rows — bench/radix_subset_bitpin.py
     #                                        PASS: its rows are gemv_fused's bit for bit at
     #                                        every table row, spike and row/w4, every profile
@@ -106,6 +114,7 @@ TABLE: dict[tuple[str, int, str, str], bool] = {
     #                                 bit-exact through radix_pack.decode_back_radix
     (RADIX, 0, GEMV, CPU): False,
     (RADIX, 0, MC, CPU): False,
+    (RADIX, 0, TILE, CPU): False,
     (RADIX, 0, ROW_SUBSET, CPU): False,
     (RADIX, 0, DENSE, METAL): True,   # metal.dense_radix — bench/radix_bitpin_mlx.py PASS
     #                                   on an M4: all 65,536 bf16
@@ -120,27 +129,44 @@ TABLE: dict[tuple[str, int, str, str], bool] = {
     #                                   bitwise the M=1 kernel, every profile, paired and
     #                                   unpaired rows, and --mc-pack over a real Qwen3.5-9B
     #                                   pack and its mtp/ head. Prefill (M > 8, or outside
-    #                                   multi_column) is the DENSE row
+    #                                   multi_column) is the DENSE row, or TILE below
+    (RADIX, 0, TILE, METAL): True,    # metal.tile_radix (engine_mlx.RadixLinear, 3..32 rows
+    #                                   where metal/route.py sends them) —
+    #                                   bench/radix_tile_bitpin_mlx.py PASS on the M6: the tile
+    #                                   == its raw-bf16 twin bitwise on all 65,536 bf16
+    #                                   patterns (three profiles, 32/1024 blocks) and on ten
+    #                                   shapes at every M in 3..32, NAX and SG8 backends, the
+    #                                   fp32 sums within the float64 bound, every row the
+    #                                   same bits at every M
     (RADIX, 0, ROW_SUBSET, METAL): False,
     # ---- raw (the fallback: bf16 bits verbatim, swap.RawLinear on torch,
     #      engine_mlx.RawLinear on Metal) --------------------------------------
-    # DENSE is the only op: every M is F.linear / mx.matmul over the resident
-    # bf16 weight — stock's own arithmetic, nothing to gate.
+    # DENSE is the only op this table offers a raw tensor: every M is
+    # F.linear / mx.matmul over the resident bf16 weight, stock's own
+    # arithmetic, nothing to gate. Outside the table, on gfx1151 a codec
+    # tree's raw Linears make their one-row call through the twin's Triton
+    # GEMV over the raw weight (swap.RAW_GEMV "twin"), and on gfx1151 and
+    # gfx1102 `serve --stock`'s through the same kernel (swap.STOCK_GEMV
+    # "triton", swap.stock_linear); DRINKME_RAW_GEMV / DRINKME_STOCK_GEMV
+    # set them back to F.linear.
     (RAW, 0, DENSE, TRITON): True,
     (RAW, 0, GEMV, TRITON): False,
     (RAW, 0, MC, TRITON): False,
+    (RAW, 0, TILE, TRITON): False,
     (RAW, 0, ROW_SUBSET, TRITON): False,
     (RAW, 0, DENSE, CPU): True,
     (RAW, 0, GEMV, CPU): False,
     (RAW, 0, MC, CPU): False,
+    (RAW, 0, TILE, CPU): False,
     (RAW, 0, ROW_SUBSET, CPU): False,
     (RAW, 0, DENSE, METAL): True,   # engine_mlx.RawLinear: the bf16 bits through mx.matmul
     (RAW, 0, GEMV, METAL): False,
     (RAW, 0, MC, METAL): False,
+    (RAW, 0, TILE, METAL): False,
     (RAW, 0, ROW_SUBSET, METAL): False,
 }
 
-_OP_NAMES = {DENSE: "dense decode", GEMV: "M=1 GEMV", MC: "multi-column GEMV",
+_OP_NAMES = {DENSE: "dense decode", GEMV: "M=1 GEMV", MC: "multi-column GEMV", TILE: "tile kernel",
              ROW_SUBSET: "row-subset (draft-vocab) projection"}
 
 

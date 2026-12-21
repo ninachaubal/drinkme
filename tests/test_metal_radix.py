@@ -163,13 +163,16 @@ def test_multi_column_rows_are_bitwise_the_one_row_kernel(profile, shape, m):
         assert np.array_equal(got[j], np.array(rows[j].view(mx.uint16))), f"column {j}"
 
 
-def test_radix_linear_takes_the_multi_column_kernel_only_when_asked():
-    """RadixLinear routes 2..MC_MAX bf16 rows through _GEMV_MC inside
+def test_radix_linear_takes_the_multi_column_kernel_only_when_asked(monkeypatch):
+    """With the tile route off (DRINKME_MLX_TILE=0: e6ed94f's routes)
+    RadixLinear routes 2..MC_MAX bf16 rows through _GEMV_MC inside
     engine_mlx.multi_column() (the verify's scope) and through the dense arm
     everywhere else — a short prefill keeps its bits; above MC_MAX the
-    batch is the dense arm's either way."""
+    batch is the dense arm's either way. The tile route's table is
+    tests/test_metal_tile.py's."""
     from drinkme.serving import engine_mlx
 
+    monkeypatch.setenv("DRINKME_MLX_TILE", "0")
     bits = _weights(48, 2048, seed=23)
     lin = RadixLinear(_pack(bits), path="fused", name="toy")
     x = mx.array(_bf16_of_f32(np.random.default_rng(24).standard_normal((1, 5, 2048))
@@ -256,14 +259,20 @@ def test_registry_rows_are_earned():
     assert registry.supported(registry.RADIX, 0, registry.DENSE, registry.METAL)
     assert registry.supported(registry.RADIX, 0, registry.GEMV, registry.METAL)
     assert registry.supported(registry.RADIX, 0, registry.MC, registry.METAL)
+    assert registry.supported(registry.RADIX, 0, registry.TILE, registry.METAL)
     registry.refuse_unless_metal_dense({"codec": "radix", "format_version": 1, "layout": 0}, "x")
 
 
-def test_end_to_end_toy_qwen3_radix_pack_fused_vs_reference():
+@pytest.mark.parametrize("tile", ["0", "1"])
+def test_end_to_end_toy_qwen3_radix_pack_fused_vs_reference(tile, monkeypatch):
     """load_compressed_mlx over a toy radix pack on both paths: every packed
-    Linear a RadixLinear; prefill (M>1, the dense arm) logits BITWISE the
-    reference; the decode step (M=1, the fused GEMV) within bf16 tolerance
-    with the same argmax; 12 greedy tokens equal."""
+    Linear a RadixLinear; with the tile route off (DRINKME_MLX_TILE=0)
+    prefill (M>1, the dense arm) logits BITWISE the reference; with it on,
+    the short prompt's prefill is the tile kernel's (3..32 rows), within bf16
+    tolerance of the reference with the same argmax; the decode step (M=1,
+    the fused GEMV) within bf16 tolerance with the same argmax; 12 greedy
+    tokens equal."""
+    monkeypatch.setenv("DRINKME_MLX_TILE", tile)
     root = os.environ.get("DRINKME_RADIX_MLX_TOY")
     if not root or not os.path.isdir(os.path.join(root, "pack")):
         pytest.skip("DRINKME_RADIX_MLX_TOY unset (a toy Qwen3 radix pack: model/ + pack/)")
@@ -281,7 +290,12 @@ def test_end_to_end_toy_qwen3_radix_pack_fused_vs_reference():
     lf = fused.model(mx.array([ids], dtype=mx.int32))[0]
     lr = ref.model(mx.array([ids], dtype=mx.int32))[0]
     mx.eval(lf, lr)
-    assert np.array_equal(np.array(lf.view(mx.uint16)), np.array(lr.view(mx.uint16)))
+    if tile == "0":
+        assert np.array_equal(np.array(lf.view(mx.uint16)), np.array(lr.view(mx.uint16)))
+    else:
+        assert 3 <= len(ids) <= 32
+        a, b = np.array(lf.astype(mx.float32)), np.array(lr.astype(mx.float32))
+        assert np.allclose(a, b, rtol=2e-2, atol=2e-2) and np.array_equal(a.argmax(-1), b.argmax(-1))
     cf, cr = make_prompt_cache(fused.model), make_prompt_cache(ref.model)
     fused.model(mx.array([ids], dtype=mx.int32), cache=cf)
     ref.model(mx.array([ids], dtype=mx.int32), cache=cr)

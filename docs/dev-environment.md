@@ -84,7 +84,7 @@ working server. Leave it alone:
 
 - `causal-conv1d unavailable — expected on ROCm` is expected. FLA supplies the
   delta-rule fast path; causal-conv1d is a CUDA-only dependency not shipped here.
-  Transformers 5.19 says the same once per process, for `causal_conv1d_fn` and
+  Transformers 5.26 says the same once per process, for `causal_conv1d_fn` and
   `causal_conv1d_update` ("is falling back to its reference PyTorch
   implementation"); the boot log's `[drinkme] deltanet prefill convolution:`
   line says what the prefill convolution runs.

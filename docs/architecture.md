@@ -26,11 +26,11 @@ public flags and fields that use different names from the implementation.
 | **Engine string** vs `Engine` | Two different things. The **engine string** is the record's `environment.engine`, naming what ran the arms — `drinkme <semver> / <runtime> <version> / …`, with the kernel routes as segments on torch ([bench](bench.md#the-engine-string)). `Engine` is the serving Protocol every runtime's engine implements (`HFEngine`, `MLXEngine`, `FakeEngine`), the seam bench's A/B and the HTTP layer share. | [`bench.py`](../src/drinkme/bench.py) (`engine_string`, `parse_engine`), [`serving/engine.py`](../src/drinkme/serving/engine.py) |
 | **SDPA backend** | Which of torch's scaled-dot-product-attention kernels (`flash`, `mem_efficient`, `cudnn`, `math`) the machine actually runs — torch's own word, kept with its adjective everywhere it appears. *Where:* `sdpa.py` (`probe_backends`, the self-test), the boot log, the [ROCm](rocm.md#attention-setup) page. | [`sdpa.py`](../src/drinkme/sdpa.py) |
 | **Kernel** (`kernel`) / compute path | The registry's `kernel` key: `triton` (torch on CUDA and ROCm), `cpu` (the CPU route, `F.linear` over the decoded weight), or `metal` (MLX). The registry's `op` — `dense`, `gemv`, `mc`, `row_subset` — is the M dispatch within a kernel. **Compute path** is the MLX engine's `fused` / `reference` switch (`RadixLinear.path`, `DRINKME_MLX_PATH`, `drinkme.computePath`); both run the `metal` kernel. | `codec/registry.py`, [`serving/engine_mlx.py`](../src/drinkme/serving/engine_mlx.py) |
-| **Kernel route** | The five kernel choices `serving/kernel_route.py` makes once per model load, the same for `serve`, `serve --stock` and every bench arm: the DeltaNet recurrence, the DeltaNet prefill convolution, the narrow GEMV, the stock GEMV and the raw GEMV. Each has an env var, a boot line, an engine-string segment and a raw routing key ([names by surface](serve-kernels.md#kernel-routes-by-name)). | [`serving/kernel_route.py`](../src/drinkme/serving/kernel_route.py), [serving kernels](serve-kernels.md) |
+| **Kernel route** | The seven kernel choices `serving/kernel_route.py` makes once per model load, the same for `serve`, `serve --stock` and every bench arm: the DeltaNet recurrence, the DeltaNet prefill convolution, the Mamba2 prefill, the narrow GEMV, the stock GEMV, the raw GEMV and, on an MoE model, the stock experts. Each has an env var, a boot line, an engine-string segment and a raw routing key ([names by surface](serve-kernels.md#kernel-routes-by-name)). The same call binds an MoE family's stable router ([MoE router](serve-kernels.md#moe-router)), with a boot line and a routing key only, and the fused decode kernels ([fused decode kernels](serve-kernels.md#fused-decode-kernels)), with a switch each, a boot line, an engine-string segment and a routing key when any ran. | [`serving/kernel_route.py`](../src/drinkme/serving/kernel_route.py), [serving kernels](serve-kernels.md) |
 | **Installation lane** | Which source of accelerator packages the bootstrap installs and self-tests: `cuda`, `therock` (TheRock wheels), `official` (PyTorch's ROCm wheel), or `metal` (mlx, with torch's CPU wheel for packing). The lane names a source; the uv dependency group it installs is named in `LANES`, and for two lanes it is not the lane's name: `cuda` → `cuda`, `therock` → `rocm` (gfx1151 only; other TheRock targets get an install line, not a group), `official` → `rocm-official`, `metal` → `metal`. The self-test checks runtime and kernel operation on that machine. Model support and performance need separate tests. | [`bootstrap.py`](../src/drinkme/bootstrap.py) (`LANES`, `choose_lane`), [hardware](hardware.md), [ROCm](rocm.md#install-lanes) |
 | **Menu** | The models drinkme knows by name: `suggest.MODELS`, each with an HF repo and a pinned revision. A menu entry carries no sizes: a pick reads a model's BF16 size from its checkpoint's safetensors metadata, and its compressed size from a pack on the machine, or estimates it as the BF16 size times the profile's ratio (`suggest.sizes`). `--model` takes a menu name or any HF repo; a bare `serve` or `bench` ranks the menu against the machine's memory, and only models marked `auto_eligible` are candidates; the rest run only when asked for by name. "Suite" means the CPU test suite, not this. | [`suggest.py`](../src/drinkme/suggest.py), [models](models.md) |
 | **Benchmark arm** | One of the three representations `drinkme bench` loads in isolation: `stock`, `twin`, `compressed`. What each arm is depends on the runtime. **Stock** is the runtime's own BF16 path over the unmodified checkpoint: drinkme's own on torch (with the box's [stock GEMV](serve-kernels.md#stock-gemv) for one-row calls), mlx-lm's on MLX. **Twin** on torch is `RadixTwinLinear` — raw BF16 through the compressed arm's own kernels with the decode replaced by a load of the raw weight, so at any one launch schedule it is order-matched to the codec's kernel; it runs at the box's twin rows where they are measured ([launch schedule](pack-format.md#the-launch-schedule)), the compressed tensor's row elsewhere; on MLX it is `RadixTwinLinear`, the reference compute path's matmul over the pack decoded once at load (bitwise the CPU oracle), a correctness check, not a bandwidth control. The torch twin publishes `twin_decode_tok_s` and `twin_weights_gb`, a diagnostic the results site does not plot (it divides by stock); the MLX twin publishes no metric. **Compressed** is the pack on drinkme's runtime. `/v1/models` also reports `drinkme.arm`: `compressed`, or `stock` under `--stock` on either runtime. Bench times its own greedy loop, never the server. | [`arms.py`](../src/drinkme/arms.py), [`arms_mlx.py`](../src/drinkme/arms_mlx.py), [`codec/swap.py`](../src/drinkme/codec/swap.py), [bench](bench.md) |
-| **Prefix cache / prefix slot** | The **prefix cache** is the feature: a later prompt that extends a cached conversation, or shares a prefix with it, reuses its state instead of re-prefilling; a **context checkpoint** is a snapshot of the state a rewind cannot reach, which serves the second case. A **prefix slot** is its unit: one whole cache state — a `StaticCache` plus the token ids whose KV it holds. `--prefix-slots N` keeps N slots warm, and `0` turns the cache off (`/health` reports `slots: 0`); an evicted slot goes to disk (`DRINKME_SLOT_DIR`). Slots are not batching: the HTTP layer holds one generation lock and a second request waits. | [`serving/engines.py`](../src/drinkme/serving/engines.py), [`serving/slotstore.py`](../src/drinkme/serving/slotstore.py), [`serving/ctx_checkpoints.py`](../src/drinkme/serving/ctx_checkpoints.py), [prefix cache](serve-prefix-slots.md) |
+| **Prefix cache / prefix slot** | The **prefix cache** is the feature: a later prompt that extends a cached conversation, or shares a prefix with it, reuses its state instead of re-prefilling; a **context checkpoint** is a snapshot of the state a rewind cannot reach, which serves the second case. A **prefix slot** is its unit: one whole cache state — a `StaticCache` (on the mlx runtime, mlx-lm's per-layer cache list) plus the token ids whose KV it holds. `--prefix-slots N` keeps N slots warm, and `0` turns the cache off (`/health` reports `slots: 0`); an evicted slot goes to disk (`DRINKME_SLOT_DIR`). Slots are not batching: the HTTP layer holds one generation lock and a second request waits. | [`serving/prefix_slots.py`](../src/drinkme/serving/prefix_slots.py) (the picker both runtimes use), [`serving/engines.py`](../src/drinkme/serving/engines.py), [`serving/slotstore.py`](../src/drinkme/serving/slotstore.py), [`serving/ctx_checkpoints.py`](../src/drinkme/serving/ctx_checkpoints.py), [`serving/prefix_mlx.py`](../src/drinkme/serving/prefix_mlx.py), [prefix cache](serve-prefix-slots.md) |
 | **Speculation** | Drafting several tokens and verifying them in one forward. A **proposer** drafts: the MTP head or n-gram lookup, picked by `--spec off\|mtp\|ngram\|ngram+mtp\|auto` (`DRINKME_SPEC`; `off` is the only off switch). Drafts are **proposed**; those the verify pass keeps are **accepted** (`drinkme_spec_proposed_tokens_total` / `_accepted_`, both proposers). The adaptive **bail** hands a request to serial decode when the MTP head's rolling acceptance falls below the floor, and **re-arm** resumes drafting after a serial stretch. The `DRINKME_MTP_*` variables and the `drinkme_mtp_*` metrics are MTP-only. | [`serving/mtp.py`](../src/drinkme/serving/mtp.py), [`serving/ngram.py`](../src/drinkme/serving/ngram.py), [speculation](serve-speculation.md) |
 | **Thinking** | drinkme's word for a model's reasoning channel. `reasoning*` appears only in OpenAI wire fields (`reasoning_content`, `reasoning`, `reasoning_effort`); Anthropic's is `thinking`. `/v1/models`' `capabilities.thinking` is `open`, `closed`, `always` or `none` ([defined there](serve.md#get-v1models)), and `thinkingSwitch` names the request field that turns it off. | [`serving/capability.py`](../src/drinkme/serving/capability.py), [`serving/think.py`](../src/drinkme/serving/think.py) |
 | **Vision tower, image run** | The **vision tower** is a model's image encoder: the ViT and whatever maps its output into the text model's embeddings (gemma-4's `embed_vision`; Muse-Glimmer's adapter and projection). It is built beside the text model in the served tree (`arms._VISION_TOWERS`, every subtree at the checkpoint's own path), packed with it, and left out under `DRINKME_VISION=0`. An image's **run** is the placeholder tokens its expansion puts in the prompt, markers excluded; the tower's output replaces their embeddings. A run is **causal** or **bidirectional** in the text model (`vision.Tower.bidirectional`), and that one fact decides how it may be prefilled. *Where:* `capabilities.vision` / `imageInput` on `/v1/models`; the `vision` block in `meta.json`; `[drinkme] image input:` at boot. | [`serving/vision.py`](../src/drinkme/serving/vision.py), [`serving/image_prompt.py`](../src/drinkme/serving/image_prompt.py), [`arms.py`](../src/drinkme/arms.py), [image input](serve.md#image-input) |
@@ -47,6 +47,12 @@ public flags and fields that use different names from the implementation.
 | **Generation lock** | The one lock the HTTP layer holds while a request generates; a second request waits for it. `/health`, `/metrics`, `/v1/models` and `/tokenizer_info` do not take it. | [`serving/http.py`](../src/drinkme/serving/http.py) |
 | **Launch schedule / launch table** | The **launch schedule** is the (blocks per program, warps) each radix tensor's M=1 GEMV and mc kernels run at, chosen at load (`radix_schedule.select`) and never stored in a pack. The **launch table** is its measured rows, keyed by box class, compression profile family and shape class. `DRINKME_RADIX_SCHEDULE` overrides it for A/B runs. | [`codec/radix_schedule.py`](../src/drinkme/codec/radix_schedule.py), [pack format](pack-format.md#the-launch-schedule) |
 | **Near-tie** | Two top logits close enough that a different accumulation order can flip the greedy pick. It is why two correct greedy runs over the same weights (say, compressed and `--stock`, or speculation on and off) can produce different transcripts. | [method](method.md#numerical-behavior) |
+| **Expert record** | An MoE model's fused experts parameter packed as one ordinary format-1 radix tensor `[S × R, C]`: S expert slots of R rows each (the shared expert, where the family has one, as the last slot), one directory, stream and palette. Radix rows decode independently, so expert e is rows [eR, (e+1)R) and a decode step reads only the routed experts' rows. A pack's `meta.json` `experts` block names the records. | [`codec/experts.py`](../src/drinkme/codec/experts.py), [`codec/swap_experts.py`](../src/drinkme/codec/swap_experts.py) (`CompressedExperts`), [expert records](pack-format.md#expert-records) |
+| **Tokenizer engine** | What turns text into token ids for a loaded tokenizer: toks where it qualifies by load-time probes against the model's Hugging Face tokenizer, else that tokenizer, with the same ids. `DRINKME_TOKENIZER=auto\|toks\|hf` chooses. Decoding, special-token ids and the chat template stay on the Hugging Face tokenizer. | [`serving/tokenizer_engine.py`](../src/drinkme/serving/tokenizer_engine.py), [tokenizer engine](models.md#tokenizer-engine) |
+| **Twin floor** | The agreement gates' reference: the twin arm's mean KL and top-1 against stock, the drift that changing kernels alone causes (floor B; floor A is stock against itself). The MoE parity gate passes a compressed arm whose mean KL is within 2× the twin floor's, top-1 within 0.5 points, no prompt above 10×. | [`bench/moe_agreement.py`](../bench/moe_agreement.py), [MoE models](bench.md#moe-models) |
+| **Transient** | A temporary BF16 copy of a packed weight, decoded for a multiply the decode kernels do not cover and dropped after it: a long prefill (from 9 rows on torch, past 32 on Metal) and an MoE layer above its prefill switch. The fit check charges an MoE layer's. | [`codec/swap.py`](../src/drinkme/codec/swap.py), [`codec/swap_experts.py`](../src/drinkme/codec/swap_experts.py), [method](method.md#the-method) |
+| **QSA indexer** | The Qwen4 preview's sparse-attention indexer, which picks the key blocks each query attends to beyond a dense window: drinkme's batched route or transformers' loop (`DRINKME_QSA=reference`). | [`serving/qsa.py`](../src/drinkme/serving/qsa.py), [QSA indexer](serve-kernels.md#qsa-indexer) |
+| **N-gram table placement** | Where the Qwen4 preview's PLE n-gram embedding table is served: `mapped`, its rows read per lookup from the pack's file (the Linux default), or `device`. One function decides it for the loader, the fit charge and the bench; `DRINKME_NGRAM_TABLE` sets it. | [`serving/ngram_layout.py`](../src/drinkme/serving/ngram_layout.py) (`placement`), [`serving/ngram_table.py`](../src/drinkme/serving/ngram_table.py), [Qwen4's n-gram table](models.md#qwen4s-n-gram-table) |
 
 ## Flows
 
@@ -149,7 +155,14 @@ bench.run
   defines `skeleton`, `ckpt_to_skel`, and `load_cpu`, which `codec/pack.py`
   and `serving/engines.py` import; `snapshot_dir`/`resolve_source` are
   re-exported from `serving/checkpoint.py`. Packing, serving, and bench walk
-  the same module tree.
+  the same module tree. Its per-family tables are what a new family touches
+  first: `_TEXT_WRAP` (the checkpoint's prefix for the text tree, one pair or
+  several; nemotron_h's `backbone.` is the tree's `model.`), `_NON_TEXT_TOWERS`
+  (what the tree never builds and the walker skips: `mtp`), `_TREE_BUILDERS`
+  (a tree the auto classes cannot build from the config alone; empty, the
+  seam for Bolt-74B-A9B's per-layer `block_configs`) and `_DT_LIMIT` (the
+  Mamba2 `time_step_limit` every nemotron_h tree serves, `(0, inf)`, applied
+  by `skeleton` and `load_cpu` alike).
 - **`serve.py` vs `serving/http.py`.** `serve.py` validates inputs and constructs
   the engine through `check_pack_dir`, `ensure_pack`, `resolve_device`,
   `resolve_runtime`, `build_engine`. `http.py` is transport, the generation
@@ -190,7 +203,14 @@ bench.run
   published packs, the lookup, download and install `serve` runs on a cache
   miss ([published packs](serve.md#published-packs)).
 - **`codec/radix_gpu.py`, `radix_kernel_gpu.py`, `radix_ops.py`**: the Triton
-  radix kernels and the ops that launch them. **`codec/radix_native.*`**: the
+  radix kernels and the ops that launch them. **`codec/experts.py`**: expert
+  records, torch-free, and the families whose experts pack
+  (`EXPERT_FAMILIES`) in each family's layout (`fused_params`: gated, or
+  non-gated for nemotron_h), with the shared expert a record may carry last
+  (`SHARED_EXPERTS`) ([expert records](pack-format.md#expert-records)).
+  **`codec/swap_experts.py`**: `CompressedExperts`, an MoE layer's experts
+  served off their records, and the block forward that runs a shared expert
+  as slot k+1 ([serving them](pack-format.md#serving-expert-records)). **`codec/radix_native.*`**: the
   C++ CPU encoder. **`codec/decode.py`**: the narrow Linears' BF16 GEMV.
   **`ops.py`**: `MC_MAX`, importable without Triton.
 - **`metal/`**: the Metal radix kernels.
@@ -199,10 +219,23 @@ bench.run
   attention. **`deltanet.py`, `deltanet_conv.py`, `kernel_route.py`**: the
   DeltaNet kernels and the routine that picks every kernel
   ([serving kernels](serve-kernels.md)).
+- **`serving/qsa.py`**: qwen4_exp's and qwen4_moe's QSA indexer: transformers' selection
+  with its scoring chunked, and exact dense attention while a forward's
+  queries see at most budget + ratio - 1 tokens. The QSA layers'
+  live-window cache layer, which rewinds by length to any position, is
+  `kvcache.LiveStaticCompressedLayer` ([QSA indexer](serve-kernels.md#qsa-indexer)).
+- **`serving/ngram_table.py`, `ngram_layout.py`**: the Qwen4 PLE n-gram
+  table's placement: read per lookup from the checkpoint file
+  (`MappedTable`), the default on Linux, or on the device
+  (`DRINKME_NGRAM_TABLE`). `ngram_layout.placement` decides it for the
+  loader, the fit charge and the bench and gate scripts; the layout half is
+  torch-free, for the fit charge ([Qwen4's n-gram table](models.md#qwen4s-n-gram-table)).
 - **`serving/mtp.py`, `ngram.py`, `speculative.py`, `draft_vocab.py`**:
   speculative decoding ([speculation](serve-speculation.md)).
-- **`serving/kvcache.py`, `slotstore.py`, `ctx_checkpoints.py`, `sleep.py`**:
-  the prefix slot's cache, its disk tier, its context checkpoints, and
+- **`serving/prefix_slots.py`, `kvcache.py`, `slotstore.py`, `ctx_checkpoints.py`,
+  `prefix_mlx.py`, `sleep.py`**: the slot and its picker (torch- and mlx-free,
+  shared by both runtimes), the prefix slot's cache, its disk tier, its
+  context checkpoints, the same cache surfaces over mlx-lm's caches, and
   sleep/wake ([prefix slots](serve-prefix-slots.md), [sleep](serve-sleep.md)).
 - **`serving/suffix_cache.py`**: `--suffix-cache`, off by default: the
   matching rule, the RoPE shift and the cache moves that
@@ -212,14 +245,30 @@ bench.run
   `detok.py`, `constrain.py`**: tool calls, control tokens, the reasoning
   split, streaming detokenization, and constrained JSON output
   ([tool formats](serve-tool-formats.md)).
-- **`serving/kernel_route.py`, `deltanet.py`, `deltanet_conv.py`**: the kernel
-  route for each loaded operation, including the DeltaNet recurrence and
-  convolution.
+- **`serving/template.py`, `qwen4_chat.py`, `vendor/qwen4/`**: messages to prompt ids: the
+  family's chat template through `apply_chat_template`, rendered to a string
+  and encoded by the tokenizer engine, except Qwen4-35B-A3B's, rendered by
+  the model's own chat encoder (vendored unchanged) over toks or HF
+  tokenizers ([Qwen4 chat prompts](models.md#qwen4-chat-prompts)).
+- **`serving/tokenizer_engine.py`**: text to ids for every family, toks
+  where its load-time probes equal the Hugging Face tokenizer's ids, else
+  the Hugging Face tokenizer, attached to each tokenizer
+  `checkpoint.tokenizer` loads ([tokenizer engine](models.md#tokenizer-engine)).
+- **`serving/kernel_route.py`, `deltanet.py`, `deltanet_conv.py`,
+  `moe_router.py`, `mamba.py`, `mamba_prefill.py`**: the kernel route for
+  each loaded operation, including the DeltaNet recurrence and convolution,
+  the MoE routers' stable selection (softmax, and nemotron_h's sigmoid
+  router), the Mamba2 mixers' boot line and their prefill on FLA's kernels. **`serving/fusion.py`, `fusion_kernels.py`**: the fused
+  decode kernels the same route binds, one Triton launch for each of
+  transformers' RMSNorm, one-token attention, router and GatedDeltaNet
+  chains, three for a Mamba2 mixer's one-token step
+  ([fused decode kernels](serve-kernels.md#fused-decode-kernels)).
 - **`serving/vision.py`**: image input, torch-free up to the tower: the
   sources (data URLs, the http(s) fetch, `file://` paths), the limits and
   their named errors, decoding, and each architecture's preprocessing, a
-  registry keyed by `config.json`'s `model_type` (Qwen3.5, gemma-4,
-  Muse-Glimmer), each reproducing its transformers processor bit for bit.
+  registry keyed by `config.json`'s `model_type` (Qwen3.5 and the Qwen3.5
+  MoE, gemma-4, Muse-Glimmer), each reproducing its transformers processor
+  bit for bit.
   Then the engine's side: `Tower` (where the tower sits, its placeholder and
   markers, M-RoPE or 1-D positions, and `bidirectional`),
   `bounded_attention` (the ViT's attention in dispatches of at most

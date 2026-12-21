@@ -414,6 +414,15 @@ def test_acceptance_window_trips_at_the_floor_once_and_not_before():
     assert not any(w.observe(0, 4) for _ in range(20))
 
 
+def test_acceptance_window_defaults_are_the_decided_bail():
+    """A window built without arguments is the decided bail (spec_env's
+    BAIL_WINDOW / BAIL_FLOOR, which both engines read), not older values."""
+    from drinkme.serving import spec_env
+
+    w = AcceptanceWindow()
+    assert (w.size, w.floor) == (spec_env.BAIL_WINDOW, spec_env.BAIL_FLOOR) == (64, 0.08)
+
+
 def _spy_speculator(monkeypatch):
     """The Speculator an engine builds next, captured for its stats."""
     box = {}

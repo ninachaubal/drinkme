@@ -221,6 +221,34 @@ def register() -> None:
         ALL_ATTENTION_FUNCTIONS.register("sdpa", _dispatch(fn))
 
 
+def _mask_passthrough(inner):
+    def causal_or_live(*args, **kwargs):
+        mask = kwargs["attention_mask"] if "attention_mask" in kwargs else (args[2] if len(args) > 2 else None)
+        if isinstance(mask, dict) and isinstance(mask.get("full_attention"), LiveLength):
+            return mask["full_attention"]
+        return inner(*args, **kwargs)
+
+    causal_or_live.__wrapped__ = inner
+    return causal_or_live
+
+
+def register_masks(model) -> None:
+    """Wrap `create_causal_mask` in each modeling module of `model`'s tree
+    so a static step's mapping (mask_mapping) comes back as its marker.
+    transformers 5.19's Qwen3Model takes a prepared mapping as it is (it
+    checks for a dict first); Qwen3MoeModel always builds its mask from the
+    attention_mask it is given, and over a dict that raised AttributeError
+    ('dict' object has no attribute 'ndim'), so the MoE family could take
+    no static step. Every other mask passes through to transformers'
+    builder. Idempotent."""
+    modules = getattr(model, "modules", None)  # a stub tree (tests) has none
+    for name in {type(m).__module__ for m in modules()} if modules is not None else ():
+        mod = sys.modules.get(name)
+        fn = getattr(mod, "create_causal_mask", None) if name.startswith("transformers.") else None
+        if callable(fn) and getattr(fn, "__name__", "") != "causal_or_live":
+            mod.create_causal_mask = _mask_passthrough(fn)
+
+
 # ----------------------------------------------------------- the step --
 
 
@@ -234,18 +262,47 @@ def _layer_kinds(model) -> list | None:
     return getattr(text, "layer_types", None)
 
 
+# The layer kinds of a hybrid that hold no cache state: nemotron_h's MoE and
+# MLP blocks. transformers 5.26's cache gives each one a DummyLayer
+# (cache_utils.DummyLayer: "layers that do not need any cache"), where 5.19
+# gave an empty LinearAttentionLayer; NemotronHBlock calls those mixers
+# without a mask.
+STATELESS_KINDS = ("moe", "mlp")
+
+
 def mask_mapping(model, marker: LiveLength) -> dict:
     """The attention-mask mapping a static step passes: the marker for the
-    full-attention layers, None for linear attention (DeltaNet takes none)."""
+    full-attention layers, None for linear attention (DeltaNet and Mamba2
+    take none) and for the stateless kinds."""
     kinds = _layer_kinds(model) or ["full_attention"]
     out = {}
     for kind in set(kinds):
         if kind == "full_attention":
             out[kind] = marker
-        elif kind == "linear_attention":
+        elif kind == "linear_attention" or kind in STATELESS_KINDS:
             out[kind] = None
         else:
             raise Unsupported(f"a {kind} layer")
+    return out
+
+
+def _stateless(model, cache) -> set:
+    """Indices of `cache`'s layers that are a stateless kind's empty
+    placeholder (STATELESS_KINDS), by the model's layer_types: a DummyLayer,
+    or an empty LinearAttentionLayer."""
+    from transformers.cache_utils import DummyLayer, LinearAttentionCacheLayerMixin
+
+    kinds = _layer_kinds(model) or []
+    out = set()
+    for i, (kind, layer) in enumerate(zip(kinds, cache.layers)):
+        if kind in STATELESS_KINDS and isinstance(layer, DummyLayer):
+            out.add(i)
+            continue
+        if kind not in STATELESS_KINDS or not isinstance(layer, LinearAttentionCacheLayerMixin):
+            continue
+        if any(t is not None for t in (*layer.conv_states.values(), *layer.recurrent_states.values())):
+            raise Unsupported(f"a state on layer {i}, a {kind} layer")
+        out.add(i)
     return out
 
 
@@ -261,24 +318,39 @@ class StaticStep:
     def __init__(self, model, cache, rows: int, forward: Callable, max_rows: int | None = None):
         from transformers.cache_utils import LinearAttentionCacheLayerMixin
 
-        from .kvcache import LiveStaticLayer
+        from .kvcache import LiveStaticCompressedLayer, LiveStaticLayer
 
         layers = [layer for layer in cache.layers if isinstance(layer, LiveStaticLayer)]
-        linear = [layer for layer in cache.layers if isinstance(layer, LinearAttentionCacheLayerMixin)]
-        others = [layer for layer in cache.layers
-                  if not isinstance(layer, (LiveStaticLayer, LinearAttentionCacheLayerMixin))]
+        # a compressed (QSA) layer keeps a compression tail, raw states and
+        # counts beside its KV (kvcache.LiveStaticCompressedLayer): restore()
+        # moves a layer's counter and window, not those, and the layer's
+        # update writes its counts at an offset read from the Python int, which
+        # a captured graph would replay at the capture's position. (Its kind,
+        # indexed_attention, has no mask below either: this is the refusal
+        # that stays when it gets one.)
+        if any(isinstance(layer, LiveStaticCompressedLayer) for layer in layers):
+            raise Unsupported("a compressed (QSA) cache layer, whose tail and counts the step "
+                              "does not restore")
+        # a stateless kind's empty placeholder (nemotron_h's MoE layers) is
+        # neither attention nor a state to snapshot
+        skip = _stateless(model, cache)
+        linear = [layer for i, layer in enumerate(cache.layers)
+                  if isinstance(layer, LinearAttentionCacheLayerMixin) and i not in skip]
+        others = [layer for i, layer in enumerate(cache.layers) if i not in skip
+                  and not isinstance(layer, (LiveStaticLayer, LinearAttentionCacheLayerMixin))]
         if not layers or others:
-            raise Unsupported("a cache layer other than LiveStaticLayer or DeltaNet's: "
+            raise Unsupported("a cache layer other than LiveStaticLayer or a linear-attention layer: "
                               + ", ".join(sorted({type(layer).__name__ for layer in others})))
         if not all(layer.is_initialized for layer in layers):
             raise Unsupported("an unwritten cache")
-        # DeltaNet's conv and recurrent states are updated with copy_ (static
-        # addresses: a captured graph keeps reading and writing the same
-        # tensors); a layer recording its past re-binds them instead
+        # DeltaNet's and Mamba2's conv and recurrent states are updated with
+        # copy_ at one token (static addresses: a captured graph keeps
+        # reading and writing the same tensors); a layer recording its past
+        # re-binds them instead
         if any(layer.record_past or layer.conv_states.get(0) is None
                or layer.recurrent_states.get(0) is None or not layer.has_previous_state.get(0)
                for layer in linear):
-            raise Unsupported("a DeltaNet state that is unwritten or re-bound per step")
+            raise Unsupported("a linear-attention state that is unwritten or re-bound per step")
         # the cache weakly: the cache keeps its steps (_step), and a strong
         # reference back would make the pair a cycle that outlives the slot
         # that dropped it, graphs and KV included, until the cyclic GC runs
@@ -300,6 +372,7 @@ class StaticStep:
         self.graph = None
         self.out = None
         register()
+        register_masks(model)
 
     @property
     def cache(self):
@@ -321,8 +394,10 @@ class StaticStep:
 
     def snapshot(self) -> tuple:
         """What a run changes: the full-attention lengths, and a copy of
-        each DeltaNet layer's conv and recurrent state (they cannot rewind)."""
-        return (self._lengths(), [(layer.conv_states[0].clone(), layer.recurrent_states[0].clone())
+        each DeltaNet layer's conv and recurrent state (they cannot rewind)
+        and its token count (transformers 5.26's cumulative_length_linear)."""
+        return (self._lengths(), [(layer.conv_states[0].clone(), layer.recurrent_states[0].clone(),
+                                   layer.cumulative_length_linear.clone())
                                   for layer in self.linear])
 
     def restore(self, snap: tuple) -> None:
@@ -333,9 +408,10 @@ class StaticStep:
         for layer, n in zip(self.layers, lengths):
             layer.cumulative_length.fill_(n)
             layer.live = n
-        for layer, (conv, rec) in zip(self.linear, states):
+        for layer, (conv, rec, count) in zip(self.linear, states):
             layer.conv_states[0].copy_(conv)
             layer.recurrent_states[0].copy_(rec)
+            layer.cumulative_length_linear.copy_(count)
 
     def eager(self):
         """The static step, not captured: the gate's reference for replay."""

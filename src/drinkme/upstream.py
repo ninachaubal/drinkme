@@ -49,12 +49,20 @@ RECEIPT_VERSION = 1
 HUB_TIMEOUT_S = 30.0
 _CHUNK = 16 << 20
 
-# model_type -> (checkpoint prefix, skeleton prefix): arms._TEXT_WRAP, copied
-# rather than imported because arms imports torch at module scope and this
-# module runs on the MLX lane too; tests/test_upstream.py pins the two equal.
-_TEXT_WRAP: dict[str, tuple[str, str]] = {
+# model_type -> (checkpoint prefix, skeleton prefix), or a tuple of such
+# pairs tried in order: arms._TEXT_WRAP, copied rather than imported because
+# arms imports torch at module scope and this module runs on the MLX lane
+# too; tests/test_upstream.py pins the two equal.
+_TEXT_WRAP: dict[str, tuple] = {
     "qwen3_5": ("model.language_model.", "model."),
     "qwen3_5_text": ("model.language_model.", "model."),
+    "qwen3_5_moe": ("model.language_model.", "model."),
+    "qwen3_5_moe_text": ("model.language_model.", "model."),
+    "qwen4_exp": ("model.language_model.", "model."),
+    "qwen4_exp_text": ("model.language_model.", "model."),
+    "qwen4_moe": ("model.language_model.", "model."),
+    "qwen4_moe_text": ("model.language_model.", "model."),
+    "nemotron_h": ("backbone.", "model."),
 }
 
 
@@ -196,15 +204,23 @@ class _Part:
     dtype: str
     shape: list
     nbytes: int
-    source: tuple  # ("trunk" | "mtp", pack name) or ("embedded", remainder name)
+    source: tuple  # ("trunk" | "mtp", pack name), ("embedded", remainder name) or
+                   # ("expert" | "mtp-expert", record name, first row, stop row)
     note: str | None = None
 
 
 class _Pack:
     """What one pack can put into a rebuilt shard: its trunk and `mtp/`
-    tensors by pack name, and the remainder's tensors by checkpoint name."""
+    tensors by pack name, the remainder's tensors by checkpoint name, and
+    rows of its expert records (codec/experts.py) for the checkpoint
+    tensors that hold them: a fused 3D tensor is a whole record, a
+    per-expert piece (Qwen3-30B-A3B's) a row range of one. The `mtp/`
+    sub-pack's own records (an MoE head's: codec/experts.HEAD_EXPERT_PARTS,
+    Ornith-1.5-35B-A3B's per expert, Qwen3.6-35B-A3B's fused) map the head's
+    checkpoint tensors the same way."""
 
     def __init__(self, pack_dir: str, meta: dict):
+        from .codec.experts import family_parts, head_parts, records_of_block
         from .codec.pack import (EMBED_SUBDIR, REMAINDER_FILE, embedded_dir, mtp_pack_dir,
                                  read_mtp_meta)
 
@@ -223,6 +239,39 @@ class _Pack:
         self.model_type = cfg.get("model_type")
         text = cfg.get("text_config") or cfg
         self.tied = bool(text.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False)))
+        self.records = records_of_block(meta.get("experts"), pack_dir)
+        self.expert_parts = family_parts(self.model_type)
+        self.mtp_records = records_of_block((self.mtp_meta or {}).get("experts"), self.mtp_dir)
+        self.mtp_parts = head_parts(self.model_type)
+        # decoded records a shard still needs (begin_shard counts the uses):
+        # each is decoded once per shard and dropped after its last piece
+        self._decoded: dict = {}
+        self._uses: dict = {}
+
+    def _skel_name(self, tname: str) -> str:
+        """A checkpoint name as the served tree names it (arms._TEXT_WRAP:
+        the first pair whose checkpoint prefix the name starts with)."""
+        wrap = _TEXT_WRAP.get(self.model_type) or ()
+        for ckpt, skel in ((wrap,) if wrap and isinstance(wrap[0], str) else wrap):
+            if tname.startswith(ckpt):
+                return skel + tname[len(ckpt):]
+        return tname
+
+    def _expert_rows(self, tname: str) -> tuple | None:
+        """("expert", record name, first row, stop row) for a checkpoint
+        tensor that holds rows of an expert record, else None."""
+        from .codec.experts import head_name, source_rows
+
+        head = head_name(tname)
+        if head is not None:
+            if not self.mtp_records:
+                return None
+            hit = source_rows(head, self.mtp_records, self.mtp_parts)
+            return None if hit is None else ("mtp-expert", hit[0].name, hit[1], hit[2])
+        if not self.records:
+            return None
+        hit = source_rows(self._skel_name(tname), self.records, self.expert_parts)
+        return None if hit is None else ("expert", hit[0].name, hit[1], hit[2])
 
     def _pack_name(self, tname: str) -> tuple | None:
         """The pack tensor a checkpoint tensor was packed as, if any: the
@@ -233,9 +282,7 @@ class _Pack:
         stem = tname[: -len(".weight")]
         if stem.startswith("mtp.") and stem[len("mtp."):] in self.mtp:
             return ("mtp", stem[len("mtp."):])
-        wrap = _TEXT_WRAP.get(self.model_type)
-        if wrap and stem.startswith(wrap[0]):
-            stem = wrap[1] + stem[len(wrap[0]):]
+        stem = self._skel_name(stem)
         return ("trunk", stem) if stem in self.trunk else None
 
     def _tie_source(self, tname: str, info: dict) -> str | None:
@@ -264,6 +311,10 @@ class _Pack:
             if tname in self.remainder:
                 parts.append(_Part(tname, info["dtype"], info["shape"], nbytes, ("embedded", tname)))
                 continue
+            rows = self._expert_rows(tname)
+            if rows is not None:
+                parts.append(_Part(tname, info["dtype"], info["shape"], nbytes, rows))
+                continue
             packed = self._pack_name(tname)
             if packed is not None:
                 parts.append(_Part(tname, info["dtype"], info["shape"], nbytes, packed))
@@ -276,11 +327,55 @@ class _Pack:
             missing.append(tname)
         return parts, missing
 
+    def begin_shard(self, parts: list[_Part]) -> None:
+        """Count how many of this shard's parts each expert record serves,
+        so tensor_bytes decodes a record once for the shard and drops it
+        after its last piece. A record whose pieces straddle two shards (14
+        of Qwen3-30B-A3B's 48 layers) is decoded once in each."""
+        self._decoded.clear()
+        self._uses = {}
+        for p in parts:
+            if p.source[0] in ("expert", "mtp-expert"):
+                key = p.source[:2]
+                self._uses[key] = self._uses.get(key, 0) + 1
+
+    def _record_rows(self, part: _Part, workers: int) -> np.ndarray:
+        """The rows of an expert record a checkpoint tensor holds, as the
+        checkpoint stores them (the record keeps each source's row-major
+        bytes; codec/experts.plan_sources mapped them)."""
+        import math
+
+        from .codec.pack import read_pack_tensor
+
+        kind, name, a, b = part.source
+        key = (kind, name)
+        trunk = kind == "expert"
+        rec = (self.records if trunk else self.mtp_records)[name]
+        if part.dtype != "BF16" or math.prod(int(x) for x in part.shape) != (b - a) * rec.cols \
+                or int(part.shape[-1]) != rec.cols:
+            raise _Differs(f"{part.tensor}: the pack holds rows [{a}, {b}) of {name} as BF16 "
+                           f"[{b - a}, {rec.cols}], the header says {part.dtype} {list(part.shape)}")
+        bits = self._decoded.get(key)
+        if bits is None:
+            p = (read_pack_tensor(self.dir, self.meta, name) if trunk
+                 else read_pack_tensor(self.mtp_dir, self.mtp_meta, name))
+            if (int(p["R"]), int(p["C"])) != rec.stored_shape:
+                raise _Differs(f"{name}: the pack's record is [{int(p['R'])}, {int(p['C'])}], "
+                               f"meta.json `experts` says {list(rec.stored_shape)}")
+            bits = self._decoded[key] = _decode(p, workers)
+        self._uses[key] -= 1
+        if self._uses[key] <= 0:
+            self._decoded.pop(key, None)  # the slice below keeps it alive until hashed
+        return bits[a:b]
+
     def tensor_bytes(self, part: _Part, workers: int):
         """The part's bytes as the checkpoint stores them: a buffer (a
         decoded pack tensor, little-endian BF16, row-major) or a list of
         chunks read off the remainder."""
-        kind, name = part.source
+        kind, name = part.source[0], part.source[1]
+        if kind in ("expert", "mtp-expert"):
+            rows = self._record_rows(part, workers)
+            return ("buffer", np.ascontiguousarray(rows.astype("<u2", copy=False)).reshape(-1).view(np.uint8))
         if kind == "embedded":
             r = self.remainder[name]
             start, end = (int(x) for x in r["data_offsets"])
@@ -394,6 +489,7 @@ def _verify_shard(pack: _Pack, shard: dict, up: dict | None) -> FileVerdict:
         return FileVerdict(name, NOT_COVERED, "weights", size, want, None,
                            reason=f"{size - 8 - len(header_bytes) - at} bytes after the last "
                                   "tensor are in no tensor")
+    pack.begin_shard(parts)
     try:
         got = _rebuild_sha256(pack, header_bytes, parts)
     except _Differs as e:

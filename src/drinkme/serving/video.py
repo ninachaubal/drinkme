@@ -260,11 +260,11 @@ def check_video_count(n: int, *, where: str = "request") -> None:
 
 def video_smart_resize(num_frames: int, height: int, width: int, temporal_factor: int,
                        factor: int, min_pixels: int, max_pixels: int) -> tuple[int, int]:
-    """transformers' qwen3_vl video `smart_resize`, line for line: both
-    sides a multiple of `factor` after a source smaller than `factor` is
-    scaled up, and the pixels of all the frames (their count rounded to a
-    multiple of `temporal_factor`) brought inside [min_pixels,
-    max_pixels] at the source's aspect ratio. ValueError for fewer frames
+    """transformers' qwen3_vl video `smart_resize` (5.26), line for line:
+    both sides a multiple of `factor` after a source smaller than `factor`
+    is scaled up, and the pixels of all the frames (their count rounded up
+    to a multiple of `temporal_factor`, the groups the patchifier pads to)
+    brought inside [min_pixels, max_pixels] at the source's aspect ratio. ValueError for fewer frames
     than `temporal_factor` or an aspect ratio past 200."""
     if num_frames < temporal_factor:
         raise ValueError(f"t:{num_frames} must be larger than temporal_factor:{temporal_factor}")
@@ -277,13 +277,13 @@ def video_smart_resize(num_frames: int, height: int, width: int, temporal_factor
             f"absolute aspect ratio must be smaller than 200, got {max(height, width) / min(height, width)}")
     h_bar = round(height / factor) * factor
     w_bar = round(width / factor) * factor
-    t_bar = round(num_frames / temporal_factor) * temporal_factor
+    t_bar = math.ceil(num_frames / temporal_factor) * temporal_factor
     if t_bar * h_bar * w_bar > max_pixels:
-        beta = math.sqrt((num_frames * height * width) / max_pixels)
+        beta = math.sqrt((t_bar * height * width) / max_pixels)
         h_bar = max(factor, math.floor(height / beta / factor) * factor)
         w_bar = max(factor, math.floor(width / beta / factor) * factor)
     elif t_bar * h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (num_frames * height * width))
+        beta = math.sqrt(min_pixels / (t_bar * height * width))
         h_bar = math.ceil(height * beta / factor) * factor
         w_bar = math.ceil(width * beta / factor) * factor
     return h_bar, w_bar
@@ -770,6 +770,7 @@ class VideoInput:
 # dict) -> preprocessor. An architecture absent here has no video input.
 _REGISTRY: dict[str, Callable[[dict], QwenVideoPreprocessor]] = {
     "qwen3_5": lambda cfg: QwenVideoPreprocessor.from_config("qwen3_5", cfg),
+    "qwen3_5_moe": lambda cfg: QwenVideoPreprocessor.from_config("qwen3_5_moe", cfg),
 }
 
 

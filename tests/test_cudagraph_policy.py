@@ -23,6 +23,7 @@ from drinkme import arms, bench  # noqa: E402
 from drinkme.publish import validate  # noqa: E402
 from drinkme.serving import cudagraph  # noqa: E402
 from drinkme.serving.kvcache import LiveStaticCache  # noqa: E402
+from tests.torch_refs import torch_reference  # noqa: E402
 
 
 def fake_model(model_type: str):
@@ -183,16 +184,89 @@ def toy_qwen3():
     return Qwen3ForCausalLM(cfg).eval()
 
 
+def toy_qwen3_moe():
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    cfg = Qwen3MoeConfig(vocab_size=128, hidden_size=64, intermediate_size=128, moe_intermediate_size=32,
+                         num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+                         num_experts=8, num_experts_per_tok=2, max_position_embeddings=256)
+    cfg._attn_implementation = "sdpa"
+    torch.manual_seed(0)
+    return Qwen3MoeForCausalLM(cfg).eval()
+
+
+def toy_qwen3_5_moe():
+    """The Qwen3.5 MoE's text tree (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B):
+    DeltaNet layers, one gated full-attention layer, routed experts and a
+    shared expert. Its recurrences run as the torch references
+    (torch_delta_rules)."""
+    from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
+
+    cfg = Qwen3_5MoeTextConfig(vocab_size=128, hidden_size=64, moe_intermediate_size=32,
+                               shared_expert_intermediate_size=32, num_hidden_layers=4, num_attention_heads=4,
+                               num_key_value_heads=2, head_dim=16, num_experts=8, num_experts_per_tok=2,
+                               linear_num_value_heads=4, linear_num_key_heads=2, linear_key_head_dim=16,
+                               linear_value_head_dim=16, max_position_embeddings=256,
+                               layer_types=["linear_attention"] * 3 + ["full_attention"])
+    cfg._attn_implementation = "sdpa"
+    torch.manual_seed(0)
+    return Qwen3_5MoeForCausalLM(cfg).eval()
+
+
+def toy_nemotron_h():
+    """Nemotron 3.5's tree (Lightning-30B-A3B): Mamba2, MoE and attention
+    layers, the MoE layers' cache entries empty placeholders. The dt clamp
+    is (0, inf), as every tree drinkme builds (arms._DT_LIMIT)."""
+    from transformers import NemotronHConfig, NemotronHForCausalLM
+
+    cfg = NemotronHConfig(vocab_size=128, hidden_size=64, num_hidden_layers=5,
+                          layers_block_type=["mamba", "moe", "attention", "mamba", "moe"], mamba_num_heads=4,
+                          mamba_head_dim=16, n_groups=2, ssm_state_size=16, conv_kernel=4, chunk_size=16,
+                          num_attention_heads=4, num_key_value_heads=2, head_dim=16, n_routed_experts=8,
+                          num_experts_per_tok=2, moe_intermediate_size=32, moe_shared_expert_intermediate_size=32,
+                          intermediate_size=64, use_conv_bias=True, mamba_proj_bias=False)
+    cfg._attn_implementation = "sdpa"
+    torch.manual_seed(0)
+    model = NemotronHForCausalLM(cfg).eval()
+    for mod in model.modules():
+        if hasattr(mod, "time_step_limit"):
+            mod.time_step_limit = (0.0, float("inf"))
+    return model
+
+
+@pytest.fixture
+def torch_delta_rules(monkeypatch):
+    """The Qwen3.5 MoE's GatedDeltaNet recurrences as the pure-torch
+    references: transformers 5.19 binds the modeling module's names to fla's
+    Triton kernels at import, which a CPU tensor cannot reach
+    (tests/test_moe_qwen3_5.py does the same)."""
+    from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as mod
+
+    for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule"):
+        fn = getattr(mod, name)
+        monkeypatch.setattr(mod, name, torch_reference(fn))
+
+
+TOYS = [toy_qwen3, toy_qwen3_moe, toy_qwen3_5_moe, toy_nemotron_h]
+TOY_IDS = ["qwen3", "qwen3_moe", "qwen3_5_moe", "nemotron_h"]
+
+
 def prefilled(model, ids, alloc=64):
     cache = LiveStaticCache(config=model.config, max_cache_len=alloc)
     return cache, model(ids, past_key_values=cache, use_cache=True).logits[0, -1]
 
 
-def test_the_static_step_decodes_what_the_eager_step_decodes():
+@pytest.mark.parametrize("toy", TOYS, ids=TOY_IDS)
+def test_the_static_step_decodes_what_the_eager_step_decodes(toy, torch_delta_rules):
     """The whole allocation with the live length in the marker (the SDPA
     reference on CPU) against LiveStaticLayer's live window: same tokens,
-    last logits to accumulation order, counter and int agreeing after."""
-    model = toy_qwen3()
+    last logits to accumulation order, counter and int agreeing after.
+    qwen3_moe's model forward builds its mask from the mapping it is given
+    (cudagraph.register_masks hands the marker back). On the hybrids the
+    step snapshots and restores every DeltaNet or Mamba2 state, and
+    nemotron_h's MoE layers' empty cache entries are neither attention nor
+    a state (cudagraph.STATELESS_KINDS)."""
+    model = toy()
     ids = torch.randint(0, 128, (1, 9), generator=torch.Generator().manual_seed(1))
     with torch.inference_mode():
         cache, last = prefilled(model, ids)
@@ -214,16 +288,45 @@ def test_the_static_step_decodes_what_the_eager_step_decodes():
         assert static == eager
         assert torch.allclose(sl, el, atol=1e-5)
         layers = step.layers
-        assert [layer.live for layer in layers] == [int(layer.cumulative_length) for layer in layers] == [19, 19]
+        kinds = cudagraph._layer_kinds(model) or ["full_attention"] * len(cache2.layers)
+        assert len(layers) == kinds.count("full_attention")
+        assert len(step.linear) == kinds.count("linear_attention")
+        assert [layer.live for layer in layers] == [int(layer.cumulative_length) for layer in layers]
+        assert {layer.live for layer in layers} == {19}
         assert not any(layer.whole for layer in layers)  # only inside a step
+        moved = [not torch.equal(layer.recurrent_states[0], rec) for layer, (_, rec, _) in zip(step.linear, snap[1])]
+        assert all(moved)  # ten steps moved every recurrent state
         step.restore(snap)
-        assert [layer.live for layer in layers] == [int(layer.cumulative_length) for layer in layers] == [9, 9]
+        assert [layer.live for layer in layers] == [int(layer.cumulative_length) for layer in layers]
+        assert {layer.live for layer in layers} == {9}
+        for layer, (conv, rec, count) in zip(step.linear, snap[1]):
+            assert torch.equal(layer.conv_states[0], conv) and torch.equal(layer.recurrent_states[0], rec)
+            # and the linear layer's token count (transformers 5.26), back where it was
+            assert int(count) == int(layer.cumulative_length_linear) == 9
 
 
-def test_verify_rows_through_the_static_step_match_the_eager_verify():
+def test_the_stateless_kinds_take_no_mask_and_no_state():
+    """nemotron_h's MoE and MLP layers: None in the mapping, and their empty
+    cache entries skipped; a state on one is refused by name."""
+    from transformers.cache_utils import LinearAttentionLayer
+
+    model = types.SimpleNamespace(config=types.SimpleNamespace(
+        layer_types=["linear_attention", "moe", "full_attention", "mlp"]))
+    assert cudagraph.mask_mapping(model, "m") == {"full_attention": "m", "linear_attention": None,
+                                                  "moe": None, "mlp": None}
+    cache = types.SimpleNamespace(layers=[LinearAttentionLayer(), LinearAttentionLayer(), None,
+                                          LinearAttentionLayer()])
+    assert cudagraph._stateless(model, cache) == {1, 3}
+    cache.layers[1].recurrent_states[0] = torch.zeros(1)
+    with pytest.raises(cudagraph.Unsupported, match="layer 1, a moe layer"):
+        cudagraph._stateless(model, cache)
+
+
+@pytest.mark.parametrize("toy", [toy_qwen3, toy_qwen3_moe], ids=["qwen3", "qwen3_moe"])
+def test_verify_rows_through_the_static_step_match_the_eager_verify(toy):
     from drinkme.serving.mtp import forward_with_hidden
 
-    model = toy_qwen3()
+    model = toy()
     ids = torch.randint(0, 128, (1, 9), generator=torch.Generator().manual_seed(2))
     rows = torch.randint(0, 128, (1, 4), generator=torch.Generator().manual_seed(3))
     with torch.inference_mode():
@@ -237,6 +340,27 @@ def test_verify_rows_through_the_static_step_match_the_eager_verify():
     assert torch.equal(l1.argmax(-1), l2.argmax(-1))
     assert torch.allclose(l1, l2, atol=1e-5) and torch.allclose(h1, h2, atol=1e-5)
     assert [layer.live for layer in step.layers] == [13, 13]
+
+
+def test_the_mask_passthrough_hands_back_only_the_static_steps_marker():
+    """register_masks wraps a modeling module's create_causal_mask once; the
+    wrapper returns a mapping's LiveLength marker and calls transformers'
+    builder for anything else."""
+    import transformers.models.qwen3_moe.modeling_qwen3_moe as mm
+
+    model = toy_qwen3_moe()
+    cudagraph.register_masks(model)
+    fn = mm.create_causal_mask
+    cudagraph.register_masks(model)
+    assert mm.create_causal_mask is fn and fn.__name__ == "causal_or_live"
+    marker = cudagraph.LiveLength(1, 8, torch.tensor([3], dtype=torch.int32),
+                                  torch.tensor([0, 1], dtype=torch.int32), torch.tensor([0, 8], dtype=torch.int32))
+    assert fn(config=model.config, inputs_embeds=torch.zeros(1, 1, 64), attention_mask={"full_attention": marker},
+              past_key_values=None, position_ids=torch.zeros(1, 1, dtype=torch.long)) is marker
+    seen = []
+    wrapped = cudagraph._mask_passthrough(lambda *a, **k: seen.append(k["attention_mask"]) or "built")
+    assert wrapped(attention_mask=None) == "built" and wrapped(attention_mask={"full_attention": None}) == "built"
+    assert seen == [None, {"full_attention": None}]
 
 
 def test_the_marker_attention_ignores_rows_past_the_live_length():
@@ -273,6 +397,30 @@ def test_a_cache_the_step_cannot_take_is_refused_by_name():
         layer_types=["sliding_attention", "full_attention"]))
     with pytest.raises(cudagraph.Unsupported, match="sliding_attention"):
         cudagraph.mask_mapping(sliding, "m")
+
+
+@pytest.mark.parametrize("family", ["qwen4_exp", "qwen4_moe"])
+def test_a_compressed_layer_is_refused_even_once_its_kind_has_a_mask(family, monkeypatch):
+    """A written qwen4 cache. Today the step has no mask for its QSA layers'
+    kind (mask_mapping refuses indexed_attention). With that opened, as a
+    port of the family to graph mode would open it, the cache is still
+    refused, for the reason that outlives the mask: the QSA layer is a
+    LiveStaticLayer, which the step takes, but restore() moves a layer's
+    counter and window, not the compression tail and counts
+    kvcache.LiveStaticCompressedLayer keeps beside them."""
+    from drinkme.serving.kvcache import LiveStaticCompressedLayer
+    from tests.qwen4_toys import tiny_qwen4_exp
+
+    model, cfg = tiny_qwen4_exp(family=family)
+    cache = LiveStaticCache(config=cfg, max_cache_len=32)
+    with torch.inference_mode():
+        model(torch.arange(3, 12).view(1, -1), cache=cache, use_cache=True)
+    assert any(isinstance(layer, LiveStaticCompressedLayer) for layer in cache.layers)
+    with pytest.raises(cudagraph.Unsupported, match="indexed_attention"):
+        cudagraph.mask_mapping(model, "m")
+    monkeypatch.setattr(cudagraph, "mask_mapping", lambda model, marker: {})
+    with pytest.raises(cudagraph.Unsupported, match="compressed"):
+        cudagraph.StaticStep(model, cache, 1, None)
 
 
 def test_a_cache_off_the_device_decodes_eager_once_said_and_leaves_the_cache(said, capsys):

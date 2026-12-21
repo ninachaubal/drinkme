@@ -33,7 +33,9 @@ really a prefix of the prompt" test is exact and costs no tensor read.
 
 ONE FILE PER SLOT, not per block: slots are few and large (a 27B slot at ctx
 32768 is 2.14 GiB, of which the whole DeltaNet state is 147.75 MiB: the
-boot line's 154,927,232 B of slot state, the recurrent state in float32),
+boot line's 154,927,232 B of slot state on transformers 5.19, 384 B more
+on 5.26, whose 48 linear layers each count their tokens in an int64; the
+recurrent state in float32),
 and the block chain is the index, not the storage layout. A slot's context
 checkpoints (serving/ctx_checkpoints.py) are a second file beside it.
 

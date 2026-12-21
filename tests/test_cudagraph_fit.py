@@ -30,11 +30,18 @@ QWEN35 = {"model_type": "qwen3_5", "text_config": {
     "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 16,
     "linear_num_value_heads": 48, "linear_key_head_dim": 128, "linear_value_head_dim": 128}}
 QWEN3 = {"model_type": "qwen3", "num_hidden_layers": 36}
+# Qwen3.6-35B-A3B's (the Qwen3.5 MoE), as far as the charge reads it: 30
+# DeltaNet layers of 40, 32 value heads of 128 x 128, an MTP head that the
+# default plan loads on gfx1151 only (serving/mtp.FAMILY_TARGETS)
+QWEN35_MOE = {"model_type": "qwen3_5_moe", "text_config": {
+    "model_type": "qwen3_5_moe_text", "mtp_num_hidden_layers": 1, "num_hidden_layers": 40,
+    "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 10,
+    "linear_num_value_heads": 32, "linear_key_head_dim": 128, "linear_value_head_dim": 128}}
 
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    for k in (cf.ENV, "DRINKME_SPEC", "DRINKME_MTP_DEPTH"):
+    for k in (cf.ENV, "DRINKME_SPEC", "DRINKME_MTP_DEPTH", "DRINKME_NGRAM_TOKENS"):
         monkeypatch.delenv(k, raising=False)
 
 
@@ -169,3 +176,77 @@ def test_a_cache_and_its_steps_are_not_a_cycle(monkeypatch):
         assert ref() is None
     finally:
         gc.enable()
+
+
+def test_the_qwen3_5_moe_on_cuda_is_charged_n_grams_widest_verify():
+    """Its head stays unloaded on CUDA by default, so serve verifies
+    n-gram's 6 rows: 5 stored rows of 60 MiB, the 300 MiB row buffer
+    bench/cuda_graph_gate.py --memory 6 measured on an A100 (cuda-families);
+    DRINKME_MTP_DEPTH loads the head and sets the rows, as for qwen3_5."""
+    assert cf.row_state_bytes(QWEN35_MOE) == 30 * 32 * 128 * 128 * 4 == 60 * MIB
+    assert cf.spec_rows(QWEN35_MOE, "cuda") == cf.NGRAM_ROWS
+    assert cf.charge_bytes(QWEN35_MOE, "cuda", 1) == cf.POOL_BYTES + 5 * 60 * MIB
+    assert cf.spec_rows(QWEN35_MOE, "rocm") == cf.MTP_ROWS  # where the head loads (no graphs there)
+    assert cf.spec_rows(QWEN35, "cuda") == cf.MTP_ROWS  # qwen3_5's head loads on CUDA
+
+
+def test_the_charge_honours_an_explicit_depth(monkeypatch):
+    monkeypatch.setenv("DRINKME_MTP_DEPTH", "2")
+    assert cf.charge_bytes(QWEN35_MOE, "cuda", 1) == cf.POOL_BYTES + 2 * 60 * MIB
+
+
+def test_the_mtp_targets_are_mtps():
+    mtp = pytest.importorskip("drinkme.serving.mtp")
+    assert cf.MTP_AUTO_TARGETS == mtp.FAMILY_TARGETS
+
+
+def test_the_draft_ceiling_is_mtps():
+    mtp = pytest.importorskip("drinkme.serving.mtp")
+    assert cf.MAX_DRAFTS == mtp.FUSED_M_MAX - 1
+
+
+def test_ngram_on_a_head_carrying_checkpoint_is_charged_ngrams_rows(monkeypatch):
+    """DRINKME_SPEC=ngram never loads the head (ngram.wants_head), so a
+    checkpoint that carries one verifies n-gram's 6 rows, not MTP's 5."""
+    monkeypatch.setenv("DRINKME_SPEC", "ngram")
+    assert cf.spec_rows(QWEN35, "cuda") == cf.NGRAM_ROWS == 6
+    assert cf.charge_bytes(QWEN35, "cuda", 1) == cf.POOL_BYTES + 5 * 144 * MIB
+    # a pinned depth sets the head's rows, and n-gram loads no head
+    monkeypatch.setenv("DRINKME_MTP_DEPTH", "2")
+    assert cf.spec_rows(QWEN35, "cuda") == 6
+    monkeypatch.setenv("DRINKME_SPEC", "NGRAM")
+    assert cf.spec_rows(QWEN35, "cuda") == 6
+
+
+@pytest.mark.parametrize("raw,rows", [("", 6), ("1", 2), ("3", 4), ("7", 8), ("8", 8), ("50", 8),
+                                      ("0", 2), ("-4", 2), ("x", 6), (" 4 ", 5)])
+def test_the_ngram_rows_follow_drinkme_ngram_tokens(monkeypatch, raw, rows):
+    """Wherever n-gram drafts (DRINKME_SPEC=ngram, or auto without a head),
+    the widest verify is DRINKME_NGRAM_TOKENS + 1, held to the fused window."""
+    monkeypatch.setenv("DRINKME_NGRAM_TOKENS", raw)
+    assert cf.ngram_rows() == rows
+    assert cf.spec_rows(QWEN3, "cuda") == rows
+    assert cf.spec_rows(QWEN35_MOE, "cuda") == rows  # its head stays unloaded on CUDA
+    monkeypatch.setenv("DRINKME_SPEC", "ngram")
+    assert cf.spec_rows(QWEN35, "cuda") == rows
+    assert cf.charge_bytes(QWEN35_MOE, "cuda", 1) == cf.POOL_BYTES + (rows - 1) * 60 * MIB
+
+
+@pytest.mark.parametrize("raw", ["", "1", "5", "7", "8", "12", "0", "-1", "x", " 3 "])
+def test_the_ngram_rows_are_the_engines_reading(monkeypatch, raw):
+    """ngram_rows reads DRINKME_NGRAM_TOKENS as the engine's plan does
+    (ngram.params_from_env at mtp.FUSED_M_MAX - 1), without its warning."""
+    from drinkme.serving import ngram
+
+    monkeypatch.setenv("DRINKME_NGRAM_TOKENS", raw)
+    assert cf.ngram_rows() == ngram.params_from_env(cf.MAX_DRAFTS)[0] + 1
+
+
+def test_a_pinned_depth_past_the_window_is_charged_the_window(monkeypatch, capsys):
+    """spec_env.depth_from_env holds DRINKME_MTP_DEPTH to the window, so the
+    charge stops at MAX_DRAFTS + 1 rows; the fit check prints nothing (the
+    engine says it at load)."""
+    monkeypatch.setenv("DRINKME_MTP_DEPTH", "12")
+    assert cf.spec_rows(QWEN35, "cuda") == cf.MAX_DRAFTS + 1 == 8
+    assert cf.charge_bytes(QWEN35, "cuda", 1) == cf.POOL_BYTES + 7 * 144 * MIB
+    assert capsys.readouterr().err == ""

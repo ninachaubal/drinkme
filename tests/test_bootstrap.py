@@ -636,6 +636,7 @@ def test_a_mac_with_no_mlx_installs_the_metal_group_and_never_looks_at_torch(
     assert seen["cwd"] == str(tmp_path)
     err = capsys.readouterr().err
     assert "mlx is not installed yet" in err
+    assert "Installing: uv sync --no-default-groups --group metal\n" in err  # the command, uv included
     assert "Apple silicon" in err and "DRINKME_NO_AUTO_DEPS" in err  # the banner + the door
 
 

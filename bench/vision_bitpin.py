@@ -218,7 +218,8 @@ def arm_ref(args):
                                   == stock["ids"])
     t0 = time.time()
     model = Qwen3_5ForConditionalGeneration.from_pretrained(snap, dtype=torch.bfloat16,
-                                                            attn_implementation="sdpa")
+                                                            attn_implementation="sdpa",
+                                                            use_kernels=False)  # arms.load_cpu
     # engines.load_stock's clone-then-move: ROCm's H2D from mmap'd pages crawls
     for p in itertools.chain(model.parameters(), model.buffers()):
         p.data = p.data.clone().to("cuda")

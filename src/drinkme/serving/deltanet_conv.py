@@ -29,13 +29,19 @@ def reference(modeling):
     return getattr(fn, "_drinkme_conv_reference", fn)
 
 
-def make_adapter(conv, upstream):
+def make_adapter(conv, upstream, min_rows: int = MIN_ROWS):
+    """causal_conv1d_fn over fla's kernel for windows of `min_rows` rows or
+    more (serving/mamba_prefill.py passes its own), else `upstream`. A
+    dilated call goes to `upstream`: fla's kernel takes no dilation, and
+    transformers 5.26's qwen4_exp PLE short conv calls this name with
+    `dilation=config.ngram_size` (modeling_qwen4_exp.py `_short_conv`)."""
     import torch
     import torch.nn.functional as F
 
     def causal_conv1d_fn(hidden_states, weight, bias=None, activation=None, **kwargs):
         if (hidden_states.device.type != "cuda" or hidden_states.ndim != 3
-                or hidden_states.shape[-1] < MIN_ROWS
+                or kwargs.get("dilation", 1) != 1
+                or hidden_states.shape[-1] < min_rows
                 or hidden_states.dtype not in (torch.float32, torch.float16, torch.bfloat16)
                 or weight.dtype != hidden_states.dtype or weight.device != hidden_states.device
                 or activation not in (None, "silu", "swish")):
@@ -52,14 +58,15 @@ def make_adapter(conv, upstream):
     return causal_conv1d_fn
 
 
-def probe(adapter, upstream, mod, device):
-    """Check the actual convolution weights, including a cropped history view."""
+def probe(adapter, upstream, mod, device, rows: int = MIN_ROWS):
+    """Check the actual convolution weights, including a cropped history
+    view, over a window of `rows` + 5 rows (the adapter's threshold)."""
     import torch
 
     w, bias = mod.conv1d.weight.squeeze(1), mod.conv1d.bias
     gen = torch.Generator(device=device).manual_seed(1729)
     # Five extra rows exercise a history-bearing, non-square-sized window.
-    x = torch.randn(1, MIN_ROWS + 5, w.shape[0], generator=gen,
+    x = torch.randn(1, rows + 5, w.shape[0], generator=gen,
                     device=device, dtype=w.dtype).transpose(1, 2)
     max_diff = 0.0
     with torch.inference_mode():

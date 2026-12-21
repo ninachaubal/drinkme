@@ -173,17 +173,15 @@ THE FOUR STATE SURFACES ON REJECTION (the hard part)
    the state threaded through and cloned at each step. That call is the exact
    function the M=1 decode path calls with the exact same shapes, so the
    replayed recurrence is bit-identical to stepping. Which function that NAME
-   is bound to is serving/deltanet.py's call: on this
-   stack transformers' own lookup misses — it wants
-   `fla.ops.gated_delta_rule.recurrent_gated_delta_rule` and fla only exports
-   `fused_recurrent_gated_delta_rule`, so `use_kernel_func_from_hub_with_fallback`
-   keeps the pure-torch loop (~40 launches per position) — and the loaders
-   rebind the modeling module's global to fla's fused kernel on an
-   accelerator (one launch per position), the torch reference on CPU or by
-   `DRINKME_DELTANET_KERNEL=torch`. The import below reads the module
-   attribute at call time, so this replay and the M=1 step always run the
-   same one. (The chunk path resolves to fla by itself, which is why prefill
-   needs a GPU.)
+   is bound to is serving/deltanet.py's call: the loaders rebind the
+   modeling module's global to fla's fused kernel on an accelerator (one
+   launch per position) once it passes its probe, the torch reference on
+   CPU or by `DRINKME_DELTANET_KERNEL=torch`, whatever transformers' own
+   lookup bound at import (serving/deltanet.py's module docstring). The
+   import below reads the module attribute at call time, so this replay and
+   the M=1 step always run the same one. (The chunk path resolves to fla by
+   itself on an accelerator; from transformers 5.26 a CPU tensor takes the
+   torch reference there too.)
    The conv state rides along for free: `update_conv_state` returns the full
    [prev_window ++ new] tensor, so the state after accepting j rows is just
    `window[..., j+1 : j+1+kernel]`. No `activate_past_recording` /
@@ -228,10 +226,11 @@ from .speculative import (
 # The default depth: k=4 drafts -> M=5 verify rows.
 #
 # FUSED_M_MAX is the widest verify batch whose compressed Linears stay on the
-# serial step's kernel numerics: codec/swap.py serves 2..MC_MAX through the
-# multi-column kernel, one read of the weights for the whole batch, each
-# column bitwise equal to the M=1 kernel's answer (bench/radix_mc_bitpin.py;
-# within the oracle bound, bitwise recorded). Above the dense threshold the
+# multi-column kernel: codec/swap.py serves 2..MC_MAX through it, one read of
+# the weights for the whole batch, each column within the float64-oracle
+# bound of the M=1 kernel's answer (bench/radix_mc_bitpin.py). It is not
+# bitwise the M=1 kernel's where the launch row sums in scalar accumulators,
+# as gfx1151's sip row does (radix_ops._gemv_mc, SCALAR). Above the dense threshold the
 # batch switches to decode-once + native GEMM: a transient BF16 copy of every
 # weight per verify pass, in another reduction order. Derived, not typed, so
 # that moving either constant moves this warning with it — and note the depth
@@ -251,6 +250,52 @@ def _warn_once(key: str, msg: str) -> None:
 DEFAULT_DEPTH = spec_env.DEFAULT_DEPTH
 """The auto-mode draft depth: the shipped/GPU-verified configuration (depth 4
 = verify M=5, inside the fused multi-column window with margin)."""
+
+# The auto-mode depth per head family (the head's config model_type), where
+# its measurement chose another than DEFAULT_DEPTH; DRINKME_MTP_DEPTH pins a
+# depth over it. An MoE trunk's verify reads the union of the rows' experts,
+# so its cost per row is not the dense trunk's: on gfx1151 (2026-10-24,
+# bench/ngram_gpu_ab.py, three prompts, greedy and sampled at the
+# checkpoints' generation_config) depth 1 decoded 1.17-1.33x speculation off
+# on Ornith-1.5-35B-A3B and Qwen3.6-35B-A3B, depth 2 1.03-1.40x, depth 3
+# 1.01-1.53x and depth 4 0.88-1.30x (docs/serve-speculation.md#the-qwen35-moe).
+FAMILY_DEPTH: dict[str, int] = {"qwen3_5_moe": 1, "qwen3_5_moe_text": 1}
+
+
+# The gfx targets on which AUTO loads a family's head (by the text config's
+# model_type), where its speculation was measured to win; on any other
+# accelerator AUTO leaves the head unloaded and the request takes the n-gram
+# proposer, as before the family's head was served (`--spec mtp` or
+# DRINKME_MTP_DEPTH=k still loads it: that person asked). The Qwen3.5 MoE's
+# head wins on gfx1151 (FAMILY_DEPTH's numbers), where the verify's fused
+# pieces run (serving/fusion.DEFAULTS); nowhere else was it measured.
+FAMILY_TARGETS: dict[str, tuple[str, ...]] = {"qwen3_5_moe": ("gfx1151",),
+                                             "qwen3_5_moe_text": ("gfx1151",)}
+
+
+def auto_head_allowed(config, device: str) -> tuple[bool, str]:
+    """(may AUTO load this checkpoint's head on `device`, why not). A family
+    without a FAMILY_TARGETS row, and the CPU, always may."""
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    kind = getattr(text, "model_type", None)
+    targets = FAMILY_TARGETS.get(kind)
+    if targets is None or str(device).startswith("cpu"):
+        return True, ""
+    from ..codec.radix_schedule import _arch
+
+    arch = _arch()
+    if arch in targets:
+        return True, ""
+    return False, (f"{kind}'s MTP head was measured to win on {', '.join(targets)}, not on "
+                   f"{arch or 'this accelerator'} — n-gram speculation (--spec mtp or "
+                   "DRINKME_MTP_DEPTH=k loads the head)")
+
+
+def default_depth(head) -> int:
+    """The auto-mode draft depth for `head` (FAMILY_DEPTH by its family, else
+    DEFAULT_DEPTH; DEFAULT_DEPTH without a head)."""
+    cfg = getattr(head, "cfg", None)
+    return FAMILY_DEPTH.get(getattr(cfg, "model_type", None), DEFAULT_DEPTH)
 
 # The adaptive bail (module docstring): the decided numbers are the DEFAULTS.
 # DRINKME_MTP_BAIL_WINDOW / DRINKME_MTP_BAIL_FLOOR override them per engine
@@ -347,26 +392,63 @@ def depth_from_env() -> int | None:
     off is DRINKME_SPEC=off (ngram.resolve_mode). Garbage or a depth below
     1 = AUTO with a warning (never fatal: a typo in an env var must not take
     the server down, and must not silently change decode either — it says
-    so and serves the default path)."""
+    so and serves the default path). A depth past FUSED_M_MAX - 1 is
+    FUSED_M_MAX - 1, with _too_deep's line."""
     return spec_env.depth_from_env(FUSED_M_MAX - 1, _too_deep, _warn_once)
 
 
 def _too_deep(k: int) -> str:
-    """depth_from_env's line for a depth past the fused window."""
-    return (f"DRINKME_MTP_DEPTH={k} puts the verify batch at M={k + 1} rows, past the "
+    """depth_from_env's line for a depth past the fused window (the depth is
+    held to the window: spec_env.depth_from_env)."""
+    return (f"DRINKME_MTP_DEPTH={k} would put the verify batch at M={k + 1} rows, past the "
             f"M<={FUSED_M_MAX} fused window (codec/swap.py MC_MAX={MC_MAX}, "
             f"GEMM_MIN_ROWS={CompressedLinear.GEMM_MIN_ROWS}): on a pack, every "
-            "verify pass then decodes each compressed weight to a transient "
-            "BF16 copy and runs a dense matmul over it, which moves more bytes "
+            "verify pass would then decode each compressed weight to a transient "
+            "BF16 copy and run a dense matmul over it, which moves more bytes "
             "per cycle than the multi-column kernel's one read of the "
             f"compressed weights. Depth {FUSED_M_MAX - 1} is the deepest "
             "inside the window.")
 
 
+# text model_type -> (modeling module, decoder layer class, RMSNorm class)
+# the head is built from: the family's own full-attention decoder layer. For
+# the Qwen3.5 MoE (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B) that layer carries
+# the family's sparse block, exactly as a trunk layer does: mtp.layers.0.mlp
+# is a 256-expert router (`gate` [256, 2048]), the experts, a shared expert
+# at the routed width (512) and its [1, 2048] gate — checked name for name
+# and shape for shape against both checkpoints' mtp.* tensors. Qwen3.6
+# stores the head's experts fused 3D (mtp.layers.0.mlp.experts.gate_up_proj
+# [256, 1024, 2048]); Ornith per expert 2D (mtp.layers.0.mlp.experts.{e}.
+# gate_proj.weight [512, 2048], ...), though its trunk's are fused: the head
+# sub-pack carries them as expert records either way (codec/experts.
+# HEAD_EXPERT_PARTS), and the raw path fuses the pieces into the skeleton's
+# parameters (_fuse_piece).
+HEAD_LAYERS = {
+    "qwen3_5": ("transformers.models.qwen3_5.modeling_qwen3_5",
+                "Qwen3_5DecoderLayer", "Qwen3_5RMSNorm"),
+    "qwen3_5_text": ("transformers.models.qwen3_5.modeling_qwen3_5",
+                     "Qwen3_5DecoderLayer", "Qwen3_5RMSNorm"),
+    "qwen3_5_moe": ("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe",
+                    "Qwen3_5MoeDecoderLayer", "Qwen3_5MoeRMSNorm"),
+    "qwen3_5_moe_text": ("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe",
+                         "Qwen3_5MoeDecoderLayer", "Qwen3_5MoeRMSNorm"),
+}
+
+
 def is_supported(config) -> bool:
-    """MTP is qwen3_5-only in v1 — every other family keeps the default path."""
+    """MTP is the Qwen3.5 families' (HEAD_LAYERS: the dense qwen3_5 and the
+    MoE qwen3_5_moe) — every other family keeps the default path."""
     text = config.get_text_config() if hasattr(config, "get_text_config") else config
-    return getattr(text, "model_type", None) in ("qwen3_5", "qwen3_5_text")
+    return getattr(text, "model_type", None) in HEAD_LAYERS
+
+
+def _head_classes(text_cfg):
+    """(decoder layer class, RMSNorm class) for the head of `text_cfg`'s family."""
+    import importlib
+
+    mod, layer, norm = HEAD_LAYERS[text_cfg.model_type]
+    m = importlib.import_module(mod)
+    return getattr(m, layer), getattr(m, norm)
 
 
 # --------------------------------------------------------------- the head --
@@ -418,10 +500,9 @@ class MTPHead(torch.nn.Module):
 
     def __init__(self, text_cfg, trunk):
         super().__init__()
-        from transformers.models.qwen3_5.modeling_qwen3_5 import (
-            Qwen3_5DecoderLayer,
-            Qwen3_5RMSNorm,
-        )
+        # the family's own decoder layer (HEAD_LAYERS): the dense layer, or
+        # the MoE one with its sparse block
+        Qwen3_5DecoderLayer, Qwen3_5RMSNorm = _head_classes(text_cfg)
 
         cfg = _head_config(text_cfg)
         h = cfg.hidden_size
@@ -449,6 +530,12 @@ class MTPHead(torch.nn.Module):
         finally:
             torch.set_default_dtype(_old_dtype)
         self.cfg = cfg
+        # the tree's config by the attribute every route keys on (codec.swap.
+        # eligible_experts, serving/moe_router.route, fusion's routers: the
+        # family's model_type off `model.config`), so the MoE head's experts
+        # pack and route as a trunk layer's do. A plain attribute: a config is
+        # not a Module
+        self.config = cfg
         text = trunk.get_decoder() if hasattr(trunk, "get_decoder") else trunk.model
         self._trunk = (trunk, text)
         self.cache = None
@@ -832,27 +919,65 @@ def residency_check(free_gib: float, used_gib: float,
     return left_gib < margin_gib, left_gib, margin_gib
 
 
-def install_head_pack(head, pack_dir: str | None, device: str) -> tuple[set, int]:
+def install_head_pack(head, pack_dir: str | None, device: str) -> tuple[set, dict, int]:
     """THE DIET: swap the head's eligible Linears for
     CompressedLinear straight out of `<pack>/mtp`, one tensor at a time —
     engines.load_compressed's loop, on the head's module tree instead of the
-    trunk's, with the same hash gate.
+    trunk's, with the same hash gate. An MoE head's expert records (the
+    sub-pack's meta.json `experts` block) become a CompressedExperts at the
+    head's experts path, the shared expert as its last slot, exactly as
+    engines.build_compressed_model builds a trunk layer's (swap.make_experts,
+    swap_experts.install_shared_slot).
 
-    Returns (the checkpoint keys the pack now owns, measured resident bytes).
-    Both are empty/zero when there is nothing to do — no pack dir, no head
-    sub-pack (a checkpoint without an MTP head), or DRINKME_MTP_DIET=0 —
-    and then the caller streams a raw bf16 head exactly as it always has.
+    Returns (the checkpoint keys the pack now owns as Linears, {record name:
+    codec/experts.Record} — every checkpoint tensor that is a source of one is
+    the pack's too, _owns — and the measured resident bytes). All empty/zero
+    when there is nothing to do — no pack dir, no head sub-pack (a checkpoint
+    without an MTP head), or DRINKME_MTP_DIET=0 — and then the caller streams
+    a raw bf16 head exactly as it always has.
     """
-    from ..codec.pack import (has_mtp_pack, iter_pack_dir, mtp_pack_dir, resident_bytes,
-                              verify_hashes)
-    from ..codec.swap import make_module
+    from ..codec.experts import records_of_block
+    from ..codec.pack import (has_mtp_pack, iter_pack_dir, mtp_pack_dir, read_mtp_meta,
+                              resident_bytes, verify_hashes)
+    from ..codec.swap import eligible_experts, make_experts, make_module
+    from ..codec.swap_experts import install_shared_slot
 
     if pack_dir is None or not diet_enabled() or not has_mtp_pack(pack_dir):
-        return set(), 0
+        return set(), {}, 0
     hp = mtp_pack_dir(pack_dir)
     verify_hashes(hp)  # raises loudly on a mismatched or missing hash
+    records = records_of_block(read_mtp_meta(pack_dir).get("experts"), hp)
+    if records:
+        # each record must be one this head packs, at its shape (the trunk
+        # loader's _pack_expert_records rule)
+        mine = {r.name: r for r in eligible_experts(head)}
+        for name, rec in records.items():
+            if mine.get(name) != rec:
+                raise ValueError(f"{hp}: expert record {name} is {list(rec.shape)} per meta.json; "
+                                 f"this head's is {list(mine[name].shape) if name in mine else 'none'}")
+    by_module: dict = {}
+    for rec in records.values():
+        by_module.setdefault(rec.module, set()).add(rec.param)
+    pending: dict = {}
     owned, resident = set(), 0
     for name, pack in iter_pack_dir(hp):
+        rec = records.get(name)
+        if rec is not None:
+            group = pending.setdefault(rec.module, {})
+            group[rec.param] = pack
+            if set(group) != by_module[rec.module]:
+                continue
+            parent_path, _, child = rec.module.rpartition(".")
+            parent = head.get_submodule(parent_path) if parent_path else head
+            shared = head.get_submodule(rec.shared) if rec.shared else None
+            new = make_experts(getattr(parent, child), group, device, shared=shared,
+                               shared_path=rec.shared)
+            setattr(parent, child, new)
+            if shared is not None:
+                install_shared_slot(parent, new)
+            resident += sum(resident_bytes(r) for r in new.records().values())
+            del pending[rec.module]
+            continue
         if not isinstance(head.get_submodule(name), torch.nn.Linear):
             raise ValueError(f"head pack tensor {name} is not a Linear on this head")
         parent_path, _, child = name.rpartition(".")
@@ -865,20 +990,73 @@ def install_head_pack(head, pack_dir: str | None, device: str) -> tuple[set, int
         setattr(parent, child, mod)
         resident += resident_bytes(mod.p)
         owned.add(f"mtp.{name}.weight")
-    return owned, resident
+    if pending:
+        raise ValueError(f"{hp}: meta.json `experts` names records the sub-pack does not hold: "
+                         + ", ".join(sorted(pending)))
+    return owned, records, resident
+
+
+def _owns(key: str, packed: set, records: dict, parts) -> bool:
+    """Is checkpoint tensor `key` (an mtp.* name) the head sub-pack's: a
+    packed Linear's weight, or a source of one of its expert records (the
+    fused 3D tensor, a per-expert piece, a shared expert's Linear)?"""
+    if key in packed:
+        return True
+    if not records:
+        return False
+    from ..codec.experts import head_name, source_rows
+
+    return source_rows(head_name(key), records, parts) is not None
+
+
+def _fuse_piece(head, name: str, t, parts, fused: dict, device: str) -> bool:
+    """A raw head's per-expert piece (Ornith-1.5-35B-A3B's mtp.layers.0.mlp.
+    experts.{e}.gate_proj.weight, ...) copied into its rows of the experts
+    module's fused parameter, allocated on the device on its first piece
+    (`fused` {(module, param): [buffer, rows filled]}); False when `name` is
+    no such piece. The rows are transformers' fused layout's (codec/experts.
+    piece_rows: expert e's gate rows then its up rows)."""
+    from ..codec.experts import piece_of
+
+    piece = piece_of(name, parts)
+    if piece is None:
+        return False
+    try:
+        mod = head.get_submodule(piece.module)
+    except AttributeError:
+        return False
+    w = mod._parameters.get(piece.param)
+    if w is None:
+        return False
+    key = (piece.module, piece.param)
+    if key not in fused:
+        fused[key] = [torch.empty(tuple(w.shape), dtype=t.dtype, device=device), 0]
+    buf = fused[key][0]
+    E, R, _C = buf.shape
+    if piece.expert >= E:
+        raise ValueError(f"checkpoint names expert {piece.expert} of {piece.module}, which has {E}")
+    step = R // piece.count
+    buf[piece.expert, piece.index * step:(piece.index + 1) * step].copy_(t)
+    fused[key][1] += step
+    return True
 
 
 def load_head(model, repo: str, revision: str | None, device: str = "cuda",
               pack_dir: str | None = None):
-    """Stream the 15 `mtp.*` tensors out of the checkpoint shards into a real
-    MTPHead. Per-tensor, never the whole shard — the same discipline
-    load_compressed uses, for the same reason.
+    """Stream the `mtp.*` tensors (15 on the dense 27B; 19 on Qwen3.6-35B-A3B,
+    785 on Ornith-1.5-35B-A3B, whose head stores its experts per expert) out
+    of the checkpoint shards into a real MTPHead. Per-tensor, never the whole
+    shard — the same discipline load_compressed uses, for the same reason.
 
     With `pack_dir` naming a pack that carries a packed head, the eligible
-    Linears come from the PACK instead (install_head_pack) and the checkpoint
-    supplies only what the codec does not touch — the norms. The head is then
-    served exactly as the trunk is: compressed, bit-exact, one decode per
-    read. Nothing changes for a pack without a head sub-pack.
+    Linears and an MoE head's expert records come from the PACK instead
+    (install_head_pack) and the checkpoint supplies only what the codec does
+    not touch — the norms, the router, the sub-bar projections. The head is
+    then served exactly as the trunk is: compressed, bit-exact, one decode
+    per read. Nothing changes for a pack without a head sub-pack: a raw MoE
+    head's per-expert pieces are fused into its experts' parameters on the
+    device (_fuse_piece). An MoE head then takes the trunk's MoE routes
+    (kernel_route.route_head).
 
     Returns None (never raises) when the checkpoint carries no MTP head: an
     unsupported model must degrade to the default decode path, loudly, not 500.
@@ -897,7 +1075,11 @@ def load_head(model, repo: str, revision: str | None, device: str = "cuda",
     text_cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
     head = MTPHead(text_cfg, model)
     dtype = next(model.parameters()).dtype
-    packed, resident = install_head_pack(head, pack_dir, device)
+    packed, records, resident = install_head_pack(head, pack_dir, device)
+    from ..codec.experts import head_parts
+
+    parts = head_parts(head.cfg.model_type)
+    fused: dict = {}
     found = 0
     snap = snapshot_dir(repo, revision)
     # the raw-trunk door, again for the head's raw path (the trunk's loader
@@ -912,7 +1094,7 @@ def load_head(model, repo: str, revision: str | None, device: str = "cuda",
                 if not key.startswith("mtp."):
                     continue
                 found += 1
-                if key in packed:
+                if _owns(key, packed, records, parts):
                     found -= 1  # counted from the pack below, wherever the raw half lives
                     # the pack IS this tensor; attaching it would materialize
                     # the bf16 read the codec exists to avoid (get_tensor is
@@ -921,9 +1103,12 @@ def load_head(model, repo: str, revision: str | None, device: str = "cuda",
                     continue
                 name = key[len("mtp."):]
                 mod_path, _, attr = name.rpartition(".")
-                mod = head.get_submodule(mod_path) if mod_path else head
                 t = sf.get_tensor(key)
                 t = t.to(device=device, dtype=dtype)
+                if parts and _fuse_piece(head, name, t, parts, fused, device):
+                    del t
+                    continue
+                mod = head.get_submodule(mod_path) if mod_path else head
                 if isinstance(mod, CompressedLinear):
                     # a bias on a packed Linear (the head has none);
                     # arrives after the swap, exactly as the trunk's does
@@ -936,7 +1121,13 @@ def load_head(model, repo: str, revision: str | None, device: str = "cuda",
                     raise ValueError(f"checkpoint tensor {key} has no home on the MTP head")
                 mod._parameters[attr] = torch.nn.Parameter(t, requires_grad=False)
                 del t
-    if not (found or packed):
+    for (mod_path, attr), (buf, rows) in fused.items():
+        mod = head.get_submodule(mod_path)
+        if rows != buf.shape[0] * buf.shape[1]:
+            raise ValueError(f"MTP head {mod_path}.{attr}: the checkpoint's per-expert pieces "
+                             f"fill {rows} of its {buf.shape[0] * buf.shape[1]} rows")
+        mod._parameters[attr] = torch.nn.Parameter(buf, requires_grad=False)
+    if not (found or packed or records):
         _warn_once("nohead", f"{repo} carries no mtp.* tensors — decoding without MTP")
         return None
     left = [n for n, p in head.named_parameters() if p.is_meta]
@@ -946,20 +1137,43 @@ def load_head(model, repo: str, revision: str | None, device: str = "cuda",
     for p in head.parameters():
         p.requires_grad_(False)
     install_deltanet_capture(model)
+    route = _route_head(head, device)
     install_draft_vocab(head, model)
+    from ..codec.swap_experts import CompressedExperts
+
     raw_bytes = sum(p.numel() * p.element_size() for p in head.parameters())
     n_params = sum(p.numel() for p in head.parameters())
     diet = ""
-    if packed:
+    if packed or records:
         # the head's real size on the device, measured: the compressed
         # tensors' runtime buffers + whatever stayed raw
         n_params += sum(m.R * m.C for m in head.modules()
                         if isinstance(m, CompressedLinear))
-        diet = (f", DIET on: {len(packed)} tensors compressed, "
+        n_params += sum(m.slots * (m.R_gu * m.H + m.R_dn * m.I) for m in head.modules()
+                        if isinstance(m, CompressedExperts) and m.tensor_codecs.get("gate_up_proj") != "stock")
+        diet = (f", DIET on: {len(packed)} tensors"
+                f"{f' + {len(records)} expert records' if records else ''} compressed, "
                 f"{(resident + raw_bytes) / 2**20:.0f} MiB resident")
-    print(f"[drinkme.mtp] head loaded: {found + len(packed)} tensors, "
-          f"{n_params / 1e9:.2f}B params {dtype}{diet}")
+    print(f"[drinkme.mtp] head loaded: {found + len(packed) + len(records)} tensors, "
+          f"{n_params / 1e9:.2f}B params {dtype}{diet}{route}")
     return head
+
+
+def _route_head(head, device: str) -> str:
+    """An MoE head's kernel routes (serving/kernel_route.route_head: the
+    trunk's MoE routes on the head's own tree — the stable router, the stock
+    experts route for a raw head's bf16 experts, the narrow GEMV for its
+    sub-bar Linears, the fused decode kernels behind their knobs), so a draft
+    step reads its experts the way a trunk layer's decode step does. A dense
+    head is left as it always was (""). Returns the boot line's tail."""
+    from ..codec.swap import is_experts_module
+    from ..codec.swap_experts import CompressedExperts
+
+    if not any(isinstance(m, CompressedExperts) or is_experts_module(m) for m in head.modules()):
+        return ""
+    from .kernel_route import describe, route_head
+
+    return f"; routes: {describe(route_head(head, device))}"
 
 
 def install_draft_vocab(head, model) -> None:
@@ -1001,6 +1215,12 @@ class _Capture:
         # which _restore_rows tolerates only while that layer is below its
         # window (nothing was shifted out, the counters are the whole story).
         self.sliding: dict[int, _SlidingSnap] = {}
+        # (layer index, state index) -> the window update_conv_state returned
+        # for a conv state past index 0 ([state ++ this batch's columns]):
+        # qwen4_exp's PLE layers keep their dilated conv (state 1) and the
+        # last ngram_size - 1 token ids (state 2) beside the DeltaNet's
+        # (_install_ple_capture)
+        self.extra: dict[tuple[int, int], torch.Tensor] = {}
         self.rows = 0
 
 
@@ -1107,6 +1327,19 @@ def _rewind_sliding(layer, snap: _SlidingSnap | None, rows: int, drop: int, i: i
 
 _ACTIVE: _Capture | None = None
 
+# The GatedDeltaNet classes whose forward _deltanet_forward_capturing
+# mirrors: qwen3_5's, and the Qwen3.5 MoE's, which transformers 5.19 ships
+# line for line the same but for the class names (modeling_qwen3_5_moe; a
+# speculative verify on Qwen3.6-35B-A3B / Ornith-1.5-35B-A3B, n-gram there,
+# goes through it). Qwen3-Next's spells its forward otherwise: not here.
+CAPTURE_CLASSES = frozenset({"Qwen3_5GatedDeltaNet", "Qwen3_5MoeGatedDeltaNet",
+                             "Qwen4ExpTextGatedDeltaNet", "Qwen4MoeTextGatedDeltaNet"})
+# the qwen4_exp PLE layer (transformers 5.19 Qwen4ExpTextPLELayer; 5.26's
+# qwen4_moe has the same code as Qwen4MoeTextPLELayer): two more conv
+# states on its DeltaNet layer's cache entry, rewound from their windows
+# (_install_ple_capture)
+PLE_CLASSES = frozenset({"Qwen4ExpTextPLELayer", "Qwen4MoeTextPLELayer"})
+
 
 def install_deltanet_capture(model) -> None:
     """Shadow `forward` on every GatedDeltaNet INSTANCE (not the class): a
@@ -1119,41 +1352,96 @@ def install_deltanet_capture(model) -> None:
     from . import suffix_attention
     suffix_attention.install(model)
     for mod in model.modules():
-        if type(mod).__name__ != "Qwen3_5GatedDeltaNet":
+        if type(mod).__name__ not in CAPTURE_CLASSES:
             continue
         if getattr(mod, "_drinkme_mtp_wrapped", False):
             continue
         orig = mod.forward  # bound, decorators intact
 
-        def fwd(self, hidden_states, cache_params=None, attention_mask=None,
+        def fwd(self, hidden_states, cache=None, attention_mask=None,
                 _orig=orig, **kwargs):
-            if (_ACTIVE is None or cache_params is None
+            # transformers 5.26's decoder layer passes the cache as `cache=`;
+            # a caller that still says `cache_params=` (deprecated until 5.40)
+            # is read the same, and only `cache=` is passed on
+            if cache is None:
+                cache = kwargs.pop("cache_params", None)
+            # state 0 is the DeltaNet's own: the bare call asks for every
+            # conv state of the layer, and qwen4_exp allocates three on each
+            # (number_of_conv_states) where only its PLE layer writes 1 and 2
+            if (_ACTIVE is None or cache is None
                     or hidden_states.shape[1] == 1
-                    or not cache_params.has_previous_state(self.layer_idx)):
-                return _orig(hidden_states, cache_params=cache_params,
+                    or not cache.has_previous_state(self.layer_idx, state_idx=0)):
+                return _orig(hidden_states, cache=cache,
                              attention_mask=attention_mask, **kwargs)
             return _deltanet_forward_capturing(self, _ACTIVE, hidden_states,
-                                               cache_params, attention_mask)
+                                               cache, attention_mask)
+
+        mod.forward = types.MethodType(fwd, mod)
+        mod._drinkme_mtp_wrapped = True
+    _install_ple_capture(model)
+
+
+def _install_ple_capture(model) -> None:
+    """Shadow `forward` on every qwen4_exp PLE layer instance: during a
+    capture, on a multi-row batch over a cache that holds its states, the
+    windows its two update_conv_state calls return (state 1, the dilated
+    conv's [9 + M] columns; state 2, the last two token ids ++ the batch's)
+    are kept in the capture, so _restore_rows can cut each state at the last
+    accepted row as it cuts the DeltaNet conv's. The forward itself is
+    upstream's, unchanged."""
+    for mod in model.modules():
+        if type(mod).__name__ not in PLE_CLASSES or getattr(mod, "_drinkme_mtp_wrapped", False):
+            continue
+        orig = mod.forward
+
+        # transformers 5.26's signature: the cache as `cache`, and the
+        # decoder layer's kwargs (output_router_logits, ...) passed through
+        def fwd(self, hidden_states, input_ids, cache, conv_mask=None, _orig=orig, **kwargs):
+            cap = _ACTIVE
+            if (cap is None or cache is None or hidden_states.shape[1] == 1
+                    or not cache.has_previous_state(self.layer_idx, state_idx=1)):
+                return _orig(hidden_states, input_ids, cache, conv_mask=conv_mask, **kwargs)
+            layer = cache.layers[self.layer_idx]
+            up = layer.update_conv_state
+
+            def recording(conv_states, state_idx=0, conv_kernel_size=None, **kw):
+                full = up(conv_states, state_idx=state_idx, conv_kernel_size=conv_kernel_size, **kw)
+                cap.extra[(self.layer_idx, state_idx)] = full.clone()
+                return full
+
+            layer.update_conv_state = recording
+            try:
+                return _orig(hidden_states, input_ids, cache, conv_mask=conv_mask, **kwargs)
+            finally:
+                del layer.update_conv_state
 
         mod.forward = types.MethodType(fwd, mod)
         mod._drinkme_mtp_wrapped = True
 
 
-def _deltanet_forward_capturing(self, cap, hidden_states, cache_params, attention_mask):
-    """Qwen3_5GatedDeltaNet.forward for the verify batch: projections and conv
-    BATCHED (one weight read for all M rows — the entire point), recurrence
-    UNROLLED (one state per position, so a rejection has somewhere to land).
+def _deltanet_forward_capturing(self, cap, hidden_states, cache, attention_mask):
+    """Qwen3_5GatedDeltaNet.forward (transformers 5.26) for the verify batch:
+    projections and conv BATCHED (one weight read for all M rows — the entire
+    point), recurrence UNROLLED (one state per position, so a rejection has
+    somewhere to land). The conv is `causal_conv1d_forward`'s multi-row
+    branch inlined, so the window it builds can be kept; the recurrence
+    takes the key heads grouped, as 5.26's forward hands them (the rule
+    repeats them itself).
 
     Mirrors the installed module's forward step for step; the state-restore
     test pins it against M sequential M=1 calls through the ORIGINAL forward,
     so a transformers change that this stops mirroring fails a test rather
-    than quietly serving a different model.
+    than quietly serving a different model. The helpers are the module's
+    OWN modeling module's (qwen3_5's, or the MoE's: CAPTURE_CLASSES), looked
+    up at call time, so the recurrence is whatever deltanet.route bound
+    there — the one serial decode calls.
     """
-    from transformers.models.qwen3_5.modeling_qwen3_5 import (
-        apply_mask_to_padding_states,
-        causal_conv1d_fn,
-        torch_recurrent_gated_delta_rule,
-    )
+    modeling = sys.modules[type(self).__module__]
+    if _fused_capture(self, modeling, hidden_states, cache, attention_mask):
+        return _deltanet_forward_capturing_fused(self, cap, modeling, hidden_states, cache)
+    apply_mask_to_padding_states = modeling.apply_mask_to_padding_states
+    causal_conv1d_fn = modeling.causal_conv1d_fn
+    torch_recurrent_gated_delta_rule = modeling.torch_recurrent_gated_delta_rule
 
     hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
     batch_size, seq_len, _ = hidden_states.shape
@@ -1166,9 +1454,9 @@ def _deltanet_forward_capturing(self, cap, hidden_states, cache_params, attentio
 
     # window = [resident conv state ++ this batch's columns]; the conv state
     # after accepting j rows is window[..., j+1 : j+1+kernel], so one saved
-    # tensor covers every rewind depth (see module docstring).
-    window = cache_params.update_conv_state(mixed_qkv, idx,
-                                            conv_kernel_size=self.conv_kernel_size)
+    # tensor covers every rewind depth (see module docstring). The update
+    # also advances the layer's cumulative_length_linear by the batch's rows.
+    window = cache.update_conv_state(mixed_qkv, idx, conv_kernel_size=self.conv_kernel_size)
     cap.win[idx] = window.clone()
     mixed_qkv = causal_conv1d_fn(window, self.conv1d.weight.squeeze(1),
                                  self.conv1d.bias, activation=self.activation)
@@ -1182,18 +1470,14 @@ def _deltanet_forward_capturing(self, cap, hidden_states, cache_params, attentio
 
     beta = b.sigmoid()
     g = -self.A_log.float().exp() * torch.nn.functional.softplus(a.float() + self.dt_bias)
-    if self.num_v_heads // self.num_k_heads > 1:
-        rep = self.num_v_heads // self.num_k_heads
-        query = query.repeat_interleave(rep, dim=2)
-        key = key.repeat_interleave(rep, dim=2)
 
-    state = cache_params.layers[idx].recurrent_states[0]
+    state = cache.get_recurrent_state(idx, state_idx=0)
     # while a CUDA graph captures this verify (serving/cudagraph.py, MEMORY)
     # the rows go into the cache's one row buffer that every width shares,
     # not into copies each graph would hold; the last row is not stored
     # (a verify that keeps every row needs no rewind: _restore_rows never
     # reads it, and a None there would fail loudly if it did)
-    bufs = (cache_params.__dict__.get("_drinkme_row_states")
+    bufs = (cache.__dict__.get("_drinkme_row_states")
             if hidden_states.is_cuda and torch.cuda.is_current_stream_capturing() else None)
     buf = None if bufs is None else bufs.get(idx)
     outs, states = [], []
@@ -1215,11 +1499,86 @@ def _deltanet_forward_capturing(self, cap, hidden_states, cache_params, attentio
     cap.rec[idx] = states
     cap.rows = seq_len
     core_attn_out = torch.cat(outs, dim=1)
-    cache_params.update_recurrent_state(state, idx)
+    cache.update_recurrent_state(state, idx)
 
     core_attn_out = self.norm(core_attn_out.reshape(-1, self.head_v_dim),
                               z.reshape(-1, self.head_v_dim))
     return self.out_proj(core_attn_out.reshape(batch_size, seq_len, -1))
+
+
+def _fused_capture(self, modeling, hidden_states, cache, attention_mask) -> bool:
+    """The verify's DeltaNet glue fused (_deltanet_forward_capturing_fused):
+    where serving/fusion.py's deltanet fusion is bound on this module (its
+    knob, DRINKME_FUSED_DELTANET; DRINKME_FUSED_VERIFY=0 the A/B) and its one-token conditions hold for the
+    batch — an accelerator, one sequence, no mask, the recurrence route
+    fla's, a contiguous conv state the cache does not record the past of."""
+    from .fusion import verify_fused
+
+    if not (self.__dict__.get("_drinkme_fused_dn") and hidden_states.device.type != "cpu"
+            and attention_mask is None and hidden_states.shape[0] == 1 and verify_fused()):
+        return False
+    layer = cache.layers[self.layer_idx]
+    rec = getattr(modeling, "torch_recurrent_gated_delta_rule", None)
+    return (getattr(rec, "route", None) == "fla" and not getattr(layer, "record_past", False)
+            and layer.conv_states[0].is_contiguous())
+
+
+def _deltanet_forward_capturing_fused(self, cap, modeling, hidden_states, cache):
+    """_deltanet_forward_capturing over the fused decode's kernels: the four
+    projections batched over the T rows (one read of each weight), the conv
+    window, the T rows' conv outputs and gates in ONE launch
+    (fusion_kernels.deltanet_conv_gates_rows: each row's arithmetic is the
+    one-token kernel's, so a row is bitwise what a one-token step computes
+    there), then the recurrence one position at a time on the grouped key
+    heads as the fused one-token step calls it (no repeat_interleave), the
+    state cloned per position for the rewind. Where transformers' path
+    launched ~40 kernels a layer around the recurrence (the window's cat and
+    copies, a grouped conv behind four transposes, the gates' elementwise
+    chain, the heads' repeat)."""
+    from . import fusion_kernels as fk
+
+    T = hidden_states.shape[1]
+    idx = self.layer_idx
+    layer = cache.layers[idx]
+    rec = modeling.torch_recurrent_gated_delta_rule
+    mixed = self.in_proj_qkv(hidden_states).view(T, -1)
+    z = self.in_proj_z(hidden_states)
+    b = self.in_proj_b(hidden_states).view(T, -1)
+    a = self.in_proj_a(hidden_states).view(T, -1)
+    qkv, g, beta, window = fk.deltanet_conv_gates_rows(
+        mixed, layer.conv_states[0][0], self.conv1d.weight.view(self.conv_dim, -1), a, b,
+        self.A_log, self.dt_bias)
+    cap.win[idx] = window.unsqueeze(0)  # [1, C, KS + T]: update_conv_state's window
+    # the kernel moved the conv state in place, past the cache: advance the
+    # layer's token count as update_conv_state would have (transformers 5.26)
+    layer.cumulative_length_linear.add_(T)
+    q = qkv[:, :self.key_dim].reshape(1, T, self.num_k_heads, self.head_k_dim)
+    k = qkv[:, self.key_dim:2 * self.key_dim].reshape(1, T, self.num_k_heads, self.head_k_dim)
+    v = qkv[:, 2 * self.key_dim:].reshape(1, T, self.num_v_heads, self.head_v_dim)
+    g = g.view(1, T, -1)
+    beta = beta.view(1, T, -1)
+    state = layer.recurrent_states[0]
+    bufs = (cache.__dict__.get("_drinkme_row_states")
+            if torch.cuda.is_current_stream_capturing() else None)
+    buf = None if bufs is None else bufs.get(idx)
+    outs, states = [], []
+    for j in range(T):
+        core, state = rec(q[:, j:j + 1], k[:, j:j + 1], v[:, j:j + 1], g=g[:, j:j + 1],
+                          beta=beta[:, j:j + 1], initial_state=state, output_final_state=True,
+                          use_qk_l2norm_in_kernel=True)
+        outs.append(core)
+        if buf is None:
+            states.append(state.clone())
+        elif j < T - 1:
+            buf[j].copy_(state)
+            states.append(buf[j])
+        else:
+            states.append(None)
+    cap.rec[idx] = states
+    cap.rows = T
+    cache.update_recurrent_state(state, idx)
+    core = self.norm(torch.cat(outs, dim=1).reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
+    return self.out_proj(core.reshape(1, T, -1))
 
 
 def _restore_rows(cache, cap, keep: int) -> None:
@@ -1228,7 +1587,7 @@ def _restore_rows(cache, cap, keep: int) -> None:
     Loud on anything unrecognized: a silent no-op here is a corrupted
     transcript, which is the one failure mode this whole feature must not
     have."""
-    from transformers.cache_utils import CacheLayerMixin, LinearAttentionCacheLayerMixin
+    from transformers.cache_utils import CacheLayerMixin, DummyLayer, LinearAttentionCacheLayerMixin
 
     from .kvcache import LiveStaticLayer
 
@@ -1237,6 +1596,10 @@ def _restore_rows(cache, cap, keep: int) -> None:
         return
     j = keep - 1
     for i, layer in enumerate(cache.layers):
+        if isinstance(layer, DummyLayer):
+            # holds nothing (transformers 5.26's placeholder for a layer
+            # with no cache, nemotron_h's MoE and MLP blocks)
+            continue
         known = False
         if isinstance(layer, LinearAttentionCacheLayerMixin):
             known = True
@@ -1253,6 +1616,21 @@ def _restore_rows(cache, cap, keep: int) -> None:
                 layer.recurrent_states[0].copy_(states[j])
                 k = layer.conv_kernel_size[0]
                 layer.conv_states[0].copy_(cap.win[i][..., j + 1:j + 1 + k])
+                # the layer's token count moves with its state: transformers
+                # 5.26's Cache.get_seq_length() reads layer 0, a linear layer
+                # on every DeltaNet hybrid, and the text positions follow it
+                layer.cumulative_length_linear.sub_(drop)
+            # qwen4_exp's PLE states (_Capture.extra), each from its window
+            for s_idx in sorted(layer.conv_states):
+                if s_idx == 0 or layer.conv_states[s_idx] is None:
+                    continue
+                window = cap.extra.get((i, s_idx))
+                if window is None:
+                    raise RuntimeError(
+                        f"no captured conv state {s_idx} for layer {i}: the verify pass "
+                        "did not go through the PLE capture (was the wrap installed?)")
+                k = layer.conv_kernel_size[s_idx]
+                layer.conv_states[s_idx].copy_(window[..., j + 1:j + 1 + k])
             # on transformers 5.15.1 LinearAttentionCacheLayerMixin is NOT a
             # CacheLayerMixin subclass, so the branch below can't reach it —
             # but it DOES define crop() (which actively shrinks states), so a
@@ -1268,12 +1646,20 @@ def _restore_rows(cache, cap, keep: int) -> None:
                 known = True
             elif isinstance(layer, LiveStaticLayer):
                 # the slot's own layer (serving/kvcache.py): the counter
-                # tensor in place AND the live-window int, together
+                # tensor in place AND the live-window int, together (and a
+                # QSA layer's compression tail: LiveStaticCompressedLayer)
                 layer.rewind(drop)
                 known = True
+            elif getattr(layer, "compression_tails", None) is not None:
+                # transformers' own compressed layer (a QSA layer outside the
+                # slot's cache): its counter alone would leave the rejected
+                # rows in the compression tail
+                raise RuntimeError(
+                    f"cannot rewind cache layer {i} ({type(layer).__name__}): its "
+                    "compression tail rewinds only as kvcache.LiveStaticCompressedLayer")
             elif isinstance(counter, torch.Tensor):
                 # StaticLayer writes at this counter and ignores cache_position
-                # entirely; in-place so the static address survives.
+                # entirely; in-place so the static address survives
                 counter.sub_(drop)
                 known = True
             elif hasattr(layer, "crop"):
@@ -1523,6 +1909,12 @@ class Speculator:
         self.cycles = 0
         self.drafted = 0
         self.accepted = 0
+        # per draft position i (0-based) over the cycles that drafted it: how
+        # many proposed a draft at i, and how many of those verify accepted
+        # (draft i is accepted only when 0..i-1 were): the per-position
+        # acceptance stats() reports, accepted[i] / drafted[i]
+        self.drafted_at: list[int] = []
+        self.accepted_at: list[int] = []
         # True when the engine replays this request's trunk forwards as CUDA
         # graphs (serving/cudagraph.py): every verify width and the serial
         # step alike, never one without the other
@@ -1989,6 +2381,13 @@ class Speculator:
         self.cycles += 1
         self.drafted += k
         self.accepted += m
+        if k > len(self.drafted_at):
+            grow = k - len(self.drafted_at)
+            self.drafted_at += [0] * grow
+            self.accepted_at += [0] * grow
+        for i in range(k):
+            self.drafted_at[i] += 1
+            self.accepted_at[i] += i < m
         metrics.record_spec(k, m)  # server-lifetime totals; s['drafted']/s['accepted']
         # above stay this REQUEST's own accounting, printed in the audit line
         # decided guard 2: the window trips here; the engine reads `bailed`
@@ -2079,6 +2478,10 @@ class Speculator:
                 "cycles": self.cycles, "drafted": self.drafted,
                 "accepted": self.accepted,
                 "acceptance": round(self.accepted / self.drafted, 3) if self.drafted else 0.0,
+                # per draft position: cycles that drafted position i, and how
+                # many of them verify accepted (cumulative: i accepted only
+                # after 0..i-1 were)
+                "drafted_at": list(self.drafted_at), "accepted_at": list(self.accepted_at),
                 "sampled": self.sampled,
                 # the adaptive bail: whether the engine ever handed this
                 # request to the serial loop, the rolling rate of the LAST
@@ -2096,7 +2499,8 @@ class Speculator:
 SpecPlan = spec_env.SpecPlan
 
 
-def spec_plan(has_head: bool, mtp_depth: int | None = None) -> SpecPlan:
+def spec_plan(has_head: bool, mtp_depth: int | None = None,
+              depth_default: int = DEFAULT_DEPTH) -> SpecPlan:
     """Read the environment. `mtp_depth` is depth_from_env()'s answer (None =
     AUTO, k > 0 = a pinned depth).
 
@@ -2104,8 +2508,27 @@ def spec_plan(has_head: bool, mtp_depth: int | None = None) -> SpecPlan:
     `ngram+mtp` run the verify batch MTP is gated on, and the lookup is
     capped to it — and is the lookup's own num_speculative_tokens when there
     is no head to cap against."""
-    return spec_env.spec_plan(has_head, mtp_depth, FUSED_M_MAX - 1, DEFAULT_DEPTH,
+    return spec_env.spec_plan(has_head, mtp_depth, FUSED_M_MAX - 1, depth_default,
                               bail_from_env(), rearm_from_env())
+
+
+def no_rewind(model) -> str | None:
+    """Why a verify over `model` could not be rewound, or None: a rejected
+    draft is undone by restoring every recurrent layer's state to the
+    accepted row (_restore_rows), and only DeltaNet state is captured
+    (CAPTURE_CLASSES), so a tree with Mamba2 mixers (nemotron_h's,
+    serving/mamba.py) speculates under no proposer. Read once per tree."""
+    if "_drinkme_no_rewind" not in getattr(model, "__dict__", {}):
+        from .mamba import mixers
+
+        ms = mixers(model)
+        why = (f"this model's {len(ms)} {type(ms[0]).__name__} layers have no verify rewind "
+               "(the verify captures DeltaNet state only)" if ms else None)
+        try:
+            model._drinkme_no_rewind = why
+        except AttributeError:  # a stub without attributes: answer, uncached
+            return why
+    return model._drinkme_no_rewind
 
 
 def maybe_speculate(head, model, params, depth: int | None = None, plan=None):
@@ -2116,7 +2539,8 @@ def maybe_speculate(head, model, params, depth: int | None = None, plan=None):
     take rejection sampling (distribution-identical; module docstring).
     Constrained output is out: the constraint walks a grammar token by
     token, which is a per-step decision the batch cannot make ahead of
-    itself.
+    itself. So is a tree whose recurrent state the verify cannot rewind
+    (no_rewind: Mamba2 mixers).
 
     WHICH PROPOSER (n-gram speculation) is serving/ngram.resolve_mode's decision, over
     DRINKME_SPEC, carried here as a SpecPlan; `head` being
@@ -2126,13 +2550,18 @@ def maybe_speculate(head, model, params, depth: int | None = None, plan=None):
     what a test or a bench calling this directly wants."""
     if plan is None:
         plan = spec_plan(head is not None,
-                         depth if depth is not None else depth_from_env())
+                         depth if depth is not None else depth_from_env(), default_depth(head))
     if plan.mode == "off":
         return None
     if params.output_schema is not None:
         _warn_once("constrained", f"speculative decoding is on ({plan.mode}) "
                                   "but this request is grammar-constrained — "
                                   "serving it serially")
+        return None
+    why = no_rewind(model)
+    if why is not None:
+        _warn_once("no-rewind", f"speculative decoding is on ({plan.mode}) but {why} — "
+                                "decoding serially")
         return None
     lookup = None
     if plan.mode in ("ngram", "ngram+mtp"):

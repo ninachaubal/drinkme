@@ -9,7 +9,9 @@ gated on a GPU (bench/radix_gemv_bitpin.py, radix_lean_gate.py)."""
 
 import pytest
 
-from drinkme.codec import radix_ops, radix_schedule
+pytest.importorskip("triton")  # radix_ops imports it at module level; a Mac has none
+
+from drinkme.codec import radix_ops, radix_schedule  # noqa: E402
 
 LEAN, SCHED = radix_ops.DECODER_SIP_LEAN, radix_ops.DECODER_SCHEDULED
 GULP = radix_ops.DECODER_GULP_LEAN
@@ -126,3 +128,39 @@ def test_args_hands_the_kernels_the_rows_alignment(backend, C, family, want):
     p = {"codec": "radix", "rx_data": "d", "rx_offsets": "o", "rx_palette": "p", "rx_schedule": "s",
          "C": C, "block_size": 1024, "widths": (3, 8)}
     assert radix_ops._args(p)[-1] == want
+
+
+@pytest.mark.parametrize("C", sorted(radix_ops.LEAN_RAGGED_ROCM))
+def test_rocm_gated_ragged_rows_run_the_lean_sip_decoder(backend, C):
+    """The MoE expert records' down rows (C = 512, 704, 768: one aligned
+    ragged block) and Nemotron-3.5-Lightning's ragged widths (1856, 2688,
+    3712) are the ragged widths bench/radix_twin_bitpin.py gated bitwise
+    under the lean sip decoder on gfx1151 (LEAN_RAGGED_ROCM), so a ROCm
+    build serves them lean; sip only (the gate ran sip), and the override
+    still forces the scheduled decoder."""
+    backend("rocm")
+    p = {"codec": "radix", "rx_data": "d", "rx_offsets": "o", "rx_palette": "p", "rx_schedule": "s",
+         "C": C, "block_size": 1024, "widths": (3, 8)}
+    assert radix_ops._args(p)[-1] == LEAN
+    assert radix_ops._args({**p, "widths": (2, 2, 4, 8)})[-1] == SCHED
+    assert radix_ops._args({**p, "widths": (2, 3, 8)})[-1] == SCHED
+    backend("rocm", "scheduled")
+    assert radix_ops._args(p)[-1] == SCHED
+
+
+@pytest.mark.parametrize("C", [32, 520, 776, 1032, 3584, 5376])
+def test_rocm_other_aligned_ragged_rows_stay_scheduled(backend, C):
+    """Only the gated widths: another aligned ragged row on ROCm keeps the
+    scheduled decoder (the dense Linears' C >= 1024 never reach the set)."""
+    backend("rocm")
+    p = {"codec": "radix", "rx_data": "d", "rx_offsets": "o", "rx_palette": "p", "rx_schedule": "s",
+         "C": C, "block_size": 1024, "widths": (3, 8)}
+    assert radix_ops._args(p)[-1] == SCHED
+
+
+def test_the_rocm_lean_set_is_the_gated_widths():
+    """The ROCm lean set is exactly the widths the twin gate ran at: the
+    expert records' down rows (below one block) and Lightning's three
+    (its expert and dense rows), every one aligned and ragged."""
+    assert radix_ops.LEAN_RAGGED_ROCM == {512, 704, 768, 1856, 2688, 3712}
+    assert all(C % radix_ops.LEAN_RAGGED_ALIGN == 0 and C % 1024 for C in radix_ops.LEAN_RAGGED_ROCM)

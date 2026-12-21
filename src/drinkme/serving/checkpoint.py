@@ -31,7 +31,11 @@ CTX_CAP = 8192
 # tokenizer_config.json is the exact file tokenizer() below gates on, plus
 # one vocabulary payload in whichever spelling the family ships.
 _VOCAB_FILES = ("tokenizer.json", "tokenizer.model", "vocab.json", "spiece.model",
-                "vocab.txt")
+                "vocab.txt", "tokenizer-compat/tokenizer.json")
+# The last is Qwen4-35B-A3B's: its root tokenizer is tiktoken.model read by
+# remote code, and the HF one drinkme loads lives in tokenizer-compat/
+# (serving/qwen4_chat.py), the one subfolder a pack embeds
+# (codec/identity.EMBED_SUBFOLDERS).
 
 
 def missing_from_snapshot(local: str) -> list[str]:
@@ -70,9 +74,12 @@ def missing_from_snapshot(local: str) -> list[str]:
 
 
 # What snapshot_dir fetches: the weights and the small serving-critical
-# files, never the rest of a repo (README, LICENSE, images).
+# files, plus the licence text and notice a pack embeds (codec/pack.py
+# _EMBED_PATTERNS: a pack made on a fresh machine must retain the model's
+# licence, which OpenMDW-1.1 and Apache-2.0 require of a distribution),
+# never the rest of a repo (README, images).
 SNAPSHOT_PATTERNS = ("*.safetensors", "*.safetensors.index.json", "*.json",
-                     "*.jinja", "*.txt", "tokenizer.model")
+                     "*.jinja", "*.txt", "tokenizer.model", "LICENSE*", "NOTICE*")
 
 
 @functools.lru_cache(maxsize=None)
@@ -228,10 +235,19 @@ def largest_tensor_bytes(snap: str) -> int | None:
     fit arithmetic charges resident + this. A caller whose snapshot is not on
     disk yet (bench's fit check before the download) passes None and the
     arithmetic charges fit.STAGING_SHARD_BYTES instead. Torch-free, so
-    `bench --dry-run` can read it."""
+    `bench --dry-run` can read it.
+
+    An MoE checkpoint stored per expert (codec/experts.EXPERT_FAMILIES:
+    Qwen3-30B-A3B's gate/up/down per expert) counts each expert record its
+    pieces gather into as one tensor (codec/experts.largest_record_bytes):
+    the packer and the compressed loader hold a whole record on the host at
+    once (0.81 GB for Qwen3-30B-A3B's gate_up, above its 0.62 GB
+    embedding). The walker itself fuses piece by piece, so for the stock
+    arm this is an upper bound."""
     import math
 
-    from ..codec.pack import _shard_headers
+    from ..codec.experts import largest_record_bytes
+    from ..codec.pack import _shard_headers, read_config_json
     from ..check import _dtype_nbytes
 
     try:
@@ -240,8 +256,13 @@ def largest_tensor_bytes(snap: str) -> int | None:
         return None
     if not headers:
         return None
-    return max(_dtype_nbytes(dtype) * math.prod(shape or [0])
-               for dtype, shape, _path in headers.values())
+    largest = max(_dtype_nbytes(dtype) * math.prod(shape or [0])
+                  for dtype, shape, _path in headers.values())
+    try:
+        config = read_config_json(snap)
+    except (OSError, ValueError):
+        config = {}
+    return max(largest, largest_record_bytes(headers, config))
 
 
 def checkpoint_tensor_bytes(snap: str) -> int | None:
@@ -315,23 +336,43 @@ def tokenizer(repo: str, revision: str | None):
     transformers FABRICATES a tokenizer from a partial cache — no tokenizer
     files at all — instead of raising; the degenerate object has no
     chat_template and serves 500s on a fresh machine. A snapshot ref is
-    not a tokenizer."""
+    not a tokenizer.
+
+    A Qwen4-35B-A3B checkpoint (qwen4_chat.serves) loads its
+    `tokenizer-compat/` tokenizer with the model's chat encoder attached
+    (serving/qwen4_chat.py): its root tokenizer is remote code.
+
+    Every tokenizer comes back with its text engine attached
+    (serving/tokenizer_engine.py: toks over what the HF tokenizer object
+    runs, or the HF tokenizer itself, chosen by load-time probes), and one
+    boot-log line saying which."""
     from transformers import AutoTokenizer
+
+    from . import qwen4_chat, tokenizer_engine
 
     kw = {"revision": revision} if revision else {}
     if os.path.isdir(repo):  # local checkpoint dir — no hub cache involved
-        return AutoTokenizer.from_pretrained(repo, **kw)
+        if qwen4_chat.serves(repo):  # its HF tokenizer + the model's chat encoder
+            return qwen4_chat.load_tokenizer(repo)
+        return tokenizer_engine.attach(AutoTokenizer.from_pretrained(repo, **kw), repo)
     from huggingface_hub import try_to_load_from_cache
 
     cached = try_to_load_from_cache(
         repo, "tokenizer_config.json", **({"revision": revision} if revision else {})
     )
+    if isinstance(cached, str) and qwen4_chat.serves(os.path.dirname(cached)):
+        return qwen4_chat.load_tokenizer(os.path.dirname(cached))
     if isinstance(cached, str):
         try:
-            return AutoTokenizer.from_pretrained(repo, local_files_only=True, **kw)
+            tok = AutoTokenizer.from_pretrained(repo, local_files_only=True, **kw)
         except (OSError, ValueError):
             pass
-    return AutoTokenizer.from_pretrained(repo, **kw)
+        else:
+            return tokenizer_engine.attach(tok, os.path.dirname(cached))
+    tok = AutoTokenizer.from_pretrained(repo, **kw)
+    # the snapshot the download just filled (a cache lookup, no network)
+    cached = try_to_load_from_cache(repo, "tokenizer_config.json", **kw)
+    return tokenizer_engine.attach(tok, os.path.dirname(cached) if isinstance(cached, str) else None)
 
 
 def resolve_ctx(native: int, ctx: int | None) -> int:
@@ -561,3 +602,38 @@ def resolve_source(repo: str, revision: str | None, pack_dir: str | None) -> tup
     else:
         snap = snapshot_dir(repo, revision)
     return snap, resolved_revision(snap)
+
+
+# ------------------------------------------------- tensors kept in float32 --
+#
+# transformers' from_pretrained(dtype=bfloat16) casts every floating tensor
+# it loads to bf16 except the ones a model class lists in
+# `_keep_in_fp32_modules_strict`, which it keeps in float32 (5.19,
+# modeling_utils._get_dtype_plan, applied in core_model_loading: each entry
+# a glob with `*` read as `.*`, re.search'd, unanchored, against the
+# tensor's name in the model; `_keep_in_fp32_modules` applies to fp16 loads
+# only, which drinkme never makes). nemotron_h lists (5.26 adds its router
+# weight, `gate.weight`, bf16 on disk and widened exactly)
+# `e_score_correction_bias`, its router's F32 selection bias: rounded to
+# bf16 it collapses to 1-4 values a layer (its experts' differences sit
+# under one large offset), which changed the expert set of 25% (Lightning-
+# 30B-A3B) and 78% (Bolt-74B-A9B) of 23.7k tokens of text at layer 1. Every
+# loader that casts raw tensors
+# itself (engines.stream_checkpoint; codec/pack's residentBytes, which
+# charges them) keeps the same names in float32. No family drinkme served
+# before nemotron_h lists any (tests/test_nemotron_pack.py checks each).
+
+
+def fp32_strict(model):
+    """A predicate over a tensor's name in `model` (the skeleton name):
+    True for one transformers' from_pretrained(dtype=bf16) keeps in float32
+    (`_keep_in_fp32_modules_strict`, which post_init gathers onto the top
+    model from every submodel), matched as transformers matches it. None
+    when the model lists none: every floating tensor is bf16, as before."""
+    import re
+
+    globs = sorted(getattr(model, "_keep_in_fp32_modules_strict", None) or ())
+    if not globs:
+        return None
+    rx = re.compile("|".join(f"(?:{g.replace('*', '.*')})" for g in globs))
+    return lambda name: rx.search(name) is not None

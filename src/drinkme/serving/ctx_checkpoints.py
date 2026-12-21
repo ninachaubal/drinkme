@@ -145,7 +145,7 @@ KEEP = 0.5
 MEDIA_ENV = "DRINKME_MEDIA_CHECKPOINTS"
 MEDIA_DEFAULT = 2
 
-FULL, SLIDING, LINEAR = "full", "sliding", "linear"
+FULL, SLIDING, LINEAR, EMPTY = "full", "sliding", "linear", "empty"
 
 
 def max_from_env(explicit: int | None = None) -> int:
@@ -209,12 +209,18 @@ def layer_kind(layer) -> str | None:
     """How a slot cache layer reaches an earlier position: FULL (rewind by
     length: kvcache.LiveStaticLayer), SLIDING (transformers'
     StaticSlidingWindowLayer surface: two counters beside a ring), LINEAR (a
-    linear-attention layer's conv and recurrent states), or None for a layer
-    this module does not know, which turns checkpoints off for the cache.
-    Recognized by surface, as slotstore and mtp.py recognize a sliding
-    layer."""
+    linear-attention layer's conv and recurrent states), EMPTY (a layer that
+    holds nothing: transformers 5.26's DummyLayer, which it gives nemotron_h's
+    MoE and MLP blocks where 5.19 gave an empty LinearAttentionLayer), or
+    None for a layer this module does not know, which turns checkpoints off
+    for the cache. Recognized by surface, as slotstore and mtp.py recognize
+    a sliding layer."""
+    from transformers.cache_utils import DummyLayer
+
     from .kvcache import LiveStaticLayer
 
+    if isinstance(layer, DummyLayer):
+        return EMPTY
     if hasattr(layer, "conv_states") and hasattr(layer, "recurrent_states"):
         # transformers' hybrid classes also carry an attention half
         return None if hasattr(layer, "cumulative_length") else LINEAR
@@ -288,6 +294,18 @@ def ring_holds(cache, n: int) -> bool:
 def _linear_live(layer) -> bool:
     return any(layer.is_conv_states_initialized.values()) or any(
         layer.is_recurrent_states_initialized.values())
+
+
+def set_linear_length(cache, n: int) -> None:
+    """Set every linear-attention layer's token count
+    (`cumulative_length_linear`) to n, the full layers' length. transformers
+    5.26 takes the text positions from layer 0's count
+    (`Cache.get_seq_length`), a linear layer on every DeltaNet hybrid, where
+    5.19 took them from the cache_position drinkme passes: a move of the full
+    layers that leaves the count behind shifts every later position."""
+    for layer, kind in zip(cache.layers, kinds(cache)):
+        if kind == LINEAR:
+            layer.cumulative_length_linear.fill_(n)
 
 
 def rewind(cache, n: int) -> None:
@@ -380,7 +398,8 @@ def snapshot(cache, task: int, at: int | None = None, media: bool = False) -> Ch
 def restore(cache, ck: Checkpoint) -> None:
     """Put `cache` back at checkpoint `ck`: its snapshot copied into the live
     tensors in place (their static addresses survive, as mtp.py's rewind
-    requires), the full layers rewound to ck.n by length."""
+    requires), the full layers rewound to ck.n by length, the linear layers'
+    token counts set to ck.n (set_linear_length)."""
     for i, (layer, kind) in enumerate(zip(cache.layers, kinds(cache))):
         if kind == FULL:
             if layer.live < ck.n:
@@ -401,6 +420,7 @@ def restore(cache, ck: Checkpoint) -> None:
                 if rec is not None:
                     layer.recurrent_states[s].copy_(rec)
                 layer.has_previous_state[s] = prev
+    set_linear_length(cache, ck.n)
     got = length(cache)
     if got != ck.n:
         raise ValueError(f"restored cache holds {got} tokens, checkpoint is at {ck.n}")
@@ -632,12 +652,33 @@ def media_positions(ends, start: int, n_prompt: int, media_max: int) -> list[int
 # A gated-DeltaNet layer's recurrent state is float32 whatever the model's
 # dtype: transformers' torch path computes it in float32 and never casts it
 # back (modeling_qwen3_5.torch_chunk_gated_delta_rule), and the served 27B's
-# boot line measures 154,927,232 B of slot state for its 48 linear layers,
-# which is 48 x (48 x 128 x 128 x 4 B + a bf16 conv state) + 16 int64
-# counters.
+# boot line measured 154,927,232 B of slot state for its 48 linear layers on
+# transformers 5.19, which is 48 x (48 x 128 x 128 x 4 B + a bf16 conv
+# state) + 16 int64 counters (5.26 adds an int64 token count to each linear
+# layer, cumulative_length_linear: 384 B more).
 STATE_BYTES = 4
 # a StaticLayer's `cumulative_length`: a 0-dim int64 tensor
 COUNTER_BYTES = 8
+
+# config.json's legacy layer-type names as transformers reads them into
+# layer_types (5.19 configuration_utils._LEGACY_LAYER_TYPE_REMAP): nemotron_h
+# writes `layers_block_type` with "mamba" / "moe" / "attention", which its
+# NemotronHConfig maps onto layer_types as linear_attention / moe /
+# full_attention
+_LEGACY_LAYER_TYPES = {"mamba": "linear_attention", "attention": "full_attention"}
+# the Mamba2 fields of a config (nemotron_h's): heads, head dim, groups,
+# state size, conv kernel
+_MAMBA_FIELDS = ("mamba_num_heads", "mamba_head_dim", "n_groups", "ssm_state_size", "conv_kernel")
+
+
+def layer_kinds(tc: dict) -> list[str]:
+    """A text config dict's per-layer types as transformers names them in
+    `layer_types`: its own `layer_types`, else its `layers_block_type`
+    (nemotron_h's) with the legacy names remapped; [] for neither."""
+    kinds = tc.get("layer_types")
+    if kinds:
+        return list(kinds)
+    return [_LEGACY_LAYER_TYPES.get(k, k) for k in tc.get("layers_block_type") or ()]
 
 
 def config_bytes(config: dict, dtype_bytes: int = 2, ctx: int | None = None,
@@ -650,9 +691,14 @@ def config_bytes(config: dict, dtype_bytes: int = 2, ctx: int | None = None,
     window as the slot's allocation does (StaticSlidingWindowLayer holds
     min(window, max_cache_len) rows). tests/test_serving_ctx_checkpoints.py
     holds this equal to a real snapshot's bytes on the gemma-4, Qwen3.5 and
-    Muse-Glimmer toys."""
+    Muse-Glimmer toys. A Mamba2 layer (nemotron_h's `layers_block_type`
+    "mamba", layer_kinds) holds a conv state [conv_dim, kernel] in the
+    model's dtype, conv_dim = heads x head_dim + 2 x groups x state, and a
+    recurrent state [heads, head_dim, state] in float32: transformers'
+    LinearAttentionLayer for it, tests/test_nemotron_pack.py holds this
+    equal to its bytes on the toy."""
     tc = config.get("text_config", config)
-    types = tc.get("layer_types") or []
+    types = layer_kinds(tc)
     heads = int(tc.get("num_attention_heads") or 1)
     head_dim = int(tc.get("head_dim") or int(tc.get("hidden_size", 0)) // heads)
     kv_heads = int(tc.get("num_key_value_heads") or heads)
@@ -666,10 +712,16 @@ def config_bytes(config: dict, dtype_bytes: int = 2, ctx: int | None = None,
             dims = [tc.get(k) for k in ("linear_num_key_heads", "linear_num_value_heads",
                                         "linear_key_head_dim", "linear_value_head_dim",
                                         "linear_conv_kernel_dim")]
-            if None in dims:
-                continue  # a config without the gated-DeltaNet fields: nothing to size
-            k_heads, v_heads, k_dim, v_dim, kernel = (int(d) for d in dims)
-            conv_dim = 2 * k_heads * k_dim + v_heads * v_dim
-            total += conv_dim * kernel * dtype_bytes
-            total += v_heads * k_dim * v_dim * state_bytes
+            mamba = [tc.get(k) for k in _MAMBA_FIELDS]
+            if None not in dims:
+                k_heads, v_heads, k_dim, v_dim, kernel = (int(d) for d in dims)
+                conv_dim = 2 * k_heads * k_dim + v_heads * v_dim
+                total += conv_dim * kernel * dtype_bytes
+                total += v_heads * k_dim * v_dim * state_bytes
+            elif None not in mamba:
+                heads, head_dim, groups, state, kernel = (int(d) for d in mamba)
+                conv_dim = heads * head_dim + 2 * groups * state
+                total += conv_dim * kernel * dtype_bytes
+                total += heads * head_dim * state * state_bytes
+            # else: neither a gated-DeltaNet's fields nor a Mamba2's: nothing to size
     return total

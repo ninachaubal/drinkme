@@ -41,6 +41,30 @@ def test_cpu_adapter_preserves_upstream_dispatch():
     assert calls == [{"activation": "silu", "marker": 3}]
 
 
+def test_a_dilated_window_goes_upstream(monkeypatch):
+    """transformers 5.26's qwen4_exp PLE short conv calls causal_conv1d_fn
+    with `dilation=` (its n-gram size); fla's kernel has no dilation, so
+    the adapter hands every dilated call to the upstream function, dilation
+    and all, even a window the kernel would otherwise take. The device test
+    is lifted (`.device.type` read as cuda) so only the dilation decides."""
+    calls = []
+
+    def existing(*a, **kw):
+        calls.append(kw)
+        return torch.zeros(1)
+
+    def forbidden(*a, **kw):
+        pytest.fail("fla's kernel took a dilated window")
+
+    adapter = conv.make_adapter(forbidden, existing)
+    x, w = torch.randn(1, 8, conv.MIN_ROWS + 12), torch.randn(8, 4)
+    monkeypatch.setattr(torch.Tensor, "device", property(lambda self: torch.device("cuda")))
+    adapter(x, w, activation="silu", dilation=3)
+    assert calls == [{"activation": "silu", "dilation": 3}]
+    with pytest.raises(pytest.fail.Exception, match="took a dilated window"):
+        adapter(x, w, activation="silu", dilation=1)
+
+
 def test_route_validation_and_cpu(model, monkeypatch):
     monkeypatch.delenv(conv.ENV, raising=False)
     assert conv.route(model, "cpu") == "torch"

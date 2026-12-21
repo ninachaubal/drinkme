@@ -98,6 +98,26 @@ _kernel = mx.fast.metal_kernel(
     source=_SOURCE,
 )
 
+# THE ROW GATHER (decode_rows): the same decoder over the rows `rows` names,
+# out[i] = W[rows[i]] — a coded embedding table's lookup. The flattened
+# (output row, block) index replaces (row, block); the directory entry is
+# the named row's. `NR` (params[4]) is the output rows.
+_SOURCE_ROWS = _SOURCE.replace(
+    "    uint total = R * NB;\n", "    uint total = params[4] * NB;\n").replace(
+    "    uint r = gbb / NB;\n    uint b = gbb - r * NB;\n",
+    "    uint r = gbb / NB;\n    uint b = gbb - r * NB;\n    uint src = min(rows[r], R - 1u);\n").replace(
+    "rx_decode_chunk<NT, W0, W1, W2, TPB>(data, offsets, palette, gbb, n, sub, lane, lw, ex, amask);",
+    "rx_decode_chunk<NT, W0, W1, W2, TPB>(data, offsets, palette, src * NB + b, n, sub, lane, lw, ex, amask);")
+assert _SOURCE_ROWS.count("rows[r]") == 1 and "src * NB + b" in _SOURCE_ROWS and "params[4] * NB" in _SOURCE_ROWS
+
+_kernel_rows = mx.fast.metal_kernel(
+    name="drinkme_radix_decode_rows",
+    input_names=["data", "offsets", "palette", "params", "rows"],
+    output_names=["out"],
+    header=gemv_radix._HEADER,
+    source=_SOURCE_ROWS,
+)
+
 
 def _template(res: dict) -> list:
     w = list(res["widths"]) + [0, 0, 0]
@@ -117,6 +137,31 @@ def decode_dense_resident(res: dict) -> mx.array:
         inputs=[res["data"], res["offsets"], res["palette"], res["params"]],
         template=_template(res),
         output_shapes=[(R, C)], output_dtypes=[mx.uint16],
+        grid=(grid, 1, 1), threadgroup=(TG, 1, 1),
+    )
+    return out
+
+
+def decode_rows(res: dict, rows: mx.array) -> mx.array:
+    """The bf16 bit patterns of rows `rows` (uint32 / int32 [N], each < R; a
+    row past R reads the last) as uint16 [N, C], UNEVALUATED: the lossless
+    decode of exactly those rows, so bitwise W[rows]. One dispatch of
+    ceil(N*NB / blocks-per-SIMD-group) SIMD groups."""
+    rows = rows.reshape(-1)
+    if rows.dtype == mx.int32:
+        rows = rows.view(mx.uint32)
+    elif rows.dtype != mx.uint32:
+        rows = rows.astype(mx.uint32)
+    N = int(rows.shape[0])
+    R, C, NB = res["R"], res["C"], res["NB"]
+    bps = SIMD // int(res["TPB"])
+    groups = -(-(N * NB) // bps)
+    grid = max(1, -(-groups // (TG // SIMD))) * TG
+    params = mx.concatenate([res["params"][:4], mx.array([N], dtype=mx.uint32), res["params"][5:]])
+    (out,) = _kernel_rows(
+        inputs=[res["data"], res["offsets"], res["palette"], params, rows],
+        template=_template(res),
+        output_shapes=[(N, C)], output_dtypes=[mx.uint16],
         grid=(grid, 1, 1), threadgroup=(TG, 1, 1),
     )
     return out

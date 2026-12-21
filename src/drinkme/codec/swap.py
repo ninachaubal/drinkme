@@ -16,7 +16,9 @@ THE MODULES (make_module picks by the tensor's own kind):
                          to_device_twin, at the twin's own launch rows
                          (radix_schedule.select_twin)
 CompressedLinear is the shared base: the M dispatch, the epilogue, the CPU
-reference route; the arm bodies are each subclass's own. The kernel route
+reference route; the arm bodies are each subclass's own. An MoE layer's
+experts module is not a Linear: make_experts installs
+codec/swap_experts.CompressedExperts over its two expert records. The kernel route
 (serving/kernel_route.py) also adopts raw Linears the codec does not hold:
 NarrowLinear below the row threshold, StockLinear (the stock GEMV; in a
 codec tree the raw GEMV, RAW_GEMV) at or above it.
@@ -838,6 +840,129 @@ def install_stock_gemv(model, device: str, mode: str, raw: str = "stock") -> int
     return done
 
 
+# THE STOCK EXPERTS: what a bf16 MoE experts module (the stock arm's,
+# `serve --stock`'s: is_experts_module, its fused [E, R, C] parameters on
+# the device) runs, per gfx target. "transformers": the module's own forward,
+# config._experts_implementation's (grouped_mm by default). "gemv": the
+# module's own parameters read through the twin's row-group GEMV
+# (swap_experts.make_experts_stock: radix_ops.gemv_groups with RAW=True at
+# radix_schedule.EXPERT_TWIN_ROWS) below swap_experts.prefill_min() tokens,
+# transformers' forward over the same parameters from there; no copy.
+# On gfx1151 grouped_mm is ATen's per-group fallback (bench/
+# moe_expert_microbench.py, T1: one hipBLASLt GEMM per active expert, a
+# synchronous offsets copy and 256 host item() per step): 1332 us for one
+# token's experts on Qwen3-30B-A3B's layer 24 against 326 for the GEMV at
+# its twin rows, 0.24 of the wall against 0.97. A stock arm on it would
+# measure that fallback, not BF16, so on gfx1151 the stock arm's experts
+# make the twin's call, as its Linears do (STOCK_GEMV "triton").
+# sm80 (2026-11-01; the targets are named as
+# swap_experts.grouped_target names them), qwen3_moe only
+# (STOCK_EXPERTS_FAMILIES): on Modal's A100 80GB PCIe,
+# Qwen3-30B-A3B-Instruct-2507's stock arm decoded the bench prompt at 8.31
+# tok/s through grouped_mm eager and could take no CUDA graph (its capture
+# raised "Cannot copy between CPU and CUDA tensors during CUDA graph
+# capture"); through the GEMV at the cuda rows it took one and decoded at
+# 75.3 tok/s, 115.4 with the fusions (bench/moe_cuda_ladder.py), and its
+# graph replay was bitwise its eager static step at 1-6 rows
+# (bench/cuda_graph_gate.py). A stock arm on grouped_mm would time a route
+# that cannot graph, not BF16. Other targets were not measured and keep
+# "transformers".
+# DRINKME_STOCK_EXPERTS=transformers | gemv overrides.
+STOCK_EXPERTS = {"gfx1151": "gemv", "sm80": "gemv"}
+# a target whose measurement covered some families only: the families (the
+# experts' config.model_type) its STOCK_EXPERTS entry applies to there; a
+# target not listed (gfx1151) takes it for every family
+# sm80 (2026-11-02): the Qwen3.5 MoE (its shared
+# expert as slot k+1, install_stock_experts) and nemotron_h (non-gated) too.
+# On an A100-SXM4-80GB the GEMV route's stock arm took a CUDA graph replayed
+# bitwise its eager static step (bench/cuda_graph_gate.py): the bench loop
+# 22.9 -> 126.9 tok/s on Qwen3.6-35B-A3B, 29.4 -> 120.1 on
+# NVIDIA-Nemotron-3.5-Lightning-30B-A3B; grouped_mm cannot be captured.
+STOCK_EXPERTS_FAMILIES: dict[str, frozenset] = {
+    "sm80": frozenset({"qwen3_moe", "qwen3_5_moe", "qwen3_5_moe_text", "nemotron_h"})}
+STOCK_EXPERTS_ENV = "DRINKME_STOCK_EXPERTS"
+STOCK_EXPERTS_MODES = ("transformers", "gemv")
+
+
+def stock_experts_mode(device: str, family: str | None = None) -> str:
+    """The stock experts route for this process's device and an experts
+    module of `family` (its config.model_type): DRINKME_STOCK_EXPERTS when
+    set to a mode, else STOCK_EXPERTS's entry for the target
+    (swap_experts.grouped_target) where STOCK_EXPERTS_FAMILIES, when it
+    lists the target, holds the family, else "transformers"; always
+    "transformers" off the accelerator."""
+    spec = os.environ.get(STOCK_EXPERTS_ENV, "auto").strip() or "auto"
+    if spec not in ("auto",) + STOCK_EXPERTS_MODES:
+        raise ValueError(f"{STOCK_EXPERTS_ENV}={spec!r}: one of auto, {', '.join(STOCK_EXPERTS_MODES)}")
+    if not str(device).startswith("cuda"):
+        return "transformers"
+    if spec != "auto":
+        return spec
+    from .swap_experts import grouped_target
+
+    target = grouped_target()
+    families = STOCK_EXPERTS_FAMILIES.get(target)
+    if families is not None and family not in families:
+        return "transformers"
+    return STOCK_EXPERTS.get(target, "transformers")
+
+
+def experts_impl(model, mode: str) -> str:
+    """The stock experts route as the record names it: "gemv", or under
+    "transformers" the implementation transformers dispatches on
+    (config._experts_implementation: grouped_mm, eager, batched_mm)."""
+    if mode == "gemv":
+        return "gemv"
+    impl = getattr(getattr(model, "config", None), "_experts_implementation", None)
+    return str(impl or "grouped_mm")
+
+
+def install_stock_experts(model, device: str, mode: str) -> int:
+    """The stock experts `mode` onto the tree: under "gemv" on the
+    accelerator, every bf16 experts module whose fused parameters are on the
+    device is replaced by swap_experts.make_experts_stock over those same
+    parameters. A codec tree's CompressedExperts (the compressed arm, the
+    twin) is not a bf16 module and stays. Returns how many were replaced.
+
+    A block whose shared expert fits a record slot (shared_expert_of, the
+    rule eligible_experts applies; codec/experts.SHARED_EXPERTS) runs it as
+    slot k+1 here too, as the compressed and twin arms do: its weights move
+    into the experts' [E+1] records (make_experts_stock), one layer at a
+    time, the released parameters handed back to the allocator, and the
+    block's forward is swap_experts.shared_slot_forward.
+
+    Either layout (codec/experts.module_params): a non-gated module
+    (nemotron_h's up_proj / down_proj) runs act_fn between the two GEMVs,
+    as its compressed records do (swap_experts.CompressedExperts)."""
+    if mode != "gemv" or not str(device).startswith("cuda"):
+        return 0
+    from .experts import family_shared, module_params
+    from .swap_experts import install_shared_slot, make_experts_stock
+
+    attrs = family_shared(getattr(getattr(model, "config", None), "model_type", None))
+    done = 0
+    for parent_name, parent in list(model.named_modules()):
+        for child_name, child in list(parent.named_children()):
+            # the record layouts' rows (out, in), no bias: what the
+            # row-group GEMV reads
+            if not is_experts_module(child) or child.is_transposed or child.has_bias:
+                continue
+            params = [child._parameters.get(p) for p in module_params(child)]
+            if not all(isinstance(p, torch.nn.Parameter) and p.dim() == 3 and p.dtype == torch.bfloat16
+                       and p.device.type == "cuda" for p in params):
+                continue
+            del params
+            mlp = shared_expert_of(parent, child, attrs) if attrs is not None else None
+            path = (f"{parent_name}.{attrs[0]}" if parent_name else attrs[0]) if mlp is not None else None
+            new = make_experts_stock(child, device, shared=mlp, shared_path=path)
+            setattr(parent, child_name, new)
+            if mlp is not None:
+                install_shared_slot(parent, new)
+                torch.cuda.empty_cache()
+            done += 1
+    return done
+
+
 # What a swapped Linear may BE, for the one checkpoint walker
 # (serving/engines.stream_checkpoint): a module of one of these types at a
 # Linear's slot already holds its weight (packed, or the twin's raw bf16),
@@ -884,6 +1009,162 @@ def eligible_linears(model):
                 continue
             name = f"{parent_name}.{child_name}" if parent_name else child_name
             yield name, parent, child_name, child
+
+
+# The @use_experts_implementation flags transformers sets on every experts
+# module (transformers/integrations/moe.py), and the values of the layouts
+# an expert record describes, by has_gate: gated, gate rows then up rows in
+# gate_up_proj; non-gated, up_proj alone (is_concatenated says nothing
+# there: transformers leaves its default, True, on nemotron_h); either way
+# (out, in) orientation and no bias (codec/experts.py; pinned per family by
+# tests/test_moe_expert_layout.py and tests/test_nemotron_pack.py).
+_EXPERTS_FLAGS = ("has_gate", "has_bias", "is_transposed", "is_concatenated")
+_RECORD_LAYOUTS = ({"has_gate": True, "is_concatenated": True, "is_transposed": False, "has_bias": False},
+                   {"has_gate": False, "is_transposed": False, "has_bias": False})
+
+
+def is_experts_module(mod) -> bool:
+    """Is `mod` a transformers experts module: the decorator's flags and the
+    two fused parameters' attributes its layout carries (codec/experts.
+    module_params: gate_up_proj and down_proj, or up_proj and down_proj
+    when has_gate is False)? Found by attribute, never by class name, so
+    every family's class qualifies."""
+    from .experts import module_params
+
+    return (all(hasattr(mod, k) for k in _EXPERTS_FLAGS)
+            and all(hasattr(mod, p) for p in module_params(mod)))
+
+
+def eligible_experts(model) -> list:
+    """The expert records (codec/experts.Record) the codec packs for this
+    tree, in module order: for every experts module (is_experts_module)
+    whose flags are the record layout's, both fused parameters, each a 3D
+    bf16 Parameter [E, R, C] with C % 4 == 0 and one E between them. No
+    min-dim rule (an expert's down rows are 512-768 weights). A module that
+    misses any term keeps both parameters raw, so a module is either all
+    records or none (what CompressedExperts serves).
+
+    Only for families codec/experts.EXPERT_FAMILIES names (by the tree's
+    model_type): each has a CPU toy test of its layout and its checkpoint
+    mapping, and a family without an entry packs exactly as drinkme 1.2.0
+    did (its experts raw). A module's layout must be its family's (codec/
+    experts.fused_params: gated, or non-gated for nemotron_h), so a
+    transformers that changed a family's experts class is never packed in a
+    layout the family's table does not describe. Works on meta skeletons,
+    like eligible_linears.
+
+    In a family with a gated shared expert (codec/experts.SHARED_EXPERTS),
+    a module whose block's shared expert fits a slot (shared_expert_of) has
+    records that carry it last (Record.shared, its path)."""
+    from .experts import Record, family_parts, family_shared, fused_params, module_params
+
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    if family_parts(model_type) is None:
+        return []
+    shared_attrs = family_shared(model_type)
+    out = []
+    for name, mod in model.named_modules():
+        if not is_experts_module(mod):
+            continue
+        if not any(all(getattr(mod, k) is v for k, v in layout.items()) for layout in _RECORD_LAYOUTS):
+            continue
+        names = module_params(mod)
+        if names != fused_params(model_type):
+            continue
+        params = [getattr(mod, p) for p in names]
+        if not all(isinstance(p, torch.nn.Parameter) and p.dim() == 3
+                   and p.dtype == torch.bfloat16 and p.shape[2] % 4 == 0 for p in params):
+            continue
+        if len({int(p.shape[0]) for p in params}) != 1:
+            continue
+        shared = None
+        if shared_attrs is not None:
+            parent_path = name.rpartition(".")[0]
+            block = model.get_submodule(parent_path) if parent_path else model
+            if shared_expert_of(block, mod, shared_attrs) is not None:
+                shared = f"{parent_path}.{shared_attrs[0]}" if parent_path else shared_attrs[0]
+        out.extend(Record(name, pn, *(int(x) for x in p.shape), shared)
+                   for pn, p in zip(names, params))
+    return out
+
+
+def shared_expert_of(block, experts, attrs: tuple[str, str]):
+    """The sparse block's shared expert when it can ride as the last slot of
+    `experts`' records, else None: `attrs` (codec/experts.SHARED_EXPERTS'
+    shared expert and gate attributes) name a SwiGLU MLP whose gate_proj /
+    up_proj / down_proj are bias-free bf16 Linears [I, H], [I, H], [H, I] at
+    the routed experts' I and H, with the experts' activation, and a
+    bias-free [1, H] gate Linear. A raw Linear a kernel route adopted
+    (NarrowLinear: the same Parameter) qualifies; a codec module does not.
+    Works on meta skeletons."""
+    from .experts import SHARED_PARTS
+
+    mlp, gate = getattr(block, attrs[0], None), getattr(block, attrs[1], None)
+    gu, dn = experts._parameters.get("gate_up_proj"), experts._parameters.get("down_proj")
+    if mlp is None or gu is None or dn is None or not isinstance(gate, torch.nn.Linear):
+        return None
+    _E, R, H = (int(x) for x in gu.shape)
+    I = R // 2
+    lins = {part: getattr(mlp, part, None) for parts in SHARED_PARTS.values() for part in parts}
+    want = {"gate_proj": (I, H), "up_proj": (I, H), "down_proj": (H, I)}
+    if set(lins) != set(want) or tuple(int(x) for x in dn.shape[1:]) != (H, I):
+        return None
+    for part, lin in lins.items():
+        if not (isinstance(lin, torch.nn.Linear) and not isinstance(lin, CompressedLinear)
+                and lin.bias is None and isinstance(lin.weight, torch.nn.Parameter)
+                and lin.weight.dtype == torch.bfloat16 and tuple(lin.weight.shape) == want[part]):
+            return None
+    if gate.bias is not None or tuple(gate.weight.shape) != (1, H):
+        return None
+    if type(getattr(mlp, "act_fn", None)) is not type(getattr(experts, "act_fn", None)):
+        return None
+    return mlp
+
+
+def make_experts(module, packs: dict, device: str = "cuda", shared=None, shared_path: str | None = None):
+    """The loader's constructor for one experts module's records
+    (engines.build_compressed_model calls it once per module, with every
+    record the pack holds for it): `module` is the skeleton's experts
+    module (meta parameters; its config, act_fn and flags intact), `packs`
+    {fused parameter name: the record's pack dict as iter_pack_dir yields
+    it — validated, radix or raw, [slots*R, C]}; `shared` the block's shared
+    expert (its MLP module, meta) when the records carry it last, at
+    `shared_path`. Returns the swap_experts.CompressedExperts to install at
+    the module's path (and, with a shared expert,
+    swap_experts.install_shared_slot onto the block): each radix record
+    over to_device_radix at its PER-EXPERT launch row, a raw fallback
+    record over to_device_raw read through the twin kernel
+    (swap_experts.raw_record). The records are the module's layout's
+    (codec/experts.module_params): gated, or non-gated (nemotron_h's
+    up_proj / down_proj, served with act_fn between the GEMVs)."""
+    from .experts import module_params
+    from .swap_experts import CompressedExperts, experts_count, per_expert_launch, raw_record
+
+    params = module_params(module)
+    E = experts_count(module)
+    slots = E + (1 if shared is not None else 0)
+    records, codecs = {}, {}
+    for param in params:
+        if param not in packs:
+            raise ValueError(f"expert record {param} is missing: an experts module serves both "
+                             f"{' and '.join(params)} as records, or neither")
+        p = packs[param]
+        _E, R, C = (int(x) for x in getattr(module, param).shape)
+        if (int(p["R"]), int(p["C"])) != (slots * R, C):
+            raise ValueError(f"expert record {param}: the pack holds [{p['R']}, {p['C']}], the "
+                             f"module's parameter is [{E}, {R}, {C}]"
+                             + (" and the shared expert one slot more" if shared is not None else ""))
+        if p.get("codec") == "radix":
+            rt = to_device_radix(p, device)
+            rt["rx_launch"] = per_expert_launch(rt, slots)
+        elif p.get("codec") == "raw":
+            rt = raw_record(to_device_raw(p, device), slots)
+        else:
+            raise ValueError(f"expert record {param} declares codec {p.get('codec')!r}: not a radix "
+                             "or raw tensor this build serves")
+        records[param] = rt
+        codecs[param] = p.get("codec")
+    return CompressedExperts(module, records, codecs, shared=shared, shared_path=shared_path)
 
 
 def swap_linears(model, make_module, device: str = "cuda"):

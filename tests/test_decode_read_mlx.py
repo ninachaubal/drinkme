@@ -131,11 +131,12 @@ def test_run_arms_records_each_arms_read_while_its_engine_is_resident(tmp_path, 
         def __init__(self, arm):
             self.arm, self.model = arm, _Model(arm)
 
-    def stock(model_id, revision, ctx=None, snap=None):
+    def stock(model_id, revision, ctx=None, snap=None, prefix_slots=None):
         events.append("load stock")
         return _Eng("stock")
 
-    def compressed(model_id, revision, pack_dir, ctx=None, path=None, rope_scaling=None, snap=None):
+    def compressed(model_id, revision, pack_dir, ctx=None, path=None, rope_scaling=None, snap=None,
+                   prefix_slots=None):
         arm = "twin" if path == "twin" else "compressed"
         events.append(f"load {arm}")
         return _Eng(arm)
@@ -172,3 +173,14 @@ def test_run_arms_records_each_arms_read_while_its_engine_is_resident(tmp_path, 
                       "load compressed", "read compressed", "decode compressed"]
     for arm in ("stock", "twin", "compressed"):
         assert r[f"{arm}_bytes_per_token"]["arm"] == arm
+
+
+def test_an_moe_layers_experts_fall_in_the_torch_walks_buckets():
+    """arms.decode_read_bytes' names for an MoE tree's experts: the codec
+    arms' records (compressed_experts, twin_experts) are packed bytes, stock
+    mlx-lm's SwitchGLU (bf16_experts) raw, each counted as its own kind."""
+    got = decode_read_tally([("compressed_experts", 900), ("twin_experts", 1300), ("bf16_experts", 400),
+                             ("bf16_experts", 400), ("bf16", 50), ("embedding_row", 8)])
+    assert got["packed_bytes"] == 2200 and got["raw_linear_bytes"] == 850
+    assert got["counts"] == {"compressed_experts": 1, "twin_experts": 1, "bf16_experts": 2, "bf16": 1}
+    assert got["total_bytes"] == 2200 + 850 + 8

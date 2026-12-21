@@ -571,9 +571,10 @@ class ToolFormat:
     # `<|"|>` string delimiter had all been stripped. serving/control.py
     # resolves these strings to ids at engine load, keeps exactly those ids
     # as text in the serve loop's decode, and makes the row's close marker
-    # end the turn. Empty (every row but gemma today) = the decode is the
-    # exact call it always was, byte for byte. Qwen's markers are plain-text
-    # added tokens in its vocab, which is the only reason they ever worked.
+    # end the turn. Empty = the decode is the exact call it always was, byte
+    # for byte; so is a declared marker this vocab makes plain text. Qwen3.x's
+    # markers are plain-text added tokens, which is the only reason they ever
+    # worked; Qwen4's are special, hence the `qwen-xml` row's entries.
     control_tokens: tuple[str, ...] = ()
     # THE REASONING CHANNEL on the same row (serving/think.py walks these).
     # think_open is the whole literal the model writes to open it — for a
@@ -692,7 +693,16 @@ ROWS: tuple[ToolFormat, ...] = (
         name="qwen-xml",
         signature=("<function=", "<parameter="),
         open="<tool_call>", close="</tool_call>",
-        parse=_TOOL_CALL_CHAIN, hint=None),
+        parse=_TOOL_CALL_CHAIN, hint=None,
+        # Qwen4-35B-A3B's tokenizer-compat/ vocab (849378c8, read
+        # 2026-12-05) makes all four SPECIAL ids — <tool_call> 248058,
+        # </tool_call> 248059, <think> 248068, </think> 248069 — where
+        # Qwen3.x adds them as plain text. Resolved per vocab
+        # (serving/control.py), so a Qwen3.x tokenizer keeps the empty set
+        # and its exact decode; on Qwen4 the markers reach the scanners and
+        # `</tool_call>` ends the turn unless `<tool_call>` follows, the
+        # encoder's back-to-back calls (vendor/qwen4/encoding_qwen4.py).
+        control_tokens=("<tool_call>", "</tool_call>", "<think>", "</think>")),
     ToolFormat(
         name="json",
         signature=("<tool_call>", "arguments"),

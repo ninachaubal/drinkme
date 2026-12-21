@@ -1,36 +1,21 @@
-"""drinkme — serve · pack · bench · publish · bootstrap.
+"""drinkme — a local LLM server that runs BF16 models from losslessly compressed weights.
 
-serve      THE verb. OpenAI-compatible endpoint over a compressed model
-           (streaming, chat template), weights resident-compressed. Packs the
-           model first if it is not in the cache, and with no --model it detects
-           the machine, scans what's already packed, and offers the largest
-           comfortable fit — confirm, cancel, or type another model — so the
-           quickstart is one word:
-               drinkme serve
-pack       force the one-time compress step on its own (serve does it for you).
-           The pack is self-contained: it carries the checkpoint's tokenizer,
-           config and unpacked tensors, and loads with no checkpoint and no
-           network.
-check      eligibility verdict for any HF repo, from kilobytes (no weight
-           download) — the same checks pack/serve run, ahead of time.
-verify     verify a pack in place — every file against its recorded
-           sha256, the tensor manifest against the live meta.json — and say
-           so, without loading a model. Every pack records its hashes at pack
-           time; this re-checks them.
-bench      detect hardware, pick models, measure bandwidth, run the arms over
-           the serving pack format and kernels in its own forward loop (not
-           through the HTTP server — endpoint timing is bench/serve_timing_ab.py's),
-           show the result locally. Never needs auth.
-publish    OPT-IN: write finished bench records to YOUR atproto PDS as
-           wtf.petrichor.drinkme.measurement records (loopback OAuth; the
-           scope is limited to that one collection wherever the PDS can
-           grant one that narrow). A record without a resolved hub commit
-           is refused by name; the rest of a set still goes.
-bootstrap  the first-run install, on its own and out loud: probe the machine
-           (no torch, no ROCm), pick the lane, install it into the project
-           venv, prove it launches in a child interpreter. `serve` and the
-           other weight-reading verbs do the same thing silently when torch
-           is missing; --dry-run prints the plan and installs nothing.
+serve      run an OpenAI- and Anthropic-compatible server. With no --model it
+           picks the largest model that fits this machine and asks first.
+           Downloads a published pack, or packs the model on first use.
+pack       compress a model ahead of time (serve does this for you). A pack
+           is self-contained: it loads with no checkpoint and no network.
+check      say whether drinkme can pack a Hugging Face repo, from its
+           metadata only (no weight download).
+verify     re-check a pack's files against the hashes recorded when it was
+           made, without loading a model.
+bench      time the uncompressed model against the compressed one on this
+           machine and save a local record (its own forward loop, not the
+           HTTP server).
+publish    optional: post bench records to your own atproto account.
+bootstrap  detect the GPU, install the matching PyTorch (or MLX) build into
+           the project environment, and check that it runs. The first
+           `serve` does this automatically; --dry-run prints the plan.
 """
 
 from __future__ import annotations
@@ -40,6 +25,9 @@ import os
 import sys
 
 from . import exitcodes
+
+EPILOG = ("Every flag and DRINKME_* environment variable: docs/cli.md "
+          "(#environment-variables). Start here: README.md.")
 
 
 def parse_rope_scaling(raw: str) -> dict | None:
@@ -181,7 +169,7 @@ def _verify_upstream(pdir: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     from . import __version__
 
-    ap = argparse.ArgumentParser(prog="drinkme", description=__doc__,
+    ap = argparse.ArgumentParser(prog="drinkme", description=__doc__, epilog=EPILOG,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"drinkme {__version__}")
     sub = ap.add_subparsers(dest="verb", required=True)
@@ -197,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="time the compressed arm off THIS pack dir (loaded through the "
                         "serve loader, after serve's own torch-free front door: format, "
                         "then identity) instead of re-packing in memory; needs --model "
-                        "and the torch runtime")
+                        "and the torch runtime, and is required for MoE models")
     b.add_argument("--detect-only", action="store_true",
                    help="hardware identity + menu only; no torch, no probe")
     b.add_argument("--dry-run", action="store_true",
@@ -306,7 +294,8 @@ def main(argv: list[str] | None = None) -> int:
                          "Off by default: nothing else implies this, --ctx alone "
                          "never turns it on. Per the Qwen3 model card: static "
                          "YaRN at a fixed factor can hurt quality on short "
-                         "inputs — enable only when you need the longer window")
+                         "inputs — enable only when you need the longer window. "
+                         "Torch runtime only (refused on mlx)")
     sv.add_argument("--auth", default=None, metavar="TOKEN",
                     help="require 'Authorization: Bearer TOKEN' on /v1/* "
                          "(or set DRINKME_AUTH_TOKEN); /health stays open")
@@ -333,7 +322,7 @@ def main(argv: list[str] | None = None) -> int:
                          "only the edit and the new turn. The trade-off: outputs can "
                          "differ from a full re-prefill (docs/serve.md#suffix-cache-reuse). "
                          "For agents that edit their context. Or set "
-                         "DRINKME_SUFFIX_CACHE=1")
+                         "DRINKME_SUFFIX_CACHE=1. Torch runtime only (refused on mlx)")
     sv.add_argument("--spec", default=None, metavar="MODE",
                     choices=["off", "mtp", "ngram", "ngram+mtp", "auto"],
                     help="which speculative proposer to serve with (or set "
@@ -341,8 +330,9 @@ def main(argv: list[str] | None = None) -> int:
                          "off | mtp (the checkpoint's MTP head) | ngram "
                          "(prompt lookup over the context — no draft model, "
                          "no residency) | ngram+mtp (chained) | auto "
-                         "(default: mtp if the checkpoint carries a head, "
-                         "else ngram)")
+                         "(default: the model's MTP head where drinkme serves "
+                         "it, else ngram; Nemotron 3.5 decodes serially; "
+                         "docs/serve-speculation.md)")
     sv.add_argument("--advertised-ctx", type=int, default=None, metavar="N",
                     help="report a SMALLER context window than --ctx on "
                          "/v1/messages (or set DRINKME_ADVERTISED_CTX; this "
@@ -370,7 +360,8 @@ def main(argv: list[str] | None = None) -> int:
                          "generation (or set DRINKME_SLEEP_ON_IDLE_S — "
                          "this flag wins if both are set). Default 0 = never. "
                          "While asleep /health says so and generate routes "
-                         "answer 503; POST /wake_up brings it back")
+                         "answer 503; POST /wake_up brings it back. Torch "
+                         "runtime only (no effect on mlx)")
     sv.add_argument("--image-max-pixels", type=_pixels_arg, default=None, metavar="N|WxH",
                     help="the largest image the model reads: a bigger one is "
                          "resized down to this many pixels (default 2560x1440; "
@@ -520,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
                         no_spec=a.no_spec)
         return exitcodes.OK
 
+    picked = None
     if a.verb == "serve" and not a.model:
         # The no-args UX (docs/models.md): real discovery and a
         # KV-aware fit — detect the machine, scan what's already packed, charge the
@@ -556,10 +548,12 @@ def main(argv: list[str] | None = None) -> int:
 
             if ranked:
                 smallest = ranked[-1]
-                print(f"drinkme serve: nothing fits {budget_gib:.1f} GiB with "
-                      f"{FIT_HEADROOM}x headroom (smallest candidate: "
-                      f"{smallest.candidate.name} at {smallest.total_gib:.2f} GiB) "
-                      "— pass --model to override", file=sys.stderr)
+                print(f"drinkme serve: nothing fits {budget_gib:.1f} GiB at a {ctx}-token "
+                      f"context with {FIT_HEADROOM}x headroom (smallest candidate: "
+                      f"{smallest.candidate.name} at {smallest.total_gib:.2f} GiB). "
+                      "Try a smaller --ctx, free memory other programs hold, or name "
+                      "a model with --model, which skips this estimate",
+                      file=sys.stderr)
             elif excluded:
                 print(f"drinkme serve: no candidate the {runtime} runtime serves "
                       f"({len(excluded)} excluded above) — pass --model to override",
@@ -572,6 +566,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if a.yes or not sys.stdin.isatty():
             a.model = pick.candidate.name
+            picked = pick.candidate
         else:
             try:
                 ans = input(f"serve {pick.candidate.name}? [Y/n, or type a "
@@ -581,11 +576,14 @@ def main(argv: list[str] | None = None) -> int:
             low = ans.strip().lower()
             if low in ("", "y"):
                 a.model = pick.candidate.name
+                picked = pick.candidate
             elif low in ("n", "q"):
                 print("drinkme serve: cancelled", file=sys.stderr)
                 return exitcodes.USAGE
             else:
                 a.model = ans.strip()
+        if picked is not None and picked.packed and not a.pack_dir and not a.stock:
+            a.pack_dir = picked.pack_dir
 
     if a.verb == "pack" and not a.model:
         print("drinkme pack: --model is required", file=sys.stderr)
@@ -595,7 +593,15 @@ def main(argv: list[str] | None = None) -> int:
         resolved = resolve_model(a.model, a.verb)
         if resolved is None:
             return exitcodes.USAGE
-        repo, rev = pin_revision(*resolved)
+        repo, rev = resolved
+        if rev is None and picked is not None:
+            rev = picked.revision
+        # Serving an explicit --pack-dir lets the pack's own bound revision
+        # win (checkpoint.resolve_pack_source: revision=None means the pack's;
+        # a menu row's pin still checks against it), with no Hub lookup and no
+        # mismatch when upstream's default branch has moved past the pack.
+        if not (a.verb == "serve" and a.pack_dir and not a.stock):
+            repo, rev = pin_revision(repo, rev)
 
     if a.verb == "check":
         from dataclasses import asdict

@@ -71,6 +71,7 @@ import numpy as np
 
 from . import exitcodes
 from .probe import WARMUP_REP
+from .serving import tokenizer_engine
 
 DECODE_REPS = 3
 N_NEW = 64
@@ -92,6 +93,39 @@ PROBE_REPS = 5
 # silicon (its mps branch) and the size the M4's 106 GB/s bf16 read was measured
 # at; a Mac with less than 8 GiB of working set gets a quarter of it instead
 PROBE_REQUEST = 2 * GIB
+
+
+def _rss_bytes() -> int | None:
+    """This process's resident set now, from `ps` (macOS and Linux); None if
+    it cannot be read. getrusage's ru_maxrss is a high-water mark and cannot
+    show a hand-back."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(os.getpid())], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+        return int(out) * 1024
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _log_memory(mx, label: str, reset_peak: bool = False) -> None:
+    """One bench-log line for the pass just ended: the process's RSS and
+    MLX's active / cached / peak bytes. Printed after an arm's timings and
+    again after its release, so a weight set that was not handed back shows
+    as RSS that does not fall (stock 7.5 GiB + twin 5.5 GiB still
+    resident by pass 3 on a 24 GB M4). `reset_peak` starts the next arm's peak
+    from zero. Outside timed passes only."""
+    rss = _rss_bytes()
+    parts = [f"rss {rss / GIB:.2f} GiB" if rss is not None else "rss ?"]
+    for name, fn in (("mlx active", "get_active_memory"), ("cache", "get_cache_memory"),
+                     ("peak", "get_peak_memory")):
+        get = getattr(mx, fn, None)
+        if get is not None:
+            parts.append(f"{name} {get() / GIB:.2f} GiB")
+    print(f"[drinkme] memory {label}: " + " · ".join(parts), flush=True)
+    if reset_peak and hasattr(mx, "reset_peak_memory"):
+        mx.reset_peak_memory()
 
 
 def _return_cache(mx) -> None:
@@ -253,7 +287,7 @@ def build_prefill_ids(tok, length: int = PREFILL_LEN) -> list[int]:
     """A deterministic `length`-token prompt: arms.py's build_prefill_ids,
     restated on this side's tokenizer call (`tok.encode`, not the HF
     `__call__` convention)."""
-    ids = tok.encode(PREFILL_PASSAGE)
+    ids = tokenizer_engine.encode(tok, PREFILL_PASSAGE)
     if not ids:
         raise ValueError("prefill passage tokenized to zero ids")
     while len(ids) < length:
@@ -338,7 +372,9 @@ def refuse_unless_verified(model_id: str, swapped: int) -> None:
 # module's own tensor_codec (engine_mlx: RadixLinear "radix", RadixTwinLinear
 # TWIN, RawLinear "raw")
 _READ_KIND = {"radix": "drinkme_codec", "twin": "drinkme_twin", "raw": "drinkme_raw"}
-_PACKED_READ_KINDS = ("drinkme_codec", "drinkme_twin")
+# an MoE tree's experts (arms.decode_read_bytes' names): the codec arms'
+# ExpertsMLX (serving/experts_mlx.py) by path, mlx-lm's own SwitchGLU on stock
+_PACKED_READ_KINDS = ("drinkme_codec", "drinkme_twin", "compressed_experts", "twin_experts")
 
 
 def decode_read_bytes(model) -> dict:
@@ -361,6 +397,18 @@ def decode_read_bytes(model) -> dict:
     The lane builds no vision tower (the hybrid family's text model only,
     engine_mlx.build_skeleton), so there is none to skip and no `skipped`
     key.
+
+    An MoE layer reads the experts a token routes to, k/E of each fused
+    parameter (arms.decode_read_bytes' rule, the uniform-routing
+    expectation): an ExpertsMLX's records (experts_mlx._Record.read_bytes:
+    k/E of a radix record's streams and directory, its palette whole —
+    `compressed_experts`; the twin's bf16 records, `twin_experts`, both in
+    packed_bytes), mlx-lm's SwitchGLU k/E of its three bf16 weights on the
+    stock arm (`bf16_experts`, raw_linear_bytes; nemotron_h's SwitchMLP k/E
+    of its two). A shared expert that rides in the records is one more slot
+    of them (k + 1 slots); one beside them is its own Linears. The router's
+    [E, H] Linear is a plain bf16 Linear on every arm (nemotron_h's MoEGate
+    weight too).
 
     Where the radix bytes differ from torch's: the MLX GEMV takes no
     per-block schedule (torch's rx_schedule, gulp only), reads R, C, B and
@@ -400,11 +448,34 @@ def _decode_reads(model):
         codec = getattr(mod, "tensor_codec", None)
         if codec in _READ_KIND:
             yield _READ_KIND[codec], mod.resident_bytes()
+        elif codec == "experts":
+            yield ("twin_experts" if mod.path == "twin" else "compressed_experts"), mod.read_bytes()
+        elif hasattr(mod, "switch_mlp") and (hasattr(mod, "top_k") or hasattr(mod, "num_experts_per_tok")):
+            # mlx-lm's own sparse block (the stock arm): its SwitchLinears are
+            # not nn.Linear, so they are counted here, k/E of each — a
+            # SwitchGLU's three, nemotron_h's SwitchMLP's two (fc1, fc2)
+            sw = mod.switch_mlp
+            k = int(getattr(mod, "top_k", 0) or mod.num_experts_per_tok)
+            lins = (sw.fc1, sw.fc2) if "fc1" in sw else (sw.gate_proj, sw.up_proj, sw.down_proj)
+            for lin in lins:
+                w = lin.weight
+                yield "bf16_experts", int(w.nbytes) * k // int(w.shape[0])
+        elif "e_score_correction_bias" in mod and "weight" in mod:
+            # nemotron_h's router (mlx-lm's MoEGate, not an nn.Linear): its
+            # [E, H] weight, read whole every step, on every arm
+            yield "bf16", mod.weight.nbytes
         elif isinstance(mod, nn.Embedding):
             yield "embedding_row", int(mod.weight.shape[-1]) * mod.weight.itemsize
+        elif getattr(mod, "coded", False):
+            # a tied table coded at load (engine_mlx.CodedEmbedding): the
+            # lookup decodes one row; its head, a RadixLinear, is counted
+            # as one in this walk
+            yield "embedding_row", mod.row_bytes()
         elif isinstance(mod, nn.Linear):
             yield "bf16", mod.weight.nbytes
-    if model.args.tie_word_embeddings:
+    from .serving.engine_mlx import ties
+
+    if ties(model) and not getattr(model.model.embed_tokens, "coded", False):
         yield "bf16", model.model.embed_tokens.weight.nbytes
 
 
@@ -541,7 +612,7 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
     # loader as `snap` — stock and compressed cannot read two commits.
     snap, resolved = checkpoint.resolve_source(model_id, revision, pack_dir)
     tok = checkpoint.tokenizer(snap, None)
-    ids = tok.encode(prompt)
+    ids = tokenizer_engine.encode(tok, prompt)
     prefill_ids = build_prefill_ids(tok, prefill_len)
     report: dict = {"model": model_id, "revision": revision, "resolved_revision": resolved,
                     "gpu": _device(), "runtime": "mlx",
@@ -549,13 +620,17 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
                     "prefill_prompt_len": len(prefill_ids)}
     report["warmup_rep"] = WARMUP_REP  # one untimed rep per timed shape; False = DRINKME_BENCH_WARMUP=0
     report["bandwidth"] = measure_bandwidth()  # BEFORE any load: empty device
+    _log_memory(mx, "after the bandwidth probe")
 
     spec_results: dict = {}
     loading = (lambda: spec_pass.spec_mode(spec_pass.MODE)) if spec else _no_mode
 
     # --- pass 1: stock bf16 (mlx-lm's own model) ---
+    # every arm with the prefix cache off (prefix_slots=0, arms.py's rule):
+    # each rep of the speculation pass prefills cold, and the fit check
+    # charges the one per-request cache this bench always measured
     with loading():
-        eng = load_stock_mlx(model_id, revision, snap=snap)
+        eng = load_stock_mlx(model_id, revision, snap=snap, prefix_slots=0)
     # vram_* on this lane is the ENGINE'S resident-bytes accounting (weights
     # the engine holds, packed or raw — MLXEngine.resident_bytes), not an
     # allocator's view; bytes here, decimal GB at the record boundary.
@@ -581,8 +656,10 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
     record_host_load(report, "stock", load0)
     if spec:
         spec_results["stock"] = time_speculation(eng, "stock", reps)
+    _log_memory(mx, "pass 1 (stock), arm loaded")
     del eng
     _return_cache(mx)  # the arm's weights out of MLX's cache before the next fit check and load
+    _log_memory(mx, "pass 1 (stock), released", reset_peak=True)
 
     # --- pass 2: the twin (the pack decoded once at load, the reference matmul) ---
     # Decode only: on this lane "twin" is a different animal from the
@@ -594,10 +671,11 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
     # prefill/TTFT timing to publish either — same reasoning as the torch
     # twin (arms.py), restated: this path is bench's own correctness
     # exercise, not a prefill kernel.
-    eng = load_compressed_mlx(model_id, revision, pack_dir, path=TWIN, snap=snap)
+    eng = load_compressed_mlx(model_id, revision, pack_dir, path=TWIN, snap=snap, prefix_slots=0)
     if hasattr(eng.model, "named_modules"):
         # raw only: bench publishes no twin metric on this lane (bench.py's twin_ran)
         report["twin_bytes_per_token"] = decode_read_bytes(eng.model)
+        report["twin_experts_prefill"] = _experts_route(eng.model)
     load0 = load1()
     _, s_twin = timed_decode(eng, ids, n_new, reps)
     record_host_load(report, "twin", load0)
@@ -610,17 +688,24 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
     # weight-weighted figure the record publishes as bitsPerWeight
     mean_bpw, w_bpw = bpw_of_pack_dir(pack_dir)
     report["mean_bpw"], report["weighted_bpw"] = round(mean_bpw, 3), round(w_bpw, 3)
+    _log_memory(mx, "pass 2 (twin), arm loaded")
     del eng
     _return_cache(mx)
+    _log_memory(mx, "pass 2 (twin), released", reset_peak=True)
 
     # --- pass 3: resident-compressed, the fused kernel ---
     with loading():
         eng = load_compressed_mlx(model_id, revision, pack_dir,
-                                  path="fused" if fused else "reference", snap=snap)
+                                  path="fused" if fused else "reference", snap=snap,
+                                  prefix_slots=0)
     report["vram_compressed_bytes"] = int(eng.resident_bytes)
     if hasattr(eng.model, "named_modules"):
         # the compressed arm's bandwidth bound: read_gb_s / compressed_decode_read_gb
         report["compressed_bytes_per_token"] = decode_read_bytes(eng.model)
+        report["compressed_experts_prefill"] = _experts_route(eng.model)
+        # the engine string's head segment: the tied table coded at load
+        # (engine_mlx's THE CODED TIED HEAD), the compressed arm only
+        report["compressed_head"] = head_route(eng.model)
     # compression.profile off the artifact this arm actually loaded — the
     # pack writer's own `profile` in meta.json, which is what the manifest
     # digest binds; never a literal in bench.py.
@@ -652,23 +737,54 @@ def run_arms(model_id: str, revision: str | None, prompt: str,
     record_host_load(report, "compressed", load0)
     if spec:
         spec_results["compressed"] = time_speculation(eng, "compressed", reps)
+    _log_memory(mx, "pass 3 (compressed), arm loaded")
     del eng
     _return_cache(mx)
+    _log_memory(mx, "pass 3 (compressed), released")
     report["spec"] = (spec_pass.assemble(spec_results, reps) if spec
                       else {"skipped": spec_pass.SKIP_FLAG})
 
+    # the engine string's experts segment (bench._engine_env): the route the
+    # codec arms' experts took below the transient switch, one answer or none
+    arms_routes = {report.get("twin_experts_prefill"), report.get("compressed_experts_prefill")}
+    if len(arms_routes) != 1:
+        raise exitcodes.Refused(f"drinkme: refusing to write the record: the twin and compressed arms' "
+                                f"experts took different routes ({sorted(map(str, arms_routes))}), so "
+                                "the record could not name one")
+    report["experts_prefill"] = arms_routes.pop()
     # the headline on the MINIMA (least-throttled samples), beside the medians
     report["ratio_min_of_n"] = round(_stats(s_comp)["min"] / _stats(s_stock)["min"], 3)
     report["drift_band_pct"] = max(_stats(s)["drift_pct"] or 0 for s in (s_stock, s_twin, s_comp))
     return report
 
 
+def _experts_route(model) -> str | None:
+    """The route the tree's experts take for 2 <= T below the transient
+    switch (engine_mlx.experts_prefill_route's answer, read off the modules
+    by their tensor_codec as _decode_reads reads them), None for a tree
+    without experts (a dense model, or stock's mlx-lm block)."""
+    routes = {m.route(2) for _n, m in model.named_modules() if getattr(m, "tensor_codec", None) == "experts"}
+    if len(routes) > 1:
+        raise ValueError(f"experts modules disagree on their route at two tokens: {sorted(routes)}")
+    return routes.pop() if routes else None
+
+
+def head_route(model) -> str | None:
+    """The engine string's head segment: "radix" when the tree's tied
+    table was coded at load (engine_mlx.CodedEmbedding), else None (a raw
+    table, an untied head: the segment is absent)."""
+    inner = getattr(model, "model", None)
+    return "radix" if getattr(getattr(inner, "embed_tokens", None), "coded", False) else None
+
+
 def _packed_modules(model):
     """Every packed Linear of the trunk, whichever family's layers hold it
     (attention, GatedDeltaNet, MLP, the output head); the MTP head is not
-    in the trunk's tree."""
+    in the trunk's tree, and a tied table coded at load (engine_mlx.
+    CodedEmbedding's head) is not a pack tensor, so not one of them."""
     from .serving.engine_mlx import RadixLinear, RawLinear
 
+    coded = {id(m.head) for _n, m in model.named_modules() if getattr(m, "coded", False)}
     for _name, m in model.named_modules():
-        if isinstance(m, (RadixLinear, RawLinear)):
+        if isinstance(m, (RadixLinear, RawLinear)) and id(m) not in coded:
             yield m

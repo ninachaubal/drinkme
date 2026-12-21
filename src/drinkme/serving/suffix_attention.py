@@ -1,6 +1,8 @@
 """Native grouped-query SDPA for short, unpadded Qwen MTP suffixes.
 
-Transformers' SDPA adapter repeats KV heads whenever it receives a mask.
+Transformers' SDPA adapter repeats KV heads whenever it receives a mask
+over more than one query row (5.26 folds a single masked row onto the KV
+heads, sdpa_attention.pack_gqa; 5.19 repeated them for that row too).
 MTP verifies several queries against an existing cache, so it needs a
 lower-right causal mask even though serial decode does not need a mask.
 PyTorch's CausalBias expresses that alignment without materializing a mask
@@ -8,8 +10,11 @@ or repeating the KV heads. See docs/serve-kernels.md.
 
 Only our explicit CausalBias takes this route. Ordinary masks, including
 padding and sliding windows, still go through the upstream adapter. The
-trunk constructs the bias only for Qwen3_5TextModel with live full-attention
-cache layers; the head owns its unpadded dynamic cache and its length.
+trunk constructs the bias only for a Qwen3.5 text model (TEXT_MODELS: the
+dense family's and the MoE's, whose attention and text model transformers
+5.19 ships line for line the same but for the class names) with live
+full-attention cache layers; the head owns its unpadded dynamic cache and
+its length.
 """
 
 from __future__ import annotations
@@ -27,6 +32,10 @@ from .kvcache import LiveStaticLayer
 NAME = "drinkme_suffix_sdpa"
 ENV = "DRINKME_MTP_SUFFIX_SDPA"
 MAX_ROWS = 8
+# the attention classes given the adapter, and the text models whose trunk
+# verify builds the suffix bias: Qwen3.5's and the Qwen3.5 MoE's
+ATTENTION_CLASSES = frozenset({"Qwen3_5Attention", "Qwen3_5MoeAttention"})
+TEXT_MODELS = frozenset({"Qwen3_5TextModel", "Qwen3_5MoeTextModel"})
 
 
 def attention_forward(module, query, key, value, attention_mask,
@@ -63,7 +72,7 @@ def install(model) -> None:
     """
     ALL_ATTENTION_FUNCTIONS.register(NAME, attention_forward)
     for mod in model.modules():
-        if (type(mod).__name__ == "Qwen3_5Attention"
+        if (type(mod).__name__ in ATTENTION_CLASSES
                 and mod.config._attn_implementation == "sdpa"):
             mod.config = copy.copy(mod.config)
             mod.config._attn_implementation = NAME
@@ -83,7 +92,7 @@ def trunk_mask(base, input_ids, cache):
     """
     rows = input_ids.shape[1]
     if (not enabled(rows, input_ids.device) or input_ids.shape[0] != 1
-            or type(base).__name__ != "Qwen3_5TextModel" or cache is None):
+            or type(base).__name__ not in TEXT_MODELS or cache is None):
         return None
     kinds = base.config.layer_types
     if any(kind not in ("full_attention", "linear_attention") for kind in kinds):

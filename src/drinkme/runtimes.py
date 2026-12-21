@@ -3,10 +3,14 @@
 Two RUNTIMES serve (serve.resolve_runtime: `--runtime`, DRINKME_RUNTIME, then
 the host): `torch` (serving/engines.py — CUDA, ROCm, CPU) and `mlx`
 (serving/engine_mlx.py — Apple silicon, docs/metal.md). They do not serve
-the same families: the MLX engine serves dense Qwen3 text models and the
+the same families: the MLX engine serves dense Qwen3 text models, the
 Qwen3.5 / Qwen3.8 text models (the hybrid DeltaNet lineage's dense members,
 model_type qwen3_5: mlx-lm's qwen3_5 module and its Metal gated-delta
-kernel), and refuses qwen3_next, the MoE and everything else by name. That
+kernel) and three MoE families off the pack's expert records
+(serving/experts_mlx.py, metal/experts_radix's kernels): qwen3_moe, the
+Qwen3.5 MoE (qwen3_5_moe: the hybrid trunk, the shared expert as slot k+1)
+and nemotron_h (mlx-lm's Mamba-2 trunk, the sigmoid router); it refuses
+qwen3_next, the Qwen4 preview (qwen4_exp) and everything else by name. That
 refusal once
 lived only inside the MLX loader, so the no-model picker (packs.build_
 candidates) offered Qwen3.8-27B to a 48 GiB Mac and Qwen2.5-72B to a 120 GiB
@@ -40,15 +44,30 @@ RUNTIMES = (TORCH, MLX)
 # gates and its real checkpoint through the hardware verification in
 # docs/metal.md. qwen3_5 (the composite Qwen3.5 / Qwen3.8 checkpoint) and
 # qwen3_5_text (a text-only one) are the hybrid family: engine_mlx builds
-# mlx-lm's qwen3_5 TEXT model for both (engine_mlx.HYBRID_FAMILY).
+# mlx-lm's qwen3_5 TEXT model for both (engine_mlx.HYBRID_FAMILY), and for
+# the Qwen3.5 MoE's two spellings (qwen3_5_moe, qwen3_5_moe_text: mlx-lm's
+# qwen3_5_moe Model is qwen3_5's with a sanitize). qwen3_moe is mlx-lm's
+# qwen3_moe and nemotron_h mlx-lm's nemotron_h, each MoE family's sparse
+# blocks swapped for drinkme's over the pack's records
+# (serving/experts_mlx.MLX_MOE_FAMILIES; docs/metal.md, "MoE on Metal").
 MLX_SUPPORTED_MODEL_TYPES = {"qwen3": "mlx_lm.models.qwen3",
                              "qwen3_5": "mlx_lm.models.qwen3_5",
-                             "qwen3_5_text": "mlx_lm.models.qwen3_5"}
+                             "qwen3_5_text": "mlx_lm.models.qwen3_5",
+                             "qwen3_5_moe": "mlx_lm.models.qwen3_5",
+                             "qwen3_5_moe_text": "mlx_lm.models.qwen3_5",
+                             "qwen3_moe": "mlx_lm.models.qwen3_moe",
+                             "nemotron_h": "mlx_lm.models.nemotron_h"}
 
 # Families the MLX engine knows the NAME of and refuses out loud: the hybrid
 # lineage's members it does not serve. A model_type outside both tables is
 # refused too, with a less specific line.
-MLX_HYBRID_MODEL_TYPES = frozenset({"qwen3_next", "qwen3_5_moe"})
+MLX_HYBRID_MODEL_TYPES = frozenset({"qwen3_next"})
+# The Qwen4 preview (transformers 5.19 Qwen4Exp: QSA attention, the PLE
+# n-gram table, HC mixers beside the Qwen3.5 MoE's sparse block): mlx-lm
+# 0.31.3 has no qwen4_exp model, so there is no mlx trunk to swap a block
+# into. Refused by name. Qwen4-35B-A3B (transformers 5.26 qwen4_moe) is the
+# same architecture under another name.
+MLX_NO_TRUNK_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"})
 
 # Families the mlx runtime SERVES when named (`serve --model`, `bench
 # --model`: refusal() is None for them) but the no-model picker does not
@@ -63,7 +82,8 @@ MLX_HYBRID_MODEL_TYPES = frozenset({"qwen3_next", "qwen3_5_moe"})
 MLX_NOT_OFFERED: frozenset[str] = frozenset()
 
 _MLX_SERVES = ("The mlx runtime serves DENSE Qwen3 text models (Qwen3-0.6B / 1.7B / 4B "
-               "/ 8B) and the Qwen3.5 / Qwen3.8 text models (model_type qwen3_5), "
+               "/ 8B), the Qwen3.5 / Qwen3.8 text models (model_type qwen3_5) and the "
+               "MoE families qwen3_moe, qwen3_5_moe (the Qwen3.5 MoE) and nemotron_h, "
                "from radix bf16 packs, only.")
 
 
@@ -94,8 +114,13 @@ def refusal(runtime: str, model_type: str | None) -> str | None:
                 "Name a Qwen3 with --model, or fetch the config first.")
     if model_type in MLX_HYBRID_MODEL_TYPES:
         return (f"model_type {model_type!r} is a hybrid DeltaNet family the mlx runtime "
-                "does not serve (qwen3_next and the Qwen3.5 MoE run on the torch "
-                f"runtime). {_MLX_SERVES}")
+                f"does not serve (qwen3_next runs on the torch runtime). {_MLX_SERVES}")
+    if model_type in MLX_NO_TRUNK_MODEL_TYPES:
+        family = model_type.removesuffix("_text")
+        name = "the Qwen4 preview" if family == "qwen4_exp" else "Qwen4 MoE"
+        return (f"model_type {model_type!r} ({name}) is not served on the mlx "
+                f"runtime: mlx-lm has no {family} model to serve its packed tensors in (it "
+                f"runs on the torch runtime). {_MLX_SERVES}")
     return (f"model_type {model_type!r} is not one the mlx runtime serves (it serves "
             f"{sorted(MLX_SUPPORTED_MODEL_TYPES)}). {_MLX_SERVES}")
 

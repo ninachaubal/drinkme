@@ -7,8 +7,9 @@ fonts, and vendored Pretext. Assets and chart data are served from this director
 The page introduces memory savings, model capacity, hardware speed, installation,
 client setup, and atproto benchmark sharing. Its numbers are the measurement
 records published on atproto (the `wtf.petrichor.drinkme.measurement`
-lexicon). The committed `data/points.json` is a snapshot of such records, the
-ones measured with drinkme 1.0.0 on 2026-09-27 ([chart data](#chart-data)). [The
+lexicon). The committed `data/points.json` is a snapshot of such records:
+48 measured with drinkme 1.0.0 from 2026-09-30 to 2026-10-02 ([chart
+data](#chart-data)). [The
 aggregator](aggregator/README.md) writes the served `data/points.json` from
 every record published on the network.
 
@@ -70,12 +71,18 @@ RFC-6901 pointers in `site.at` identify each number's source field; the one
 derived number, `site.allocatableGB`, is `environment.memoryBytes` in decimal
 GB. `data/check_points.py` resolves the pointers to detect drift; source
 records are required for that check, but not for previewing the site. The
-committed `points.json` holds 28 records measured with drinkme 1.0.0 on
-2026-09-27 (UTC). Twenty are from one Strix Halo: sip and gulp for ten models,
-Qwen2.5-72B's two among them, whose uncompressed arm doesn't fit. Eight are
-sip on NVIDIA cards on Modal: Qwen3.8-27B on an A100 80GB, an H100 and an
-L40S, where its uncompressed arm doesn't fit; Qwen3-8B on an L4, an A100 80GB
-and an H100; gemma-4-31B-it on an A100 80GB and an H100. Modal's A100 80GB
+committed `points.json` holds 48 records measured with drinkme 1.0.0 from
+2026-09-30 to 2026-10-02 (UTC); its top-level `version` is the drinkme that
+built the file, not the records'. Twenty are from one Strix Halo: sip and
+gulp for ten models, Qwen2.5-72B's two among them, whose uncompressed arm
+doesn't fit. Eight are from an RX 7600 XT: sip and gulp for Qwen3-0.6B,
+1.7B, 4B and 8B, whose uncompressed arm doesn't fit. Four are from an Apple
+M4: sip and gulp for Qwen3-1.7B and 4B. Sixteen are on NVIDIA cards on
+Modal: Qwen3-8B on an L4 (sip and gulp), an A100 80GB and an H100;
+Qwen3.8-27B on an A100 80GB and an H100; gemma-4-31B-it on an A100 80GB and
+an H100; and sip and gulp on an L40S for Qwen3-4B, Qwen3-8B,
+MiMo-V2.6-Distill-Qwen-9B and Qwen3.8-27B, whose uncompressed arm doesn't
+fit there. Modal's A100 80GB
 pool gave PCIe and SXM4 cards, so those records carry two `deviceClass`
 strings. The page shows them as one machine, "NVIDIA A100 80GB":
 `MACHINE_GROUPS` in the page merges `deviceClass` values for the Machine
@@ -138,7 +145,7 @@ footprint belongs to the model, so its rows are written in the page as
 `FIT_ROWS`. Each row gives the weights' size uncompressed and with sip and
 gulp, in GB, largest first; the page computes how much smaller each profile
 is. The numbers are the snapshot's records' `stock_weights_gb` and
-`compressed_weights_gb` footprints (Strix Halo, 2026-09-27, drinkme 1.0.0); a
+`compressed_weights_gb` footprints (Strix Halo, 2026-10-01, drinkme 1.0.0); a
 vision model's include its vision tower. A model too big to load uncompressed
 has no `stock_weights_gb`, so its BF16 size is its checkpoint's safetensors
 bytes, and the comment above `FIT_ROWS` says so.

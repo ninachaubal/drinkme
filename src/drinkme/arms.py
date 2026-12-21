@@ -74,6 +74,7 @@ from .codec.pack import (UnsupportedCheckpoint, pack_record_fields, refuse_check
 from .codec.swap import make_compressed, make_twin
 from .probe import (WARMUP_REP, ceiling_tok_s, gpu_state, host_cpu, load1, measure_bandwidth, record_gpu_state,
                     record_host_load)
+from .serving import tokenizer_engine
 from .serving.kernel_route import describe as describe_route, route_kernels
 
 DECODE_REPS = 3
@@ -164,6 +165,14 @@ def load_cpu(model_id: str, revision: str | None = None, config=None,
 
     src = snap or model_id
     kw = {"revision": revision} if revision and snap is None else {}
+    # transformers' own forward, as every other arm runs it: from 5.26
+    # from_pretrained kernelizes by default (use_kernels None -> True unless
+    # USE_HUB_KERNELS says otherwise, modeling_utils.from_pretrained), which
+    # on an accelerator swaps in Hub kernel layers fetched at load, remote
+    # code among them (integrations/hub_kernels' default mapping:
+    # Atlas-Inference/gdn's Qwen3_5GatedDeltaNet on gfx1151, trust_remote_code).
+    # 5.19 defaulted to False. Passed at the call itself, where
+    # tests/test_hub_kernels.py's scan of every from_pretrained reads it.
     if config is not None:
         kw["config"] = config
     if device_map is not None:
@@ -173,9 +182,9 @@ def load_cpu(model_id: str, revision: str | None = None, config=None,
     def _load(cls):
         try:
             try:
-                m = cls.from_pretrained(src, dtype=torch.bfloat16, **kw).eval()
+                m = cls.from_pretrained(src, dtype=torch.bfloat16, use_kernels=False, **kw).eval()
             except TypeError:  # pre-5.x arg name
-                m = cls.from_pretrained(src, torch_dtype=torch.bfloat16, **kw).eval()
+                m = cls.from_pretrained(src, torch_dtype=torch.bfloat16, use_kernels=False, **kw).eval()
         except (ImportError, ValueError) as e:
             # transformers raises an ImportError from its quantizers and a
             # ValueError ("Using a `device_map` ... requires `accelerate`")
@@ -214,7 +223,7 @@ def load_cpu(model_id: str, revision: str | None = None, config=None,
         # appears ONLY in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES, so ask
         # the auto class that owns the mapping.
         model = _load(_image_text_auto())
-    model = _prune_non_text(model, model.config)
+    model = _finish_tree(_prune_non_text(model, model.config))
     return model if _wants_tower(model.config, vision) else drop_vision_tower(model, model.config)
 
 
@@ -246,6 +255,40 @@ _NON_TEXT_TOWERS: dict[str, tuple[str, ...]] = {
     # with `mtp.fc.weight` and died on "has no module" (reproduced with
     # such a toy).
     "qwen3_5_text": ("model.visual", "mtp"),
+    # The Qwen3.5 MoE (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B): the same
+    # composite as qwen3_5 — model.language_model.* text (the text-only
+    # Qwen3_5MoeForCausalLM, which has no mtp submodule), 333 vision
+    # tensors under model.visual.* (served: _VISION_TOWERS), and an MTP
+    # head under mtp.* (785 tensors on Ornith-1.5-35B-A3B, which stores its
+    # experts per expert, 19 on Qwen3.6-35B-A3B: one decoder layer with its
+    # own 256-expert MoE). The head is not the text model's: mtp.* is skipped
+    # here, as qwen3_5's is, and serving/mtp.py builds and loads it on its
+    # own (its Linears and expert records out of the pack's mtp/ sub-pack,
+    # its norms and router out of the embedded checkpoint).
+    "qwen3_5_moe": ("mtp",),
+    "qwen3_5_moe_text": ("model.visual", "mtp"),
+    # The Qwen4 preview (Qwen3.8-Flash-Next; transformers 5.19 Qwen4Exp*):
+    # qwen3_5_moe's composite again, model.language_model.* text (the
+    # text-only Qwen4ExpForCausalLM, no mtp submodule: transformers carries
+    # no qwen4_exp MTP class and ignores mtp.* on load), model.visual.*
+    # (served: _VISION_TOWERS), and an MTP head under mtp.* (vLLM 0.31's
+    # Qwen4ExpMTP: fc_embedding, fc_hidden, two pre-norms, one indexed
+    # decoder layer, its own hyper-connection mixer) that drinkme does not
+    # serve yet: skipped here and carried raw in the embedded checkpoint,
+    # as nemotron_h's is. Clay's exports are the text config at the root
+    # (model.*, no wrap, no tower, no head).
+    "qwen4_exp": ("mtp",),
+    "qwen4_exp_text": ("model.visual", "mtp"),
+    # Qwen4-35B-A3B (transformers 5.26 qwen4_moe: modeling_qwen4_moe is
+    # modeling_qwen4_exp's code under Qwen4Moe* names), the same layout
+    "qwen4_moe": ("mtp",),
+    "qwen4_moe_text": ("model.visual", "mtp"),
+    # Nemotron 3.5 Lightning-30B-A3B: an MTP head under mtp.* (270 tensors,
+    # an attention layer then an MoE layer with its own per-expert experts),
+    # which NemotronHForCausalLM never builds: skip-only, like qwen3_5's,
+    # carried raw in the pack's embedded checkpoint (mtp.is_supported
+    # refuses the family, so no head sub-pack)
+    "nemotron_h": ("mtp",),
 }
 
 # ---------------- the vision tower, served beside the text model ------------
@@ -276,6 +319,9 @@ _NON_TEXT_TOWERS: dict[str, tuple[str, ...]] = {
 # so their towers are there already and are pruned when not asked for.
 _VISION_TOWERS: dict[str, tuple[str, ...]] = {
     "qwen3_5": ("model.visual",),  # Qwen3_5VisionModel(cfg.vision_config)
+    "qwen3_5_moe": ("model.visual",),  # Qwen3_5MoeVisionModel: qwen3_5's tower, renamed
+    "qwen4_exp": ("model.visual",),  # Qwen4ExpVisionModel: qwen3_5_moe's tower, renamed
+    "qwen4_moe": ("model.visual",),  # Qwen4MoeVisionModel: qwen4_exp's tower, renamed
     "gemma4": ("model.vision_tower", "model.embed_vision"),
     # Muse-Glimmer-30B (transformers 5.15.0). MEASURED off the
     # snapshot's 1436 shard keys: 626 text under model.language_model.*, 806
@@ -402,14 +448,110 @@ def drop_vision_tower(model, cfg):
     return model
 
 
-# model_type -> (checkpoint prefix, skeleton prefix) for the text tower. Only
-# arches whose text skeleton renames the wrap need an entry.
-_TEXT_WRAP: dict[str, tuple[str, str]] = {
+# model_type -> (checkpoint prefix, skeleton prefix) for the text tower, or
+# a tuple of such pairs, tried in order, the first prefix a key starts with
+# renaming it (text_wraps). Only arches whose text skeleton renames the wrap
+# need an entry.
+_TEXT_WRAP: dict[str, tuple] = {
     # the text-only Qwen3_5ForCausalLM calls them model.*, the checkpoint
     # calls them model.language_model.*
     "qwen3_5": ("model.language_model.", "model."),
     "qwen3_5_text": ("model.language_model.", "model."),  # see _NON_TEXT_TOWERS
+    "qwen3_5_moe": ("model.language_model.", "model."),  # Qwen3_5MoeForCausalLM, likewise
+    "qwen3_5_moe_text": ("model.language_model.", "model."),
+    "qwen4_exp": ("model.language_model.", "model."),  # Qwen4ExpForCausalLM, likewise
+    "qwen4_exp_text": ("model.language_model.", "model."),
+    "qwen4_moe": ("model.language_model.", "model."),  # Qwen4MoeForCausalLM, likewise
+    "qwen4_moe_text": ("model.language_model.", "model."),
+    # Nemotron 3.5: the checkpoint's backbone.* is NemotronHForCausalLM's
+    # model.* (transformers' own WeightRenaming("backbone.", "model."),
+    # conversion_mapping.py); lm_head.weight is at the root in both
+    "nemotron_h": ("backbone.", "model."),
 }
+
+
+# model_type -> the parameters a checkpoint stores split along rows: (a
+# regex over the SKELETON name of one piece, whose group "base" names the
+# parameter's module and group "k" the piece's index, and the parameter's
+# leaf). Pieces are concatenated in numeric order of k, the way
+# transformers 5.19's Concatenate(dim=0) converter joins them
+# (conversion_mapping.py, qwen4_exp_text): Qwen3.8-Flash-Next's PLE n-gram
+# table is 128 pieces `...ple_embedding.ngram_embedding.shard_{k}.weight`
+# [2500012, 160] of the served `ngram_embedding.weight` [320001536, 160]
+# (split_ngram_parts), and the pack's embedded checkpoint keeps them as the
+# release stores them. serving/engines.stream_checkpoint fills the
+# parameter piece by piece; tests/test_qwen4_exp.py holds the result to
+# from_pretrained's.
+_SPLIT_PARAMS: dict[str, tuple[tuple[str, str], ...]] = {
+    "qwen4_exp": ((r"(?P<base>.+\.ngram_embedding)\.shard_(?P<k>\d+)\.weight", "weight"),),
+    "qwen4_exp_text": ((r"(?P<base>.+\.ngram_embedding)\.shard_(?P<k>\d+)\.weight", "weight"),),
+    # Qwen4-35B-A3B: 128 pieces [1250028, 128] of [160003584, 128];
+    # transformers 5.26 converts qwen4_moe_text as qwen4_exp_text
+    # (conversion_mapping.py)
+    "qwen4_moe": ((r"(?P<base>.+\.ngram_embedding)\.shard_(?P<k>\d+)\.weight", "weight"),),
+    "qwen4_moe_text": ((r"(?P<base>.+\.ngram_embedding)\.shard_(?P<k>\d+)\.weight", "weight"),),
+}
+
+
+def split_param(model_type, sname: str) -> tuple[str, str, int] | None:
+    """(module path, parameter leaf, piece index) when skeleton name `sname`
+    is one row-piece of a split parameter (_SPLIT_PARAMS), else None."""
+    import re
+
+    for pattern, leaf in _SPLIT_PARAMS.get(model_type, ()):
+        m = re.fullmatch(pattern, sname)
+        if m is not None:
+            return m.group("base"), leaf, int(m.group("k"))
+    return None
+
+
+def text_wraps(model_type) -> tuple[tuple[str, str], ...]:
+    """The family's text wrap (_TEXT_WRAP) as a tuple of (checkpoint
+    prefix, skeleton prefix) pairs, in the order they are tried; () for
+    none."""
+    wrap = _TEXT_WRAP.get(model_type)
+    if not wrap:
+        return ()
+    return (wrap,) if isinstance(wrap[0], str) else tuple(wrap)
+
+
+# model_type -> the builder of a text tree transformers' auto classes cannot
+# build from the config alone: (cfg) -> the bf16 model on the meta device,
+# which skeleton() then prunes and finishes like any other (_finish_tree).
+# None in this build. Bolt-74B-A9B's nemotron_h_puzzle text model (one
+# NemotronHConfig per MoE layer from its block_configs, on transformers'
+# native classes) is the case it is for: on transformers 5.19 AutoConfig
+# reads that config as one global NemotronHConfig and builds every MoE layer
+# at its stale global shape.
+_TREE_BUILDERS: dict = {}
+
+# THE DT CLAMP. model_type -> the time_step_limit every Mamba2 mixer of the
+# family's tree gets (_finish_tree). The mixer applies its limit in the
+# chunked prefill scan only, never in the single-token state update, so a
+# limit above 0 makes its prefill and its decode two models wherever
+# softplus(dt + dt_bias) falls under it. transformers 5.19's
+# NemotronHMamba2Mixer set (config.time_step_min, inf): 12.7-26.8% of
+# (token, head) pairs at Lightning-30B-A3B's layers 0 and 2 on real text,
+# moving those layers' outputs 13-40%. 5.26's takes config.time_step_limit,
+# (0, inf) on both Nemotron 3.5 checkpoints, as Megatron-LM trains (no
+# limit) and NVIDIA's CUDA path passes. drinkme serves (0, inf) on every
+# arm whatever a config says, so prefill equals decode and both are the
+# trained model.
+_DT_LIMIT: dict[str, tuple[float, float]] = {"nemotron_h": (0.0, float("inf"))}
+
+
+def _finish_tree(model):
+    """What every tree drinkme builds gets once its class has built it
+    (skeleton() and load_cpu(), whichever loader or builder made it): the
+    family's Mamba2 mixers' time_step_limit (_DT_LIMIT), keyed by the
+    tree's own config. A mixer is found by its attributes (time_step_limit
+    and a dt_bias), as an experts module is. Returns the model."""
+    limit = _DT_LIMIT.get(getattr(getattr(model, "config", None), "model_type", None))
+    if limit is not None:
+        for mod in model.modules():
+            if hasattr(mod, "time_step_limit") and hasattr(mod, "dt_bias"):
+                mod.time_step_limit = tuple(limit)
+    return model
 
 
 def _image_text_auto():
@@ -464,20 +606,24 @@ def skeleton(cfg, vision: bool | None = None):
             except TypeError:  # pre-5.x arg name
                 return cls.from_config(cfg, torch_dtype=torch.bfloat16).eval()
 
-    try:
-        model = _build(AutoModelForCausalLM)
-    except (ValueError, KeyError):
-        # See load_cpu: only the Auto classes define `from_config` (a plain
-        # model class raises AttributeError — "type object
-        # 'Gemma3ForConditionalGeneration' has no attribute 'from_config'",
-        # muse_glimmer), so ask the auto class.
-        model = _build(_image_text_auto())
+    builder = _TREE_BUILDERS.get(getattr(cfg, "model_type", None))
+    if builder is not None:
+        model = builder(cfg)
+    else:
+        try:
+            model = _build(AutoModelForCausalLM)
+        except (ValueError, KeyError):
+            # See load_cpu: only the Auto classes define `from_config` (a plain
+            # model class raises AttributeError — "type object
+            # 'Gemma3ForConditionalGeneration' has no attribute 'from_config'",
+            # muse_glimmer), so ask the auto class.
+            model = _build(_image_text_auto())
     model = _prune_non_text(model, cfg)
     if _wants_tower(cfg, vision):
         attach_vision_tower(model, cfg)
     else:
         drop_vision_tower(model, cfg)
-    return model
+    return _finish_tree(model)
 
 
 def ckpt_to_skel(cfg, vision: bool | None = None):
@@ -510,15 +656,16 @@ def ckpt_to_skel(cfg, vision: bool | None = None):
     if mt in _VISION_TOWERS and not (held and vision_tower_paths(cfg)):
         skip += _VISION_TOWERS[mt]
     towers = tuple(t + "." for t in skip)
-    wrap = _TEXT_WRAP.get(mt)
-    if not towers and not wrap:
+    wraps = text_wraps(mt)
+    if not towers and not wraps:
         return lambda key: key
 
     def translate(key: str):
         if towers and key.startswith(towers):
             return None
-        if wrap and key.startswith(wrap[0]):
-            return wrap[1] + key[len(wrap[0]):]
+        for ckpt, skel in wraps:
+            if key.startswith(ckpt):
+                return skel + key[len(ckpt):]
         return key
 
     return translate
@@ -671,6 +818,8 @@ def _stream_swapped(model_id: str, revision: str | None, device: str, make, arm:
     _refuse_quantized(model_id, snap)
     cfg = AutoConfig.from_pretrained(snap)
     model = skeleton(cfg)
+    if arm == "compressed":
+        refuse_in_memory_experts(model_id, model)
     to_skel = ckpt_to_skel(cfg)
     order = {name: i for i, (name, _, _, _) in enumerate(eligible_linears(model))}
     want = {f"{name}.weight": name for name in order}  # skeleton key -> module name
@@ -715,6 +864,20 @@ def _stream_swapped(model_id: str, revision: str | None, device: str, make, arm:
     return model, stats
 
 
+def refuse_in_memory_experts(model_id: str, model) -> None:
+    """The in-memory compressed arm (no --pack-dir) packs eligible Linears
+    as they stream; it has no expert-record path (codec/experts.py's
+    records are gathered across shards by the packer, docs/pack-format.md#
+    expert-records). Over a tree with packable experts it would leave them
+    bf16 and label the arm compressed, so it refuses by name (bench.py
+    refuses the menu row earlier, before any arm loads)."""
+    from .codec.experts import IN_MEMORY_EXPERTS_REFUSAL
+    from .codec.swap import eligible_experts
+
+    if eligible_experts(model):
+        raise exitcodes.Usage("drinkme bench: " + IN_MEMORY_EXPERTS_REFUSAL.format(model=model_id))
+
+
 def load_compressed_streaming(model_id: str, revision: str | None, device: str = "cuda",
                               snap: str | None = None):
     """The bench's COMPRESSED arm, streamed (_stream_swapped over
@@ -753,7 +916,86 @@ def load_twin_streaming(model_id: str, revision: str | None, device: str = "cuda
     (model, []) — make_twin has no stat."""
     if plan is None:
         raise ValueError("the twin arm needs the compressed arm's plan (arms.twin_plan)")
-    return _stream_swapped(model_id, revision, device, make_twin, "twin", snap=snap, per_slot=plan)
+    model, stats = _stream_swapped(model_id, revision, device, make_twin, "twin", snap=snap, per_slot=plan)
+    twin_experts(model, plan, device)
+    return model, stats
+
+
+def twin_experts(model, plan: dict, device: str = "cuda") -> int:
+    """The twin of each experts module the compressed arm served off its
+    expert records (the plan names both records, `<module>.gate_up_proj` /
+    `.down_proj`): swap_experts.make_experts_twin over the module's own
+    streamed bf16 parameters (views, no second copy), the compressed
+    module's routes with the decode replaced by a raw read, at the box's
+    expert twin rows (radix_schedule.select_twin_expert) as the twin's
+    Linears run at its twin rows. Without it the twin's experts would be
+    transformers' forward: a twin in name only for 95% of the bytes.
+    Returns how many were built; a plan that names a module's records where
+    the tree holds no bf16 experts module is refused.
+
+    A block whose shared expert rides in the records (codec/experts.py,
+    THE SHARED EXPERT; swap.shared_expert_of, the rule eligible_experts
+    applies to the same tree) gets the compressed module's slot k+1 too: the
+    routed parameters and the shared expert's three weights copied into one
+    [E+1, R, C] raw record per parameter (the twin kernel reads one
+    contiguous record; the streamed parameters are released as each module
+    is built), and the block's forward bound as the compressed tree's is
+    (swap_experts.install_shared_slot).
+
+    Either layout (codec/experts.module_params): a non-gated module's
+    records (nemotron_h's up_proj / down_proj) twin as its compressed
+    module serves them, act_fn between the two."""
+    from .codec.experts import FUSED_PARAMS, RECORD_PARAMS, family_shared, module_params
+    from .codec.swap import is_experts_module, shared_expert_of
+    from .codec.swap_experts import install_shared_slot, make_experts_twin, shared_rows
+
+    shared_attrs = family_shared(getattr(getattr(model, "config", None), "model_type", None))
+
+    named = set()
+    for n in plan:
+        prefix, _, param = n.rpartition(".")
+        if param not in RECORD_PARAMS:
+            continue
+        try:
+            model.get_submodule(n)  # a Linear's slot (a dense MLP's down_proj): not a record
+            continue
+        except AttributeError:
+            named.add(prefix)
+    done = 0
+    for name in sorted(named):
+        try:
+            mod = model.get_submodule(name)
+        except AttributeError:
+            mod = None
+        names = module_params(mod) if is_experts_module(mod) else FUSED_PARAMS
+        params = {p: getattr(mod, "_parameters", {}).get(p) for p in names}
+        if not (is_experts_module(mod) and all(isinstance(w, torch.nn.Parameter) for w in params.values())
+                and all(f"{name}.{p}" in plan for p in names)):
+            raise ValueError(f"the twin arm's plan names expert records of {name}, which is not a bf16 "
+                             "experts module with both fused parameters in this tree")
+        widths = plan[f"{name}.{names[0]}"].get("widths") or (3, 8)
+        parent_path, _, child = name.rpartition(".")
+        parent = model.get_submodule(parent_path) if parent_path else model
+        weights = {p: w.detach() for p, w in params.items()}
+        mlp = shared_expert_of(parent, mod, shared_attrs) if shared_attrs else None
+        if mlp is not None:
+            rows = shared_rows(mlp)
+            weights = {p: torch.cat([weights[p], rows[p]], 0) for p in FUSED_PARAMS}
+            del rows
+        twin = make_experts_twin(mod, weights, tuple(widths), None, device, shared=mlp,
+                                 shared_path=(f"{parent_path}.{shared_attrs[0]}" if mlp is not None
+                                              else None))
+        setattr(parent, child, twin)
+        if mlp is not None:
+            install_shared_slot(parent, twin)
+        del weights, params
+        if mlp is not None and str(device).startswith("cuda"):
+            # the released [E, R, C] blocks are smaller than the next
+            # layer's [E+1, R, C]: hand them back rather than let the
+            # allocator's cache hold 40 of them beside the model
+            torch.cuda.empty_cache()
+        done += 1
+    return done
 
 
 def greedy(model, ids, n_new: int):
@@ -870,7 +1112,7 @@ def build_prefill_ids(tok, length: int = PREFILL_LEN) -> list[int]:
     ids. Same tokenizer, same text in -> same ids out, every run, so
     prefill_tok_s/ttft_s are comparable across models despite each
     tokenizer cutting PREFILL_PASSAGE into a different number of pieces."""
-    ids = tok(PREFILL_PASSAGE, add_special_tokens=False).input_ids
+    ids = tokenizer_engine.encode(tok, PREFILL_PASSAGE, add_special_tokens=False)
     if not ids:
         raise ValueError("prefill passage tokenized to zero ids")
     while len(ids) < length:
@@ -982,7 +1224,8 @@ def refuse_unless_routed_alike(model_id: str, routes: dict) -> None:
         "ratio measures the runtime and not the weight-read. Look at the [drinkme] "
         "deltanet recurrence / prefill convolution / narrow gemv lines above for "
         "which arm fell back and why; DRINKME_DELTANET_KERNEL / DRINKME_DELTANET_CONV / "
-        "DRINKME_NARROW_GEMV pin a route for every arm.")
+        "DRINKME_NARROW_GEMV pin a route for every arm, and DRINKME_NGRAM_TABLE the n-gram "
+        "table's placement.")
 
 
 def _route_arm(model, arm: str, routes: dict) -> dict | None:
@@ -1294,6 +1537,10 @@ def run_arms(model_id: str, revision: str | None, prompt: str, run_stock: bool =
                     model = load_stock_streaming(model_id, revision, device="cuda", snap=snap)
                 else:
                     model = load_cpu(model_id, revision, device_map="cuda", snap=snap)
+                # the checkpoint's bf16 bytes as loaded, before routing: the
+                # stock experts route (swap.install_stock_experts) holds an
+                # MoE's experts as views its module does not register
+                pbytes = sum(p.numel() for p in model.parameters()) * 2
                 # the runtime's kernel routes over the raw bf16 tree — the
                 # same recurrence kernel and narrow GEMV the other arms and
                 # `drinkme serve` get; "stock" is drinkme's runtime over the
@@ -1303,7 +1550,6 @@ def run_arms(model_id: str, revision: str | None, prompt: str, run_stock: bool =
                 if isinstance(model, torch.nn.Module):  # the tests' stubs are not
                     # the stock arm's bandwidth bound: read_gb_s / stock_decode_read_gb
                     report["stock_bytes_per_token"] = decode_read_bytes(model, tower_paths(model, snap))
-                pbytes = sum(p.numel() for p in model.parameters()) * 2
                 report["bandwidth"]["total_param_bytes_bf16"] = pbytes
                 report["bandwidth"]["ceiling_tok_s_bf16"] = ceiling_tok_s(
                     report["bandwidth"]["read_bytes_s"], pbytes)
@@ -1757,14 +2003,86 @@ def decode_read_bytes(model, skip: tuple[str, ...] = ()) -> dict:
     the unused embedding rows, norms or the KV cache: those count toward
     memory (`<arm>_weights_gb`), not toward what a step reads.
     `total_bytes` x decode tok/s is the achieved read rate, to hold
-    against the probe's read_bytes_s (bench.bound_fractions)."""
+    against the probe's read_bytes_s (bench.bound_fractions).
+
+    An MoE experts module (swap.is_experts_module) reads the experts a token
+    routes to: k/E of each fused parameter (k = codec/experts.top_k of its
+    config), counted as raw_linear_bytes while the parameters are bf16 (the
+    stock arm), its modules counted as `bf16_experts`. A CompressedExperts
+    (codec/swap_experts.py) reads k/E of each record's rows — a radix
+    record's payload words, directory entries and (gulp) schedule — plus
+    its palette whole, into packed_bytes (`compressed_experts`); its twin
+    k/E of the raw records into packed_bytes as the twin Linear's
+    (`twin_experts`); a raw fallback record, and the stock arm's own
+    parameters under the stock experts route (swap.install_stock_experts,
+    `stock_experts`), k/E of its bf16 into raw_linear_bytes. k/E of a
+    record is the uniform-routing expectation: a token's experts' payloads
+    vary around it. Records that carry the block's shared expert as their
+    last slot read (k+1)/(E+1) of it: every token reads the shared expert. An MoE router whose weight is a bare Parameter, not a
+    Linear (Qwen3MoeTopKRouter's [E, H], NemotronHTopkRouter's: every token
+    reads it whole), is counted whole into raw_linear_bytes as `router`.
+    Both expert layouts are counted (codec/experts.module_params: gate_up
+    and down, or a non-gated family's up and down).
+
+    THE MAMBA STATE (`state_bytes`, present only when the tree has a Mamba2
+    mixer: nemotron_h's): a decode step reads each mixer's recurrent state
+    [heads, head_dim, state] (float32, as transformers computes it) and its
+    conv state [conv_dim, kernel] (the conv weight's dtype) and writes both
+    back: twice their bytes, the fused ideal (transformers' torch path
+    allocates temporaries beyond it). It is not in `total_bytes`: that is
+    the bytes a step reads from the weights, the denominator of the
+    published `<arm>_decode_read_gb`; the state is the slot's, not the
+    weights'."""
+    from .codec.experts import module_params, top_k
+    from .codec.swap import is_experts_module
+    from .codec.swap_experts import CompressedExperts
+    from .serving.ctx_checkpoints import STATE_BYTES
+
     out = {"packed_bytes": 0, "raw_linear_bytes": 0, "embedding_row_bytes": 0, "counts": {}}
+    state = 0
     prefixes = tuple(p + "." for p in skip)
     for name, mod in model.named_modules():
         if name in skip or name.startswith(prefixes):
             continue
         if isinstance(mod, torch.nn.Embedding):
             out["embedding_row_bytes"] += mod.weight.shape[1] * mod.weight.element_size()
+            continue
+        if isinstance(mod, CompressedExperts):
+            # a token reads its k routed experts and, where the records
+            # carry it as their last slot, the shared expert: k+1 of E+1
+            E = mod.slots
+            k = min((top_k(getattr(mod, "config", None) or {}) or E) + mod.shared, E)  # unknown k: all
+            twin = all(mod.tensor_codecs.get(p) == "twin" for p in mod.params)
+            stock = all(mod.tensor_codecs.get(p) == "stock" for p in mod.params)
+            kind = "twin_experts" if twin else "stock_experts" if stock else "compressed_experts"
+            out["counts"][kind] = out["counts"].get(kind, 0) + 1
+            for param in mod.params:
+                p = getattr(mod, param)
+                if p.get("codec") == "radix":
+                    rows = int(p["NW"]) * 4 + sum(p[t].numel() * p[t].element_size()
+                                                  for t in ("rx_offsets", "rx_schedule"))
+                    out["packed_bytes"] += rows * k // E + p["rx_palette"].numel() * p["rx_palette"].element_size()
+                elif mod.tensor_codecs.get(param) == "twin":
+                    out["packed_bytes"] += p["weight"].numel() * p["weight"].element_size() * k // E
+                else:  # a raw fallback record, or the stock arm's own parameters
+                    out["raw_linear_bytes"] += p["weight"].numel() * p["weight"].element_size() * k // E
+            continue
+        if _is_router(mod):
+            out["counts"]["router"] = out["counts"].get("router", 0) + 1
+            out["raw_linear_bytes"] += mod.weight.numel() * mod.weight.element_size()
+            continue
+        if is_experts_module(mod):
+            params = [getattr(mod, p) for p in module_params(mod)]
+            if all(torch.is_tensor(p) and p.dim() == 3 for p in params):
+                E = int(params[0].shape[0])
+                k = min(top_k(getattr(mod, "config", None) or {}) or E, E)  # unknown k: all of it
+                out["counts"]["bf16_experts"] = out["counts"].get("bf16_experts", 0) + 1
+                out["raw_linear_bytes"] += sum(p.numel() * p.element_size() * k // E for p in params)
+            continue
+        if _is_mamba_mixer(mod):
+            conv = mod.conv1d.weight
+            state += 2 * (mod.num_heads * mod.head_dim * mod.ssm_state_size * STATE_BYTES
+                          + mod.conv_dim * mod.conv_kernel_size * conv.element_size())
             continue
         kind = linear_kind(mod)
         if kind == "other":
@@ -1782,9 +2100,28 @@ def decode_read_bytes(model, skip: tuple[str, ...] = ()) -> dict:
         else:
             out["raw_linear_bytes"] += mod.weight.numel() * mod.weight.element_size()
     out["total_bytes"] = out["packed_bytes"] + out["raw_linear_bytes"] + out["embedding_row_bytes"]
+    if state:
+        out["state_bytes"] = state
     if skip:
         out["skipped"] = list(skip)
     return out
+
+
+def _is_mamba_mixer(mod) -> bool:
+    """A Mamba2 mixer (transformers 5.19's NemotronHMamba2Mixer), by its
+    attributes: the state's dimensions and its depthwise conv."""
+    return (all(isinstance(getattr(mod, k, None), int)
+                for k in ("num_heads", "head_dim", "ssm_state_size", "conv_dim", "conv_kernel_size"))
+            and isinstance(getattr(mod, "conv1d", None), torch.nn.Conv1d) and hasattr(mod, "dt_bias"))
+
+
+def _is_router(mod) -> bool:
+    """An MoE router that holds its [E, H] weight as a bare Parameter, not a
+    Linear (transformers 5.19's Qwen3MoeTopKRouter: `weight`, `top_k`,
+    `num_experts`)."""
+    w = getattr(mod, "weight", None)
+    return (not isinstance(mod, torch.nn.Linear) and hasattr(mod, "top_k") and hasattr(mod, "num_experts")
+            and isinstance(w, torch.Tensor) and w.dim() == 2 and int(w.shape[0]) == int(mod.num_experts))
 
 
 def tower_paths(model, snap) -> tuple[str, ...]:

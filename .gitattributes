@@ -1,0 +1,4 @@
+# Vendored files are kept byte for byte as their upstream published them
+# (CRLF line endings included): a test pins their sha256, so no checkout may
+# convert their line endings.
+src/drinkme/serving/vendor/** -text

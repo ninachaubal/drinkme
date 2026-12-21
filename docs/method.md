@@ -17,7 +17,8 @@ along a row decode independently using a word-offset directory, allowing a
 kernel program to process one block or a whole row.
 
 The **compression profile** sets the tier widths for a pack. The default, `sip` (3, 8),
-uses about 11.4 bits per weight on Qwen3-8B and decodes faster. `gulp`
+uses about 11.4 bits per weight on Qwen3-8B (11.25 to 11.37 across the
+published models) and decodes faster than `gulp`. `gulp`
 (2, 2, 4, 8) uses about 10.9 bits per weight. Tensors that would grow under
 compression are stored raw. The [pack format](pack-format.md) specifies the
 layout, measured sizes, and launch schedule.
@@ -27,13 +28,27 @@ frequency and preserve mantissas, yielding roughly 11 bits per weight. Drinkme
 uses fixed-width tiers with escapes where DFloat11 uses entropy coding. As in
 ZipServ, decoding runs inside the multiplication kernel: the M=1 GEMV and
 multi-column speculative verification paths do not materialize BF16 weights.
-The correctness checks cover every BF16 bit pattern, compression profile, and
-launch-table row, and compare GEMV results against a float64 reference.
+Longer batches do. On the torch runtime, from 9 rows (a prefill chunk) each
+packed Linear is decoded to a temporary BF16 copy, a transient, and
+multiplied by the vendor library; an MoE layer above its prefill switch
+decodes its expert records to a transient the same way. On Metal, 3 to 32
+rows on an M5 or later decode into threadgroup memory inside the tile
+kernel, and more rows take a transient. The correctness checks cover every
+BF16 bit pattern, compression profile, and launch-table row, and compare GEMV
+results against a float64 reference.
+
+An MoE model's experts are packed as expert records: one ordinary format-1
+tensor per experts parameter, each expert a block of its rows
+([expert records](pack-format.md#expert-records)). Radix rows decode
+independently, so a decode step reads only the rows of the experts each
+token is routed to, through two row-subset GEMV launches a layer.
 
 A vision model's image encoder is packed the same way: its eligible Linears
-are coded with the text model's. On gfx1151 the compressed tower's features
-are byte-equal to the uncompressed tower's for all four vision models on the
-menu ([checks](checks.md#image-input)).
+are coded with the text model's, and they decode to the checkpoint's bits.
+On gfx1151 the tower gate (`bench/vision_bitpin.py`) found the compressed
+tower's features equal to the uncompressed tower's on each vision model it
+was run on; that is a measured result on one GPU, not a guarantee elsewhere
+([checks](checks.md#image-input)).
 
 ### Related work
 
@@ -51,6 +66,38 @@ menu ([checks](checks.md#image-input)).
   an unchanged low byte and a high byte encoded in four bits through a
   per-tensor exponent window, with exceptions stored separately, decoded
   inside the GEMV at 12 bits per weight plus exceptions.
+
+## Why lossless compression can make decode faster
+
+At batch size 1, generating a token reads every weight of the model once. On
+most consumer GPUs and unified-memory machines that read, not the arithmetic,
+sets the decode rate.
+
+A compressed weight is about 0.72 of its BF16 bytes (0.72 to 0.74 for models
+of 8B and up), so a decode step that is purely bandwidth-bound can run up to
+about 1/0.72 ≈ 1.39× faster. The price is arithmetic: the GEMV kernel rebuilds
+each BF16 weight in registers, from the palette and the literal byte, before
+it multiplies. Which side wins depends on the hardware:
+
+- Where bandwidth is the limit, the trade wins. Against an uncompressed BF16
+  baseline on the same machine: 1.06–1.19× on Strix Halo for dense models of
+  8B and up, 1.21–1.28× for MoE models there, 1.21–1.42× on Apple M4 and M6
+  (against MLX-LM), and 1.08–1.27× on an L4 and an L40S.
+- On A100 and H100 cards, whose HBM bandwidth is high, the rebuild costs more
+  than the bytes saved: decode runs at 0.52–0.80× BF16. On an A100, each
+  compressed GEMV took about twice the device time of its BF16 equivalent
+  while reading 0.71× the bytes (the 1.3.0 notes' Known limits). The RX 7600
+  XT, a consumer card with more bandwidth per compute unit than Strix Halo,
+  ran models up to 4B at 0.85–0.98×.
+- Prefill multiplies many tokens per weight read, so it is not
+  bandwidth-bound, and compression usually makes it slower (73–76% of MLX-LM's
+  rate on the M6, for example; [Apple silicon](metal.md#results)).
+
+The decode ratios are from the published records
+([measurements](#measurements-and-records)) and the
+[changelog](../CHANGELOG.md). Small models gain less: Qwen3-0.6B's
+compressed weights are 0.82 of its BF16 bytes, because its embeddings, a
+large share of a small model, stay uncompressed.
 
 ## Numerical behavior
 

@@ -5,8 +5,8 @@ at every launch config of the grid (blocks-per-program in {1, 2, 4, whole
 row} x warps in {1, 2, 4}; split-K partials + _finish when the program holds
 less than a row), with the other profiles at fixed configs and the `spike`
 schedule (t1/w2) as the controls in the SAME session; medians and every rep;
-efficiency against the wall (verification/parity/wall.json:
-drinkme.probe.measure_bandwidth x3 via bench/roofline_wall.py, run first).
+efficiency against the wall (drinkme.probe.measure_bandwidth x3 via
+bench/roofline_wall.py, run first; it writes the file --wall reads).
 This is the instrument that fills codec/radix_schedule.py's table for a box
 class.
 

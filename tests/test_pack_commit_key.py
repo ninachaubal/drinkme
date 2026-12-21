@@ -110,6 +110,32 @@ def test_serve_of_an_off_menu_repo_reaches_run_with_the_commit(monkeypatch):
     assert seen == {"repo": REPO, "rev": SHA}
 
 
+def test_serve_with_pack_dir_lets_the_packs_binding_win_when_main_moved(home, monkeypatch):
+    from drinkme.bootstrap import BootstrapOutcome
+
+    pdir = _write_pack(home, f"org--model@{OLD[:12]}", OLD, OLD)
+    monkeypatch.setattr("drinkme.bootstrap.ensure_accelerator", lambda: BootstrapOutcome("ok"))
+    monkeypatch.setattr(checkpoint, "resolve_commit",
+                        lambda repo: pytest.fail("--pack-dir must not ask which commit main is on"))
+    seen = {}
+    monkeypatch.setattr(serve, "run",
+                        lambda repo, rev, **kw: seen.update(repo=repo, rev=rev, pack_dir=kw.get("pack_dir")) or 0)
+    assert cli.main(["serve", "--model", REPO, "--pack-dir", pdir]) == 0
+    assert seen == {"repo": REPO, "rev": None, "pack_dir": pdir}
+
+
+def test_serve_with_pack_dir_and_stock_still_pins_the_off_menu_repo(home, monkeypatch):
+    from drinkme.bootstrap import BootstrapOutcome
+
+    pdir = _write_pack(home, f"org--model@{OLD[:12]}", OLD, OLD)
+    monkeypatch.setattr("drinkme.bootstrap.ensure_accelerator", lambda: BootstrapOutcome("ok"))
+    monkeypatch.setattr(checkpoint, "resolve_commit", lambda repo: SHA)
+    seen = {}
+    monkeypatch.setattr(serve, "run", lambda repo, rev, **kw: seen.update(repo=repo, rev=rev) or 0)
+    assert cli.main(["serve", "--model", REPO, "--stock", "--pack-dir", pdir]) == 0
+    assert seen == {"repo": REPO, "rev": SHA}
+
+
 def test_the_pack_directory_is_keyed_by_the_commit(home):
     assert pack_mod.default_pack_dir(REPO, SHA).endswith(f"org--model@{SHA[:12]}")
 

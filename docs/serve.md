@@ -62,7 +62,9 @@ before anything else downloads. The namespace is `PACK_HUB_NAMESPACE` in
 `DRINKME_PACK_HUB` overrides it with another namespace or a whole repo id.
 Packs are published only for models whose licence lets us redistribute
 them; for any other model there is no published pack, and `serve` packs it
-locally from its upstream repo.
+locally from its upstream repo. No MoE pack is published: a first `drinkme
+serve` of an MoE model downloads its BF16 checkpoint (16–72 GB) and packs it
+locally.
 
 `--no-hub-pack` (`DRINKME_NO_HUB_PACK=1`) skips the lookup and takes the
 full flow. `--no-auto-pack` fetches nothing either. `drinkme pack` never
@@ -106,10 +108,12 @@ and the model that has no off switch (Muse-Glimmer-30B, `thinking: always`):
 
 ## Image input
 
-Four menu models read images: Qwen3.8-27B, MiMo-V2.6-Distill-Qwen-9B,
-gemma-4-31B-it and Muse-Glimmer-30B, each through its own vision tower in the
-pack ([models](models.md#image-input) lists what each one makes of an image).
-The first two share the Qwen3.5 architecture and its image processor, called
+Six menu models read images: Qwen3.8-27B, MiMo-V2.6-Distill-Qwen-9B,
+Ornith-1.5-35B-A3B, Qwen3.6-35B-A3B, gemma-4-31B-it and Muse-Glimmer-30B,
+each through its own vision tower in the pack ([models](models.md#image-input)
+lists what each one makes of an image). The first four share the Qwen3.5
+vision tower and image processor (Ornith and Qwen3.6 are the Qwen3.5 MoE,
+`qwen3_5_moe`, whose tower is the same under its own class names), called
 Qwen3.5 below.
 A model's `/v1/models` entry says whether this server reads images for it
 (`capabilities.vision`) and, when it does, what it accepts
@@ -340,13 +344,16 @@ and repeated in every refusal:
 
 ## Video input
 
-Qwen3.8-27B and MiMo-V2.6-Distill-Qwen-9B read video: the Qwen3.5
+Qwen3.8-27B and MiMo-V2.6-Distill-Qwen-9B read video, and the Qwen3.5 MoE
+models (Ornith-1.5-35B-A3B, Qwen3.6-35B-A3B) take it through the same
+registration (not yet exercised on them): the Qwen3.5
 architecture's processor takes it (`Qwen3VLVideoProcessor`, the checkpoint's
 `video_preprocessor_config.json`), and the same vision tower reads the
 frames. Video needs [image input](#image-input) to be on, the torch runtime,
 and PyAV, the optional `drinkme[video]` extra: after the lane is installed,
-`uv pip install av` in the server's environment (the extra's one package,
-FFmpeg included in its wheels). Without it every video part is refused,
+`uv pip install 'av>=19.0.2'` in the server's environment (PyAV, the extra's
+one package, FFmpeg included in its wheels; PyPI has yanked 18.1.0, 19.0.0
+and 19.0.1). Without it every video part is refused,
 naming the extra. A model's `/v1/models` entry says whether this server
 reads video for it (`capabilities.video`) and, when it does, what it accepts
 (`capabilities.videoInput`).
@@ -653,10 +660,12 @@ stretches of 16 tokens or more are moved, the paper's K. A plan that keeps
 less than half of its slot asks the disk tier first, and an exact slot
 there that serves as much wins.
 
-It runs on the torch runtime for the Qwen3.5, Qwen3 and Qwen2 families, on
-caches of full-attention and gated-DeltaNet layers. It is refused, with the
-reason on the boot line, for gemma-4 and Muse-Glimmer (their sliding-window
-rings), other families, rotary scalings whose frequencies depend on the
+It runs on the torch runtime for the dense Qwen3 and Qwen2 families,
+Qwen3.5 and the Qwen3.5 MoE (`suffix_cache.FAMILIES`), on caches of
+full-attention and gated-DeltaNet layers. It is refused, with the reason on
+the boot line, for gemma-4 and Muse-Glimmer (their sliding-window rings),
+the `qwen3_moe` models (Qwen3-30B-A3B-Instruct-2507, Marco-Nano-Instruct),
+Nemotron 3.5, the Qwen4 preview, other families, rotary scalings whose frequencies depend on the
 sequence length, `--prefix-slots 0`, and the mlx runtime. On a hybrid the
 linear-attention snapshot is one context checkpoint's worth of memory
 (147.75 MiB on Qwen3.8-27B), charged once in the load-time fit check.
@@ -925,3 +934,5 @@ For Qwen3-8B, the documented recipe uses 32768 even though its config reports
 Transformers applies scaling to rotary embeddings before the context clamp.
 It does not alter the pack. The server logs the old and new window. Static
 YaRN can affect short-input quality; enable it when the longer window is needed.
+The mlx runtime refuses `--rope-scaling` (and `DRINKME_ROPE_SCALING`) as a
+usage error, before the pack step.

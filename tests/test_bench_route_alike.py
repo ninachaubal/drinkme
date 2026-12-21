@@ -37,7 +37,7 @@ import torch
 
 from drinkme import arms
 from drinkme.codec.swap import RAW_GEMV_ENV, STOCK_GEMV_ENV, raw_gemv_mode, stock_gemv_mode
-from drinkme.serving import checkpoint, deltanet, deltanet_conv
+from drinkme.serving import checkpoint, deltanet, deltanet_conv, fusion
 from test_serving_mtp import _cfg
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
@@ -48,7 +48,8 @@ gpu_gate = pytest.mark.skipif(not torch.cuda.is_available(),
 GB = 1_000_000_000
 # what route_kernels does to the toy on the CPU: the torch reference (fla's
 # kernel is triton), the narrow GEMV allowed but nothing adopted (the toy's
-# in_proj_a/b are 4 x 64, under NarrowLinear.MIN_COLS; and it is not cuda)
+# in_proj_a/b are 4 x 64, under NarrowLinear.MIN_COLS; and it is not cuda);
+# no Mamba2 mixers, so no Mamba2 prefill route
 TORCH_ON_CPU = {"deltanet_kernel": "torch", "deltanet_conv": "torch", "narrow_gemv": True, "narrow_count": 0,
                 "stock_gemv": "linear", "raw_gemv": "stock"}
 FLA_96 = {"deltanet_kernel": "fla", "deltanet_conv": "fla", "narrow_gemv": True, "narrow_count": 96}
@@ -111,6 +112,10 @@ def test_route_kernels_record_on_the_toy_hybrid(toy, modeling, monkeypatch, caps
         "deltanet torch, narrow off (DRINKME_NARROW_GEMV=0), conv torch, stock gemv mv, raw gemv twin"
     assert "[drinkme] narrow gemv: DRINKME_NARROW_GEMV=0" in capsys.readouterr().out
 
+    # the Mamba2 prefill is named last, only for a tree that has mixers
+    assert describe(dict(rec, mamba_prefill="fla")) == \
+        "deltanet torch, narrow off (DRINKME_NARROW_GEMV=0), conv torch, mamba prefill fla"
+
     # no DeltaNet layers (a dense model): nothing bound, and the record says so
     assert route_kernels(torch.nn.Linear(4, 4), "cpu")["deltanet_kernel"] == "none"
 
@@ -132,6 +137,7 @@ def test_the_loaders_and_the_bench_route_through_the_one_helper():
     for module in (engines, arms):
         src = inspect.getsource(module)
         assert "deltanet.route(" not in src, module.__name__
+        assert "mamba_prefill.route(" not in src, module.__name__
         assert "install_narrow(" not in src, module.__name__
 
 
@@ -154,6 +160,9 @@ def _stub_device(monkeypatch, ids: torch.Tensor | None = None):
                 return types.SimpleNamespace(input_ids=ids if ids is not None else _Ids())
             return types.SimpleNamespace(input_ids=[3, 4, 5])
 
+        def encode(self, text, **kw):  # the prefill passage (tokenizer_engine.encode)
+            return [3, 4, 5]
+
     monkeypatch.setattr(checkpoint, "tokenizer", lambda path, revision: _Tok())
     monkeypatch.setattr(arms, "resolve_source", lambda m, r, p: ("/toy/snapshot", "a" * 40))
     monkeypatch.setattr(arms, "measure_bandwidth", lambda: {
@@ -161,9 +170,13 @@ def _stub_device(monkeypatch, ids: torch.Tensor | None = None):
     monkeypatch.setattr(arms, "live_available_bytes", lambda kind: 100 * GB)
     if ids is None:  # the CPU harness: no device at all
         # what route_kernels answers off the device, on every host: gfx1151's
-        # stock and raw GEMV are triton and twin, and the convolution probe
-        # would run the toy's CPU weights against a device input
+        # stock and raw GEMV are triton and twin, its fused decode kernels on
+        # (serving/fusion.py, which a CPU tree's tensors would only fall back
+        # from), and the convolution probe would run the toy's CPU weights
+        # against a device input
         monkeypatch.setenv(STOCK_GEMV_ENV, "linear")
+        for name in fusion.FUSIONS:
+            monkeypatch.setenv(fusion.ENV[name], "0")
         monkeypatch.setenv(RAW_GEMV_ENV, "stock")
         monkeypatch.setenv(deltanet_conv.ENV, "torch")
         monkeypatch.setattr(arms.torch, "tensor", lambda *a, **k: _Ids())
@@ -368,6 +381,8 @@ def test_gpu_run_arms_routes_fla_on_every_arm_of_the_toy_hybrid(toy, modeling, m
     monkeypatch.delenv(deltanet.ENV, raising=False)
     monkeypatch.delenv(deltanet_conv.ENV, raising=False)
     monkeypatch.delenv("DRINKME_NARROW_GEMV", raising=False)
+    for name in fusion.FUSIONS:  # every arm fuses alike (no MoE in the toy hybrid)
+        monkeypatch.setenv(fusion.ENV[name], "1")
     gemv = _box_gemv(monkeypatch)
     model = toy.to("cuda")
     try:
@@ -376,7 +391,7 @@ def test_gpu_run_arms_routes_fla_on_every_arm_of_the_toy_hybrid(toy, modeling, m
         _toy_loaders(monkeypatch, model)
         r = _run()
         fla = {"deltanet_kernel": "fla", "deltanet_conv": "fla" if torch.version.hip else "torch",
-               "narrow_gemv": True, "narrow_count": 0, **gemv}
+               "narrow_gemv": True, "narrow_count": 0, **gemv, "fused": "norm+attn+deltanet"}
         assert r["stock_routing"] == fla, r["stock_routing"]
         assert r["twin_routing"] == fla and r["compressed_routing"] == fla
         out = capsys.readouterr().out

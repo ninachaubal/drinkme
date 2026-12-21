@@ -497,3 +497,52 @@ def test_real_compressed_eos_set_equals_stock_for_every_cached_pack_model_row(
     compressed_set = _eos_ids(tok, manufactured, gd.eos_ids)
     stock_set = _eos_ids(tok, real, gd.eos_ids)
     assert compressed_set == stock_set
+
+
+# ----------------------------------------------- the menu row's sampling default --
+# precedence: request > --profile > generation_config.json > menu row > built-in
+
+ORNITH = "ornith-ai/Ornith-1.5-9B"
+ROW = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+
+
+def test_row_default_applies_when_the_checkpoint_has_no_file(tmp_path):
+    gd = gen_config.load(None, str(tmp_path), ORNITH)
+    assert gd.sampling == ROW and "menu row default" in gd.source
+    assert gen_config.effective_defaults(gd.sampling)["top_k"] == 20
+    assert gen_config.effective_defaults(gd.sampling)["presence_penalty"] == 0.0  # built-in
+
+
+def test_row_default_is_unused_when_the_checkpoint_ships_a_file(tmp_path):
+    (tmp_path / "generation_config.json").write_text(json.dumps({"temperature": 0.3}))
+    gd = gen_config.load(None, str(tmp_path), ORNITH)
+    assert gd.sampling == {"temperature": 0.3}  # not merged: top_p / top_k stay built-in
+    (tmp_path / "generation_config.json").write_text("{}")
+    assert gen_config.load(None, str(tmp_path), ORNITH).sampling == {}
+
+
+def test_a_repo_without_a_row_default_and_no_repo_are_unchanged(tmp_path):
+    assert gen_config.load(None, str(tmp_path), "Qwen/Qwen3-8B").sampling == {}
+    assert gen_config.load(None, str(tmp_path)).sampling == {}
+
+
+def test_ignore_env_beats_the_row_default(tmp_path, monkeypatch):
+    monkeypatch.setenv(gen_config.IGNORE_ENV, "1")
+    assert gen_config.load(None, str(tmp_path), ORNITH).sampling == {}
+
+
+def test_full_precedence_request_profile_file_row_builtin(tmp_path):
+    from drinkme.serving import generation_profiles as gp
+
+    base = gen_config.effective_defaults(gen_config.load(None, str(tmp_path), ORNITH).sampling)
+    assert (base["temperature"], base["top_p"], base["top_k"]) == (0.6, 0.95, 20)
+    # a --profile overlay beats the row; fields it leaves unset keep the row's
+    prof = gp.effective_defaults(base, {"temperature": 1.0, "top_k": 40})
+    assert (prof["temperature"], prof["top_p"], prof["top_k"]) == (1.0, 0.95, 40)
+    # a request beats the profile; null falls through to it
+    r = gen_config.resolve_sampling({"temperature": 0.2, "top_p": None}, prof)
+    assert (r["temperature"], r["top_p"], r["top_k"]) == (0.2, 0.95, 40)
+    # a file beats the row outright
+    (tmp_path / "generation_config.json").write_text(json.dumps({"top_k": 5}))
+    f = gen_config.effective_defaults(gen_config.load(None, str(tmp_path), ORNITH).sampling)
+    assert (f["temperature"], f["top_p"], f["top_k"]) == (1.0, 1.0, 5)

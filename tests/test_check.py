@@ -109,3 +109,30 @@ def test_depthwise_conv_weights_are_named_as_conv_not_fused_moe():
     p = assess("x/y", None, cfg, t)
     assert "1 3D bf16 tensors (fused/MoE layout) ride raw" in p.notes
     assert "2 conv weights [C, 1, K] ride raw" in p.notes
+
+
+@pytest.mark.parametrize("raised, unavailable", [("local", True), ("entry", False)])
+def test_an_offline_checker_is_unavailable_not_a_refusal(monkeypatch, raised, unavailable):
+    """huggingface_hub raises LocalEntryNotFoundError, a subclass of
+    EntryNotFoundError, for config.json when it may not ask the Hub
+    (HF_HUB_OFFLINE, or no connection) and the cache does not hold the
+    file at that revision: the checker failed (CheckUnavailable, exit 4),
+    not the repo. A config.json the Hub says is absent is still a refusal."""
+    import huggingface_hub
+    from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
+
+    from drinkme import check, detect
+
+    def download(*_a, **_k):
+        if raised == "local":
+            raise LocalEntryNotFoundError("outgoing traffic has been disabled")
+        raise EntryNotFoundError("config.json: 404")
+
+    monkeypatch.setattr(detect, "force_ipv4", lambda: None)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    if unavailable:
+        with pytest.raises(check.CheckUnavailable, match="config.json"):
+            check._check("org/model")
+    else:
+        v = check._check("org/model")
+        assert not v.ok and "no config.json" in v.reason

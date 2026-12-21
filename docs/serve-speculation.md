@@ -22,13 +22,26 @@ drinkme serve --model Qwen3-8B --spec ngram
 | `ngram` | N-gram; head is not loaded | N-gram |
 | `ngram+mtp` | Lookup first; MTP on lookup misses | N-gram |
 
-The Qwen3.8-27B head has about 0.4B parameters. Its default reduced pack uses
+A tree with Mamba2 mixers (Nemotron 3.5) decodes serially in every mode
+(`mtp.no_rewind`). The Qwen3.5 MoE's `auto` loads its head on gfx1151 only
+(`mtp.FAMILY_TARGETS`) and uses n-gram lookup elsewhere
+([below](#the-qwen35-moe)). The Qwen4 preview carries its MTP head raw and
+does not serve it; n-gram lookup runs on it. On an A100 a speculating
+`qwen3_moe` request decodes eager (its verify widths are not graphed), and
+the Qwen3.5 MoE's head is opt-in there (`--spec mtp`) and was not gated on
+CUDA.
+
+The Qwen3.8-27B head has about 0.4B parameters (the Qwen3.5 MoE's, one MoE
+layer, [below](#the-qwen35-moe)). Its default reduced pack uses
 approximately 0.6 GiB; `DRINKME_MTP_DIET=0` loads the raw approximately 0.75 GiB
 head. It runs a small forward per draft token. N-gram lookup needs no model
 weights, but its index consumes host memory.
 
 `--spec off` (`DRINKME_SPEC=off`) is the only off switch, for both
-proposers. `DRINKME_MTP_DEPTH=k` pins the MTP draft depth and nothing else.
+proposers. `DRINKME_MTP_DEPTH=k` pins the MTP draft depth (at most 7: a
+larger `k` is held to 7, with a warning), and loads the head where `auto`
+would not (past the fit check's skip; the Qwen3.5 MoE off gfx1151). It is
+not an off switch.
 The `DRINKME_MTP_*` variables apply to the MTP head only; the audit, which
 covers both proposers, is `DRINKME_SPEC_AUDIT`.
 
@@ -142,6 +155,80 @@ text, at 6.5–8.0% more tokens per second: the draft chain went from
 44 to 25 ms per cycle and `c` from 0.061 to 0.035. At K = 32768 acceptance
 fell and two of the three prompts got slower. Text in the scripts above id
 95,700 was not measured; at K = 96000 a draft cannot propose those tokens.
+
+<a id="the-qwen35-moe"></a>
+
+## The Qwen3.5 MoE
+
+Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B carry an MTP head whose one decoder
+layer is the family's MoE layer: full attention, a 256-expert router, the
+experts and a shared expert. drinkme builds it from transformers'
+`Qwen3_5MoeDecoderLayer` and serves its experts as [expert
+records](pack-format.md#the-mtp-head-sub-pack) in the pack's `mtp/` sub-pack,
+through the trunk's MoE routes. It shares the trunk's embedding and
+compressed `lm_head`. Resident, the packed head is about 1.2 GB; raw it is
+1.69 GB.
+
+A verify on this trunk costs more per row than on the dense 27B, because
+each row routes to its own experts: on Ornith at a short context, before the
+fused verify pieces ([the speculative verify](serve-kernels.md#the-speculative-verify)),
+a 2-row verify took 37.0 ms and a 5-row one 57.7 against 23.8 for one token;
+with them, 30.1 and 43.5 for 2 and 4 rows (5 rows and more take the
+[grouped experts route](serve-kernels.md#moe-experts) where it is on, gfx1151
+for this family, and the per-pair route elsewhere). At a 4,640-token context
+the 2-row verify went from 62.2 to 30.1 ms, most of it the attention.
+
+So the auto depth for this family is 1 (`mtp.FAMILY_DEPTH`), where the dense
+families keep 4, and `auto` loads the head only on gfx1151
+(`mtp.FAMILY_TARGETS`), where the fused verify pieces run and it was
+measured to win; on another accelerator `auto` keeps n-gram lookup, as before
+the head was served, and `--spec mtp` or `DRINKME_MTP_DEPTH=k` loads it.
+
+Decode tok/s as served (`bench/ngram_gpu_ab.py`: the packed head, 256
+tokens, three reps after a warm-up, median; greedy, and sampled at each
+checkpoint's `generation_config.json`, temperature 1.0, top_p 0.95, top_k
+20, which `drinkme serve` applies):
+
+| Model, prompt | off | `auto` (depth 1) | depth 2 | n-gram | off, sampled | `auto`, sampled | n-gram, sampled |
+|---|---|---|---|---|---|---|---|
+| Ornith, chat | 41.53 | 53.30 (1.28×) | 52.20 (1.26×) | 40.60 (0.98×) | 40.63 | 49.51 (1.22×) | 39.23 (0.97×) |
+| Ornith, code | 41.75 | 53.16 (1.27×) | 54.77 (1.31×) | 41.42 (0.99×) | 40.77 | 52.06 (1.28×) | 40.44 (0.99×) |
+| Ornith, agent transcript | 41.59 | 50.14 (1.21×) | 47.60 (1.15×) | 39.42 (0.95×) | 40.44 | 48.07 (1.19×) | 35.75 (0.88×) |
+| Qwen3.6, chat | 41.56 | 54.27 (1.31×) | 54.04 (1.30×) | 40.96 (0.99×) | 40.54 | 51.78 (1.28×) | 39.90 (0.98×) |
+| Qwen3.6, code | 41.62 | 54.59 (1.31×) | 58.28 (1.40×) | 40.37 (0.97×) | 40.88 | 54.25 (1.33×) | 41.30 (1.01×) |
+| Qwen3.6, agent transcript | 41.48 | 50.80 (1.23×) | 50.83 (1.23×) | 40.53 (0.98×) | 40.55 | 49.77 (1.23×) | 41.03 (1.01×) |
+
+N-gram lookup was this family's `auto` before the head was served. A sweep of
+the depth on the raw head (two reps; sampled ratios against a sampled run
+with speculation off):
+
+| Model | depth 1 | depth 2 | depth 3 | depth 4 | depth 1, sampled | depth 2, sampled | depth 3, sampled |
+|---|---|---|---|---|---|---|---|
+| Ornith, chat / code / agent | 1.27 / 1.29 / 1.21× | 1.25 / 1.28 / 1.14× | 1.22 / 1.27 / 1.05× | 0.97 / 1.15 / 0.88× | 1.22 / 1.28 / 1.17× | 1.15 / 1.25 / 1.03× | 1.07 / 1.19 / 1.01× |
+| Qwen3.6, chat / code / agent | 1.30 / 1.32 / 1.23× | 1.29 / 1.39 / 1.21× | 1.24 / 1.43 / 1.13× | 1.03 / 1.30 / 1.08× | 1.25 / 1.31 / 1.22× | 1.28 / 1.35 / 1.21× | 1.17 / 1.53 / 1.08× |
+
+(Qwen3.6's chat ratios in that sweep are against its second speculation-off
+rep, 41.8 tok/s: the first ran at 31.7.) Depth 1 held at least 1.17× in every
+cell; depth 2 gains a few percent on Qwen3.6, whose head stays accurate
+deeper, and loses up to 0.14× on Ornith's agent transcript. Acceptance by
+draft position (greedy, depth 4): Ornith 0.82, 0.56, 0.28, 0.18 on chat,
+0.86, 0.66, 0.48, 0.32 on code, 0.77, 0.46, 0.22, 0.13 on the agent
+transcript; Qwen3.6 0.82, 0.58, 0.36, 0.25, then 0.90, 0.76, 0.61, 0.52, then
+0.80, 0.65, 0.45, 0.29.
+
+llama.cpp (build 2857e5114, ROCm, the BF16 GGUFs, `--spec-type draft-mtp`)
+runs the same heads: through its server on the same three prompts, greedy,
+its best draft length was also 1, at 33.7, 34.8 and 31.8 tok/s on Ornith
+(25.5–25.7 without speculation) and 35.2, 35.6 and 32.9 on Qwen3.6
+(26.2–26.3), its first drafts accepted 75–91% of the time; at length 2 it
+was slower on every prompt but Qwen3.6's code. drinkme's `auto` above is
+1.53–1.58× that.
+
+A reduced draft vocabulary of 96,000 ids ([above](#reduced-draft-vocabulary))
+added 4 to 10% at depths 1 and 2 on both models (Ornith depth 1: 55.48, 56.59
+and 52.08 tok/s; Qwen3.6 depth 2: 58.42, 62.66 and 54.48). It cannot propose
+a token above id 96,000, the vocabulary's CJK and other scripts, and stays an
+instrument setting, as on the 27B.
 
 ## Adaptive bail and re-arm
 

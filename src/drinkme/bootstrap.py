@@ -1121,7 +1121,7 @@ def _sync_group(group: str, reason: str, needs_reexec: bool, stream,
         return f"{missing}; run {' '.join(sync_command(group))} by hand"
 
     cmd = [uv] + sync_command(group)[1:]
-    print(f"[drinkme] {reason}. Installing: {' '.join(cmd[1:])}\n"
+    print(f"[drinkme] {reason}. Installing: {' '.join(sync_command(group))}\n"
           "[drinkme] (one time; DRINKME_NO_AUTO_DEPS=1 to skip this forever)",
           file=stream, flush=True)
     try:

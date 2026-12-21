@@ -12,7 +12,9 @@ lists the variables.
 
 Every reader follows mtp.depth_from_env's rule: a value it cannot use is the
 default plus one stderr line, never fatal (a typo in an env var must not
-take the server down, and must say so).
+take the server down, and must say so). A draft depth past the engine's
+verify window is held to the window, with one line, as ngram.params_from_env
+holds DRINKME_NGRAM_TOKENS.
 """
 
 from __future__ import annotations
@@ -101,7 +103,11 @@ def depth_from_env(ceiling: int, too_deep: Callable[[int], str] | None = None,
     caller resolves auto to DEFAULT_DEPTH iff the checkpoint carries a
     head). Garbage or a depth below 1 is AUTO with a line; a depth past
     `ceiling` (the engine's deepest draft count inside its verify window)
-    is kept, with the line `too_deep(k)` says — the person asked for it."""
+    is `ceiling`, with the line `too_deep(k)` says. Past the window a
+    verify leaves the multi-column kernels (the torch runtime's MC_MAX is
+    8 rows, so 7 drafts): each packed Linear decodes a transient BF16 copy
+    per verify, a raw narrow Linear loses its row identity with the serial
+    step, and CUDA graphs would capture verify widths no gate covered."""
     warn = warn or _warn_once
     raw = os.environ.get("DRINKME_MTP_DEPTH", "").strip()
     if not raw:
@@ -114,8 +120,11 @@ def depth_from_env(ceiling: int, too_deep: Callable[[int], str] | None = None,
         warn("badenv", f"DRINKME_MTP_DEPTH={raw!r} is not a draft depth of 1 or "
                        "more — using the default (DRINKME_SPEC=off turns speculation off)")
         return None
-    if k > ceiling and too_deep is not None:
-        warn("deepk", too_deep(k))
+    if k > ceiling:
+        line = (too_deep(k) if too_deep is not None
+                else f"DRINKME_MTP_DEPTH={k} is past this engine's deepest draft depth, {ceiling}")
+        warn("deepk", f"{line} Using depth {ceiling}.")
+        return ceiling
     return k
 
 

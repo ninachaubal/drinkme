@@ -127,9 +127,14 @@ def _eos_ids(raw) -> tuple:
     return ()
 
 
-def load(model, snapshot_dir: str) -> GenDefaults:
+def load(model, snapshot_dir: str, repo: str | None = None) -> GenDefaults:
     """`snapshot_dir`/generation_config.json -> request defaults. `model` is
     consulted only when no file is found there (see module docstring).
+
+    `repo`: the checkpoint's hub id. When the snapshot has NO
+    generation_config.json, the menu row's sampling default
+    (suggest.Model.sampling) fills the fields neither the file nor the
+    model fallback set; a checkpoint that ships a file never gets it.
 
     `eos_ids` is read regardless of `DRINKME_IGNORE_GENERATION_CONFIG`: it is
     a structural identity between the stock and compressed arms, not a
@@ -155,6 +160,12 @@ def load(model, snapshot_dir: str) -> GenDefaults:
                            source=f"ignored ({IGNORE_ENV}=1) — OpenAI sampling "
                                   "defaults, eos_ids still read")
     sampling = {f: raw[f] for f in SAMPLING_FIELDS if raw.get(f) is not None}
+    if repo and not os.path.exists(path):
+        from ..suggest import sampling_default
+        row = sampling_default(repo)
+        if row:
+            sampling = {**row, **sampling}
+            source = f"{source}; menu row default for {repo}"
     # THE validator (engine.check_sampling) at load: a checkpoint file
     # asking for a value the samplers cannot take (top_k -1, top_p 0) would
     # otherwise 400 every request naming a field the client never sent.

@@ -92,7 +92,16 @@ buffer is as large as the widest possible block; see
 [verification](#verification).
 
 `residentBytes` in `meta.json` counts the loader's runtime arrays and all
-weights loaded raw.
+weights loaded raw. The loaders hold a raw floating tensor in BF16, as
+transformers' `from_pretrained(dtype=bfloat16)` does, except one the model
+class lists in `_keep_in_fp32_modules_strict`, which `from_pretrained` keeps
+in float32 and so do the loaders (`serving/checkpoint.fp32_strict`):
+nemotron_h's router bias, `e_score_correction_bias`, stored F32, whose
+per-expert differences sit under a large common offset that BF16 rounds
+away, and from Transformers 5.26 its router weight, `gate.weight`, stored
+BF16 and widened exactly. `residentBytes` charges those at 4 bytes a value
+(a nemotron_h pack written under 5.19 charges the router weight at 2). No
+other family drinkme serves lists any.
 
 ### Raw fallback
 
@@ -130,6 +139,7 @@ and `meanBpw` is `meanTensorBitsPerWeight`, in a measurement record's
 | `embedded` | the embedded checkpoint: `files` (file name in `checkpoint/` → SHA-256), `tensorCount`, `tensorBytes`, `bytes`; required — a pack missing it is refused at load ([below](#the-embedded-checkpoint)) |
 | `mtp*` | the MTP head sub-pack's headline numbers, when the checkpoint has a head |
 | `vision` | the vision tower's share of the pack, when it carries one: `tower`, `paths`, `imageTokenId`, `tensorCount`, `packedTensorCount`, `residentBytes` ([below](#the-vision-tower)) |
+| `experts` | an MoE pack's expert records, when it has any: `version`, `minDrinkme`, and per experts module its expert count and records ([below](#expert-records)) |
 
 The loader ignores unknown keys.
 
@@ -223,8 +233,23 @@ added in a different order from the twin's (`radix_ops.LEAN_RAGGED_ALIGN`).
 On an H100, `drinkme bench --pack-dir` on gemma-4-31B-it sip went from 12.10
 to 17.24 compressed tok/s with the ragged rows on the lean decoder (10.97
 with the scheduled decoder on every row; eager decode, stock 22.8–24.2).
-ROCm builds keep the scheduled decoder on every ragged row: the lean decoders
-are not yet measured on aligned ragged rows on AMD, and
+ROCm builds keep the scheduled decoder on ragged rows, with one exception:
+the lean sip decoder serves the [expert records'](#expert-records) down rows,
+whose widths (768, 512 and 704: one partial block each, multiples of 8) are
+the ragged widths it has been gated at on AMD
+(`radix_ops.LEAN_RAGGED_ROCM`). `bench/radix_twin_bitpin.py --only experts
+--grid all --strict` under `DRINKME_RADIX_DECODER=lean` found the compressed
+kernels bitwise the twin at each of them on gfx1151, at every launch-table
+row, spike and twin row and every warp count (496 cases), and
+`bench/moe_expert_microbench.py` timed the lean decoder at 0.88–0.94× the
+scheduled one on 768-wide down rows. Nemotron-3.5-Lightning-30B-A3B's
+hidden size, 2688, makes 99% of its packable bytes ragged, so its three
+widths are in the set too: 1856 (its experts' down rows), 2688 (the experts'
+up rows, `in_proj`, `q_proj`, the shared expert's up, the `lm_head`) and 3712
+(the shared expert's down), gated the same way (2684 cases, and as served)
+and timed by `bench/nemotron_experts.py` at 0.62–0.86× the scheduled
+decoder, where the scheduled decoder left the codec slower than its own
+twin. Other aligned ragged rows on AMD are not yet measured, and
 `DRINKME_RADIX_DECODER=lean` reaches them for A/B runs.
 
 On gfx1151 the lean sip decoder compiles to 25 AMDGCN instructions per weight
@@ -399,6 +424,10 @@ Each file gets one verdict:
 A pass is MATCH for every file. `drinkme verify --upstream` exits 0 only
 then, 3 for any MISMATCH or NOT COVERED, and 4 when the Hub cannot be asked.
 
+An [expert record](#expert-records) is decoded once per shard that holds
+any of it, and each of the shard's tensors that holds its rows (the fused
+3D tensor, or a per-expert piece) is rebuilt from those rows.
+
 A tied output embedding is the one tensor a pack leaves out that a
 checkpoint may still ship: Qwen3-0.6B and Qwen3-1.7B carry a 311 MB copy of
 `lm_head.weight` ([the embedded checkpoint](#the-embedded-checkpoint)).
@@ -457,7 +486,10 @@ its own ([published packs](serve.md#published-packs)).
 For `kind: "hub"`, revision is the resolved snapshot commit. For `kind: "local"`,
 revision is null. In both cases, the digest covers safetensors headers (names,
 dtypes, shapes, byte ranges), config, tokenizer files and the image processor
-configs (`preprocessor_config.json`, `processor_config.json`) — it is not a checksum of the weight bytes. A local
+configs (`preprocessor_config.json`, `processor_config.json`) — it is not a checksum of the weight bytes.
+The tokenizer files include those in `tokenizer-compat/`, folded in after
+every top-level file, so a checkpoint without that folder has the digest it
+had before the folder joined (identity version 1 either way). A local
 weight file edited in place without header changes is not covered by this
 identity check; a hub checkpoint's identity rests on its resolved commit.
 In benchmark records produced with `--pack-dir`, and in every MLX record,
@@ -484,6 +516,24 @@ and hashing procedure. It has its own `meta.json` (`profile`, `profileWidths`,
 `radixTensorCount`, `rawFallbackTensorCount`, the measured `residentBytes`).
 The trunk's `meta.json` echoes the head's headline numbers. See
 [speculative decoding](serve-speculation.md).
+
+The Qwen3.5 MoE's head (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B) is one
+full-attention decoder layer with the family's own sparse block: a
+256-expert router, the experts and a shared expert at the routed width.
+Its experts are 1.61 of the head's 1.69 GB, so the sub-pack carries them as
+[expert records](#expert-records) too, named by the head's paths
+(`layers.0.mlp.experts.gate_up_proj`, `[257·1024, 2048]`, and
+`layers.0.mlp.experts.down_proj`, `[257·2048, 512]`, the shared expert as
+each record's last slot), and its own `meta.json` carries the `experts`
+block for them. The two checkpoints store the head's experts differently:
+Qwen3.6 as the fused 3D tensors `mtp.layers.0.mlp.experts.gate_up_proj` and
+`down_proj`, Ornith one 2D tensor per expert and part
+(`mtp.layers.0.mlp.experts.{e}.gate_proj.weight`, ...), though Ornith's trunk
+stores them fused. The packer, the loader and [upstream
+verification](#upstream-verification) map either form onto the records' rows
+(`codec/experts.HEAD_EXPERT_PARTS`). The head's `fc`, `q_proj` and `o_proj`
+are Linears in the sub-pack; its norms, router, shared-expert gate and the
+sub-bar `k_proj` / `v_proj` ride raw in the embedded checkpoint.
 
 ## The vision tower
 
@@ -531,6 +581,150 @@ processor config changes the digest, and an embedded copy that does not
 match is refused (`embedded checkpoint mismatch`). A checkpoint that ships
 none (gemma-4-31B-it) is preprocessed with its processor's class defaults.
 
+## Expert records
+
+transformers holds each MoE layer's experts as one module with two fused 3D
+parameters in Linear (out, in) orientation: `gate_up_proj` `[E, 2I, H]`, each
+expert's gate rows then its up rows, and `down_proj` `[E, H, I]`. A
+non-gated family's experts (`has_gate=False`: nemotron_h, Nemotron 3.5's
+relu² experts) hold `up_proj` `[E, I, H]` and `down_proj` `[E, H, I]`, where
+H is the experts' input width (Bolt-74B-A9B's `moe_latent_size`, 1024). A pack
+stores each such parameter as one ordinary tensor of the kinds
+[above](#per-tensor), an **expert record**: the parameter's row-major bits
+as `[E·R, C]`, named by the parameter's path
+(`model.layers.3.mlp.experts.gate_up_proj`). Coded blocks never span rows,
+so expert *e* is rows `[e·R, (e+1)·R)`, a contiguous run of directory
+entries and payload words that decodes alone. A record is coded at the
+pack's profile, verified by decoding it back like every other tensor, and
+counted in `tensorCount`, bits per weight, `packedBytes` and
+`residentBytes`. On Qwen3-30B-A3B-Instruct-2507's layer 24 at sip, one
+record per parameter came to 0.703431 of BF16, the same to six places as one
+tensor per expert (`bench/moe_expert_codec.py`).
+
+A family's experts are packed only when drinkme has a layout table for it
+(`codec/experts.EXPERT_FAMILIES`; today `qwen3_moe`, Qwen3-30B-A3B,
+`qwen3_5_moe`, Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B, its MTP head's
+experts by `HEAD_EXPERT_PARTS` in the [`mtp/` sub-pack](#the-mtp-head-sub-pack),
+and `nemotron_h`, Nemotron 3.5, whose MTP head is carried raw). An experts module is
+found by transformers' `@use_experts_implementation` flags, not by class
+name, and is packed only when its layout is its family's (gated, or
+non-gated for `nemotron_h`: `codec/experts.fused_params`) and both of its
+parameters are BF16 3D tensors with a column count divisible by 4. Otherwise both ride raw in the
+[embedded checkpoint](#the-embedded-checkpoint). There is no min-dim rule:
+an expert's down rows are 512 to 768 weights long.
+
+A checkpoint stores a record's bytes either as the fused 3D tensor under
+the parameter's own name (Qwen3.6, gemma-4) or as one 2D tensor per expert
+and part. Qwen3-30B-A3B's `mlp.experts.{e}.gate_proj.weight` `[I, H]` is
+rows `[e·2I, e·2I+I)` of `gate_up_proj`, its `up_proj` rows
+`[e·2I+I, (e+1)·2I)`, and its `down_proj` `[H, I]` rows `[e·H, (e+1)·H)` of
+`down_proj`, the order transformers' converter fuses them in. Nemotron 3.5's
+`backbone.layers.L.mixer.experts.{e}.up_proj.weight` `[I, H]` is rows
+`[e·I, (e+1)·I)` of `up_proj` and its `down_proj` rows `[e·H, (e+1)·H)` of
+`down_proj`, under `model.` in the served tree as transformers renames
+`backbone.`; Lightning-30B-A3B's 23 MoE layers and Bolt-74B-A9B's 40 are
+each two records, and Bolt's records differ in E and I from layer to layer,
+as its `block_configs` do. The packer
+gathers a record from wherever its pieces are (14 of Qwen3-30B-A3B's 48
+layers spread their experts over two shards) and refuses a checkpoint that
+leaves any row uncovered before it reads a byte. The loaders' checkpoint
+walker fuses per-expert pieces into the parameter in place, one piece at a
+time, for the stock arm too, and [upstream
+verification](#upstream-verification) slices each piece back out of its
+decoded record. Neither form is carried in the embedded checkpoint once its
+record is packed.
+
+**The shared expert.** The Qwen3.5 MoE's sparse block also runs one dense
+SwiGLU expert on every token, `mlp.shared_expert`, and adds it to the routed
+experts' sum weighted by `sigmoid(mlp.shared_expert_gate(x))`
+(`codec/experts.SHARED_EXPERTS`). Where its intermediate size is the routed
+experts' (512 and 512 on both 35B-A3B models), each record carries it as one
+more expert at its end: `gate_up_proj` rows `[E·2I, E·2I+I)` are
+`shared_expert.gate_proj.weight`, `[E·2I+I, (E+1)·2I)` its `up_proj`, and
+`down_proj` rows `[E·H, (E+1)·H)` its `down_proj`. The record is then
+`[(E+1)·R, C]` and the block names the shared module (`shared`). Its three
+Linears are below the [min-dim rule](#per-tensor) as Linears (512 x 2048,
+2048 x 512), so a 1.2.0 pack carried them raw; here they are coded with the
+experts' palette, and the served decode step reads them as one more slot of
+the same two launches ([serving](#serving-expert-records)). The packer, the
+loader's walker and upstream verification map the three Linears to those
+rows as they map per-expert pieces. A shared expert of another width stays
+three Linears, raw, as before. The `[1, H]` gate always rides raw.
+
+`meta.json`'s `experts` block names the records:
+
+```json
+"experts": {
+  "version": 1,
+  "minDrinkme": "1.3.0",
+  "modules": {
+    "model.layers.0.mlp.experts": {
+      "experts": 128,
+      "records": {
+        "down_proj": {"tensor": "model.layers.0.mlp.experts.down_proj", "rows": 2048, "cols": 768},
+        "gate_up_proj": {"tensor": "model.layers.0.mlp.experts.gate_up_proj", "rows": 1536, "cols": 2048}
+      }
+    }
+  }
+}
+```
+
+| Field | Contents |
+|---|---|
+| `version` | the block's own version, 1. A block of another version is refused by name at every door, as a pack format is |
+| `minDrinkme` | the first drinkme that serves expert records, for a person reading the file |
+| `modules` | per experts module path: `experts` (E), `shared` (the block's shared expert's module path, when each record carries it as its last expert; absent otherwise), and per fused parameter its record's `tensor` name and `rows` (R) and `cols` (C) per expert. The parameters are one layout's: `gate_up_proj` and `down_proj`, or a non-gated family's `up_proj` and `down_proj`; a module that names records of both is refused |
+
+The loader checks every record against the experts module the model's
+config builds (the same shape `[E, R, C]`, and the same shared expert)
+before reading a tensor. The
+manifest binds the records through the tensor map; like `vision`, the block
+summarises them and is not in the manifest, and a block that disagrees with
+the tensors or the config is refused, never followed. The pack format stays
+1, but drinkme 1.2.0 and earlier do not read expert records: they fail at
+the first one, as a pack tensor that is not a Linear. The non-gated layout
+is read at block version 1 too: no released drinkme reads the block, and
+its record names say the layout.
+
+### Serving expert records
+
+The loader installs a `CompressedExperts` (`codec/swap_experts.py`) in
+place of transformers' experts module. It keeps the module's forward
+contract, `experts(hidden [T, H], top_k_index [T, k], top_k_weights [T, k])`,
+and its `@use_experts_implementation` flags, so the router and anything the
+block combines with the experts stay transformers' code. Both records stay
+resident at their runtime size, the size `residentBytes` counts, and each
+launches at its per-expert shape's row of the [launch schedule](#the-launch-schedule)
+(`[R, C]`, not the record's `[E·R, C]`, which would class as `head`).
+
+A forward takes one of three routes:
+
+| Route | When | What runs |
+|---|---|---|
+| decode | fewer than `PREFILL_MIN_TOKENS` tokens (128) on the GPU: a decode step, a speculative verify, a short prompt | per (token, expert) pair, the M=1 GEMV over that expert's rows only (`radix_ops.gemv_groups`, two launches a layer), the rows taken from `top_k_index` on the device with no host sync; then the experts class's own gate and transformers' `grouped_mm` combine, in their dtypes. With a shared expert in the records, it is slot k+1 of every token: its id is the record's last slot and its weight `sigmoid(gate(x))`, in the same two launches and the same combine. A speculative verify's 2 to 8 rows can instead read each distinct expert once ([the verify's experts](serve-kernels.md#the-speculative-verify)) |
+| prefill | 128 tokens or more on the GPU | both records decoded whole to a transient BF16 `[E, R, C]` (1.21 GB a layer on Qwen3-30B-A3B, 1.61 GB with the 35B-A3B's shared slot), transformers' own experts forward over it (with a shared expert, transformers' own block forward, its shared MLP over the last slot), the transient dropped |
+| cpu | on the CPU | both records decoded once, transformers' own forward (block): bitwise the stock module |
+
+A non-gated module (nemotron_h's `up_proj` / `down_proj` records) takes the
+same three routes: on the decode route its up record's groups are `I` rows
+and the experts' activation (relu² on Nemotron 3.5) sits where a gated
+module's gated product does, transformers' own `has_gate=False` branch.
+
+The decode route rounds each GEMV once to BF16, where `F.linear` rounds, so it
+differs from transformers' forward only in the GEMVs' order of summation,
+and, with a shared expert, in its combine: transformers rounds the routed
+sum to BF16 and then adds the shared product; slot k+1 sums the k+1
+products once. The
+switch between the two GPU routes is measured, by
+`bench/moe_experts_threshold.py` on one real layer: on gfx1151 the decode
+route costs 0.32 ms at one token and about 0.22 ms for each further token,
+the prefill route about 11 ms at one token and 26–29 ms once every expert is
+touched, and they cross at 128 tokens with routes skewed like a real layer's
+(136 with uniform routes). `DRINKME_EXPERTS_PREFILL_MIN` overrides the switch
+for a run; 0 keeps the decode route at every length. The fit check charges
+the prefill transient on top of `residentBytes`
+(`fit.served_resident_bytes`).
+
 ## The embedded checkpoint
 
 `drinkme pack` writes a self-contained pack: `<pack>/checkpoint/` is a small
@@ -541,15 +735,17 @@ cache.
 | File | Contents |
 |---|---|
 | `config.json`, `generation_config.json`, tokenizer files, `chat_template.jinja`, image processor configs | copied verbatim: every top-level `*.json`, `*.jinja`, `*.txt` and `*.model` file of the snapshot (the files `snapshot_dir` fetches), except the shard index |
+| `tokenizer-compat/` | the same patterns one level down in this one folder, by name (`EMBED_SUBFOLDERS` in [`codec/identity.py`](../src/drinkme/codec/identity.py)), recorded in `embedded.files` as `tokenizer-compat/<name>`: Qwen4-35B-A3B keeps the Hugging Face tokenizer and chat template drinkme serves it with there ([Qwen4 chat prompts](models.md#qwen4-chat-prompts)). No other subfolder is embedded, and `embedded.files` names no other path with a `/` |
 | `LICENSE*`, `NOTICE*`, `*.md` | the license and model card, when the checkpoint ships them |
-| `remainder.safetensors` | every tensor the loaders read raw, each copied as the byte range its shard header names, with its dtype and shape. Nothing is decoded or cast; the loaders apply the same BF16 rule to these bytes as to the checkpoint's |
+| `remainder.safetensors` | every tensor the loaders read raw, each copied as the byte range its shard header names, with its dtype and shape. Nothing is decoded or cast; the loaders apply the same BF16 rule (and its float32 exception, [above](#compression-profiles)) to these bytes as to the checkpoint's |
 | `source-identity.json` | each source shard's name, size and safetensors header, and the shard index: the inputs of `source.digest` that the directory does not otherwise hold |
 
 The tensors in `remainder.safetensors` are the trunk's (every tensor with a
 place in the served tree that the pack does not carry, a vision tower's
 included, and the biases of packed Linears) and the MTP head's (every
-`mtp.*` tensor the `mtp/` sub-pack does not carry: its norms, or the whole
-raw head for a pack without a sub-pack). Two kinds are left out because no
+`mtp.*` tensor the `mtp/` sub-pack does not carry: its norms, an MoE head's
+router and sub-bar projections, or the whole raw head for a pack without a
+sub-pack; an MoE head's expert records' sources are the sub-pack's). Two kinds are left out because no
 loader reads them: a vision tower drinkme does not serve for that
 architecture, and a tied output embedding, which the loaders re-tie to the
 input embedding (Qwen3-0.6B ships a redundant 311 MB copy).
@@ -590,7 +786,8 @@ still reference only affects `bench`, never `serve` or `verify`.
 
 `embedded` is a required field, and the manifest binds it, so it
 cannot be stripped or added silently. `vision` is optional: a pack without
-it serves text.
+it serves text. `experts` is optional: a pack without it has no expert
+records.
 
 A pack contains the model's original tensors and tokenizer, so sharing one
 is redistributing the model, and the model's license governs it.

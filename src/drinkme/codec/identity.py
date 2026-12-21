@@ -60,12 +60,24 @@ IDENTITY_VERSION = 1
 # and the EOS set, read from the same snapshot at load (gen_config.load) but
 # not part of what makes two checkpoints the same model — an operator tuning
 # it under a local checkpoint has not changed the weights the pack binds.
-IDENTITY_FILES = (
-    "config.json", "model.safetensors.index.json",
+_TOKENIZER_FILES = (
     "tokenizer_config.json", "tokenizer.json", "tokenizer.model", "vocab.json",
     "merges.txt", "special_tokens_map.json", "added_tokens.json",
     "chat_template.jinja", "chat_template.json", "spiece.model", "vocab.txt",
+)
+# The one subfolder whose files a pack embeds and this digest covers, by
+# name rather than "any subfolder": Qwen4-35B-A3B's root tokenizer is
+# tiktoken.model read by remote code, and the HF tokenizer and only chat
+# template drinkme serves it with live in tokenizer-compat/
+# (serving/qwen4_chat.py). Its tokenizer files join the digest after every
+# top-level name, so a checkpoint without the folder digests exactly as it
+# did before the folder joined: the version stays 1.
+EMBED_SUBFOLDERS = ("tokenizer-compat",)
+IDENTITY_FILES = (
+    "config.json", "model.safetensors.index.json",
+    *_TOKENIZER_FILES,
     "preprocessor_config.json", "processor_config.json",
+    *(f"{d}/{n}" for d in EMBED_SUBFOLDERS for n in _TOKENIZER_FILES),
 )
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")

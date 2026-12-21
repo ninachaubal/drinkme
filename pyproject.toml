@@ -1,23 +1,34 @@
 # drinkme — the bottle labeled DRINK ME: smaller, every segment still there, lossless.
 [project]
 name = "drinkme"
-version = "1.2.0"
-description = "Lossless weight compression that makes local inference faster"
+version = "1.3.0"
+description = "Local LLM server that runs BF16 models from losslessly compressed weights"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = [
+    "LICENSE",
+    # the vendored Qwen4 encoding module's Apache-2.0 licence and notice
+    "src/drinkme/serving/vendor/qwen4/LICENSE",
+    "src/drinkme/serving/vendor/qwen4/NOTICE",
+]
 authors = [{ name = "Nina Chaubal" }]
 dependencies = [
     "numpy>=1.26",
-    # 5.19: qwen4_exp (the Qwen4 preview architecture) first shipped in 5.16.0;
-    # 5.19 carries its final layer-type label. huggingface-hub's floor is
-    # transformers 5.19.0's own requirement; the <2 cap keeps the hub API
-    # drinkme calls on 1.x (2.x replaces httpx with httpx2: a migration of
-    # its own). tokenizers (never imported here) takes its floor from
+    # 5.26: qwen4_moe (Qwen4-35B-A3B) first shipped in 5.26.0, beside
+    # qwen4_exp. The cap is the next minor: each one has renamed or moved
+    # what drinkme binds (5.26: the module forwards' cache keyword, the
+    # linear-attention token count). huggingface-hub's floor and cap are
+    # transformers 5.26.0's own requirement; hub 2.x is built on httpx2,
+    # and the hub API drinkme calls is unchanged. transformers 5.26 also
+    # requires `kernels` (no extra), whose Func modules wrap the delta-rule,
+    # conv and SSM functions drinkme rebinds (serving/deltanet.py,
+    # deltanet_conv.py, mamba_prefill.py; tests/test_hub_kernels.py), and
+    # whose Hub kernels drinkme's from_pretrained turns off
+    # (arms.load_cpu). tokenizers (never imported here) takes its floor from
     # transformers' metadata.
-    "transformers>=5.19.0,<5.20",
-    "huggingface-hub>=1.31,<2",
+    "transformers>=5.26.0,<5.27",
+    "huggingface-hub>=2.4,<3",
     # DeltaNet fast path for hybrid models (Qwen3.5/3.8 lineage): pure-python
     # wheel (py3-none-any, MIT), kernels are Triton JIT — works on CUDA and
     # ROCm alike, safe in base deps (fla-core requires only einops; torch
@@ -37,6 +48,31 @@ dependencies = [
     # coupling. torchvision is deliberately absent because its wheels must
     # match the torch build.
     "pillow>=11",
+    # toks 0.3.3 (Apache-2.0; C and assembly behind an HF-style Tokenizer):
+    # the text-to-ids engine under every family (serving/tokenizer_engine.py)
+    # wherever its load-time probes give exactly the ids of the family's HF
+    # tokenizer. A cold encode of a ~100k-token prompt on one thread
+    # measured 20-23x HF tokenizers' speed (gemma-4-31B-it), 30-38x
+    # (Qwen3.8-27B) and 52-73x (NVIDIA-Nemotron-3.5-Lightning-30B-A3B)
+    # over two runs (bench/tokenizer_engine_speed.py). Elsewhere, and
+    # where no wheel below matches, nothing is installed and drinkme
+    # encodes with HF tokenizers, the same ids. Direct-URL wheels from the
+    # project's GitHub release, each pinned by the sha256 its SHA256SUMS
+    # lists, for CPython 3.11-3.14 on linux x86_64, linux aarch64 and macOS
+    # arm64: the PyPI project named `toks` is a different package, so the
+    # name alone would install the wrong thing.
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl#sha256=838c86b326f161cef47cf4d586300ac88dcdb91ffe244c121a46abec858e66f4 ; python_version == '3.11' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64.whl#sha256=19126f10934f8bfa7fb1b974673c049162bda692c9b93e5550ca13dad13f419f ; python_version == '3.11' and sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp311-cp311-macosx_11_0_arm64.whl#sha256=0408fa64db8cdf21b4f1514a3ab3b72e76f07a26e8f75082bcde1047ca1cc3f1 ; python_version == '3.11' and sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl#sha256=f3a7b054545a278a5dd54b6451a79749c7c70538b752bd392ab37b7cac66d6c9 ; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl#sha256=b31691db3d9a8a0d88656cd83b2f3d79e51f77d5e56e7a3dc5463af07a22813c ; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp312-cp312-macosx_11_0_arm64.whl#sha256=8ebfb5e236db609a73709efc635800efe390ba462e3d6bb0952c84fb7afc9265 ; python_version == '3.12' and sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl#sha256=3b38a647e54b8082eb531e8869809b3a5fc9680130d689d461a727bb1354f3ac ; python_version == '3.13' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl#sha256=50445559fd6de2f7f6f0fb4980fc33ce6b93ac6f8c6963a27f5abb33aa29cbe3 ; python_version == '3.13' and sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp313-cp313-macosx_11_0_arm64.whl#sha256=d96d12a461d0be52442f9045405b60b3a6d2a13a9df7814cda1001ca4ec2c9da ; python_version == '3.13' and sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl#sha256=16961d08080bf8d5473891ba72ca8f3319adbf97b277cc7609fb1890d584a829 ; python_version == '3.14' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp314-cp314-manylinux_2_17_aarch64.manylinux2014_aarch64.whl#sha256=03f3e4b6200ff1be4a546a262ebc7f12ac2a62bac0c0d8f8eb3756f3ce3af14e ; python_version == '3.14' and sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "toks @ https://github.com/actual-computer/toks/releases/download/v0.3.3/toks-0.3.3-cp314-cp314-macosx_11_0_arm64.whl#sha256=567fea642fddcd68fcd589c35724aaf4a76aa9994c703499a887995f7d03cd88 ; python_version == '3.14' and sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 # torch is NOT a base dep: it lives in the conflicting `cuda`/`rocm` groups
 # below so uv can fork the resolution per accelerator (a base torch dep
@@ -52,8 +88,10 @@ dev = ["pytest>=8", "jsonschema>=4"]  # jsonschema: the reference validator test
 # torch coupling). Optional: without it `drinkme serve` refuses video by
 # name and says to install this extra. The floor is the oldest PyAV with
 # wheels for every Python drinkme supports (16.x: 3.10+); the video tests
-# pass on 16.0.1 and 19.0.1 (2026-10-04).
-video = ["av>=16"]
+# pass on 16.0.1 and 19.0.1 (2026-10-04). 19.0.1 is excluded: PyPI yanked
+# it ("Memory corruption (double free) when decoding audio with custom
+# channel layouts. Use 19.0.2 or later").
+video = ["av>=16,!=19.0.1"]
 
 [project.scripts]
 drinkme = "drinkme.cli:entry"
@@ -168,6 +206,13 @@ triton-rocm = { index = "pytorch-rocm71", group = "rocm-official" }
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
+# toks is a dependency by URL (the PyPI name is another project). hatchling
+# refuses to build a project whose dependencies hold a direct reference
+# unless it is told they are meant: without this `uv sync`, `pip install .`
+# and `uv build` all fail in `validate_fields`.
+[tool.hatch.metadata]
+allow-direct-references = true
+
 # The sdist is the package, not the repo: without this hatchling ships every
 # tracked file (site/, bench/, docs/ — otherwise it measured 28 MB) around a
 # 316 KB wheel.
@@ -182,3 +227,8 @@ packages = ["src/drinkme"]
 # publish/validate.py looks at first; a checkout finds the repo copy.
 [tool.hatch.build.targets.wheel.force-include]
 "lexicons/wtf.petrichor.drinkme.measurement.json" = "drinkme/publish/lexicons/wtf.petrichor.drinkme.measurement.json"
+
+# Bare `pytest` runs the project suite. site/aggregator/tests belongs to the
+# aggregator and has its own requirements (site/aggregator/requirements-test.txt).
+[tool.pytest.ini_options]
+testpaths = ["tests"]

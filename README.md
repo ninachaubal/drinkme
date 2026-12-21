@@ -1,204 +1,237 @@
 # drinkme
 
-drinkme is a local LLM server that keeps model weights losslessly compressed
-in memory and decodes them during inference. Packed BF16 weights retain every
-bit of the original checkpoint. The server supports OpenAI Chat Completions,
-Responses, and Anthropic Messages APIs, with [image input](docs/serve.md#image-input)
-on models that have a vision tower, and [video input](docs/serve.md#video-input) on
-the Qwen3.5 ones. Use it to run a BF16 model that would
-not otherwise fit in memory, without quantizing it.
+drinkme is a local LLM server that runs BF16 models from losslessly
+compressed weights. It stores each weight's exponent in fewer bits, about
+11.3 bits per weight instead of 16, and its GPU kernels rebuild the exact
+BF16 values inside the matrix multiply. Nothing is quantized: every packed
+weight restores to the checkpoint's bits. Smaller weights help in two ways:
 
-Measured on Qwen3-8B and Qwen3.8-27B, BF16 weights take about 27% less memory
-at `sip` (the default compression profile) and about 30% at `gulp`. The KV
-cache and runtime buffers are not compressed. Speed depends on the model and hardware; see the
-[results site](https://drinkme.petrichor.wtf) and [method](docs/method.md).
+- **Bigger models fit.** Weights take about 27% less memory (the KV cache and
+  runtime buffers are not compressed). Qwen3.8-27B (54.7 GB in BF16) runs on
+  a 48 GB L40S, Qwen3-8B on a 16 GB RX 7600 XT, and the MoE Qwen3-30B-A3B
+  (61.1 GB) on the L40S, where none of them fits uncompressed.
+- **Decode can be faster.** Generating a token reads every weight once, so
+  where memory bandwidth sets the decode rate, reading fewer bytes raises the
+  ceiling, by up to about 1.4×. Measured against an uncompressed BF16
+  baseline on the same machine (drinkme's own BF16 path; MLX-LM's on a Mac):
+  1.06–1.19× on Strix Halo for dense models of 8B and up, 1.21–1.28× for MoE
+  models there, 1.21–1.42× on Apple M4 and M6, and 1.08–1.27× on an L4 and
+  an L40S.
 
-**drinkme is experimental.** We test it heavily, and every packed weight is
-checked bit for bit against the original checkpoint, but it is early software. It
-hasn't had the years of use and hardening behind mature servers such as
-llama.cpp and vLLM, so expect rough edges, and please report what breaks.
+It is not faster everywhere. On A100 and H100 cards, whose HBM bandwidth is
+high, rebuilding the weights costs more than the bytes it saves: decode runs
+at 0.52–0.80× BF16, and the reason to use drinkme there is fit. The RX 7600 XT
+ran models up to 4B at 0.85–0.98×. Prefill is usually slower than BF16.
+Numbers: the [results site](https://drinkme.petrichor.wtf) and the
+[changelog](CHANGELOG.md).
 
-**drinkme is developed with AI coding agents.** People direct the work, test it
-on real hardware, and review every change before it merges.
+The server speaks OpenAI Chat Completions, Responses and Anthropic Messages,
+with tool calls, [image input](docs/serve.md#image-input) on six vision
+models, [video input](docs/serve.md#video-input) on Qwen3.8-27B and
+MiMo-V2.6-Distill-Qwen-9B, speculative decoding and a prefix cache.
 
-What changed in each version is in the [changelog](CHANGELOG.md).
+## Quick start
 
-## Run the server
-
-drinkme runs on Linux with an NVIDIA or ROCm-supported AMD GPU, with AMD
-testing on Strix Halo and RX 7600 XT. The first run detects your hardware,
-installs the matching PyTorch packages into the project environment, and tests
-them before serving. `uv run --no-sync drinkme bootstrap --dry-run` shows the
-installation plan. See [hardware setup](docs/hardware.md) and, for AMD targets,
-[ROCm](docs/rocm.md#install-lanes) for device coverage,
-or set `DRINKME_NO_AUTO_DEPS=1` to manage accelerator dependencies yourself.
-
-With no supported GPU, the first run installs the standard PyPI PyTorch wheel
-without asking, and drinkme can only serve on the CPU, which is slow. On Linux
-that wheel is a CUDA build, so `serve` refuses to start until you set
-`DRINKME_DEVICE=cpu` to confirm. Other operating systems, including Windows, are
-untested.
-
-On Apple silicon, drinkme serves through MLX and Metal (install lane `metal`),
-tested on an M4 with 24 GB and an M6 with 32 GB. The mlx runtime serves dense
-Qwen3 text models: Qwen3-1.7B, 4B and 8B have been served and benched end to
-end from packs verified bit for bit, and on the M6 Qwen3-8B decodes at 1.37×
-MLX-LM's BF16 speed (13.82 against 10.10 tok/s). It has no prefix cache, no
-speculative decoding and no image input. See [Apple silicon](docs/metal.md).
-
-Start with Git, Python 3.10+, uv, and a C++ compiler (`c++`, `g++`, or
-`clang++` on PATH — packing needs one; serving an existing pack does not):
-
-- Debian/Ubuntu: `sudo apt install g++`
-- Fedora: `sudo dnf install gcc-c++`
-- Arch: `sudo pacman -S gcc`
-- macOS: `xcode-select --install`
-
-For a **new checkout and environment**:
+drinkme runs on Linux with an NVIDIA or AMD GPU, and on Apple silicon Macs.
+Start with Git, Python 3.12+, uv, and a C++ compiler for packing (`c++`,
+`g++` or `clang++` on PATH; serving an existing pack needs none). uv's
+installer is at [docs.astral.sh/uv](https://docs.astral.sh/uv/getting-started/installation/).
+For the compiler: `sudo apt install g++` (Debian/Ubuntu), `sudo dnf install
+gcc-c++` (Fedora), `sudo pacman -S gcc` (Arch), `xcode-select --install`
+(macOS).
 
 ```sh
 git clone https://tangled.org/ninachaubal.com/drinkme
 cd drinkme
-uv sync
-uv run --no-sync drinkme serve
+uv sync                          # the base packages; no PyTorch yet
+uv run --no-sync drinkme serve   # detects the GPU, installs PyTorch (or MLX) for it, picks a model
 ```
 
-The GitHub mirror, `https://github.com/ninachaubal/drinkme`, clones the same tree.
+The GitHub mirror, `https://github.com/ninachaubal/drinkme`, clones the same
+tree.
 
-For an existing installation, use `uv run --no-sync drinkme …`. Do not repeat
-`uv sync`: it removes the accelerator packages from a working environment.
+`uv sync` installs only the base packages. The first `serve` detects your GPU,
+installs the PyTorch build for it (MLX on a Mac) into the same `.venv`, and
+checks that it runs before serving. A later plain `uv sync` would remove that build
+again, so from then on start drinkme with `uv run --no-sync drinkme …`, or
+activate the environment (`source .venv/bin/activate`) and run `drinkme …`.
+The first install reaches PyPI, github.com (the toks tokenizer wheels), and on
+AMD either rocm.nightlies.amd.com (Strix Halo) or download.pytorch.org (other
+AMD targets); models and packs come from the Hugging Face Hub.
 
-With no model specified, `serve` suggests the largest model estimated to fit
-and asks for confirmation. `--yes` or non-interactive stdin accepts the choice
-automatically. It fetches the model's pack as needed, caches packs under
-`~/.cache/drinkme/packs`, and listens at `http://127.0.0.1:3215`. When a
-published pack of the model exists, `serve` downloads it (about 73% of the
-checkpoint's bytes for Qwen3-8B) and checks it against the SHA-256 the
-Hugging Face Hub publishes for each of the checkpoint's files
-([published packs](docs/serve.md#published-packs)). Otherwise it downloads
-the original checkpoint and packs it, which needs disk space for both.
-
-A pack is self-contained: besides the compressed weights it carries the
-tensors the codec leaves uncompressed (embeddings, norms, biases), the model
-configuration and the tokenizer, and it serves with no checkpoint and no
-network. Only `drinkme pack` and the comparison arms of `drinkme bench` need
-the original checkpoint, so once a model is packed, you can delete it from
-the Hugging Face cache. To use a pack on another machine, copy its
-directory. See [the embedded checkpoint](docs/pack-format.md#the-embedded-checkpoint)
-and [source identity](docs/pack-format.md#source-identity).
-
-A pack contains the model's original tensors and tokenizer, so sharing one
-is redistributing the model, and the model's license governs it.
-
-To choose a model explicitly:
-
-```sh
-uv run --no-sync drinkme serve --model Qwen3-8B
-uv run --no-sync drinkme serve --model Qwen3.8-27B --ctx 16384
-```
-
-`--model` also accepts a Hugging Face repo ID. Check eligibility before
-downloading weights with `uv run --no-sync drinkme check --model org/repo`.
-See [model support](docs/models.md) for tested models and what `drinkme check` checks.
-Gated models require accepting the model's license on Hugging Face and a token
-(set `HF_TOKEN` or run `hf auth login`).
-
-On AMD GPUs, long prompts may need `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1`
-set before serving; see [ROCm](docs/rocm.md).
-
-### Connect a client
+With no `--model`, `serve` proposes the largest model that fits this machine
+and asks before it downloads anything (`--yes`, or a stdin that is not a
+terminal, accepts the proposal). It then fetches that model's **pack**,
+the compressed model directory drinkme serves from, and listens at
+`http://127.0.0.1:3215`:
 
 | Client API | Base URL | Endpoints |
 |---|---|---|
 | OpenAI-compatible | `http://127.0.0.1:3215/v1` | `/v1/chat/completions`, `/v1/responses`, `/v1/models` |
 | Anthropic-compatible | `http://127.0.0.1:3215` | `/v1/messages`, `/v1/messages/count_tokens` |
 
-Model IDs, API keys, a first request, and recipes for Codex, pi, and turning
+Model IDs, API keys, a first request, and recipes for Codex, pi and turning
 Qwen3 thinking off: [Clients](docs/clients.md).
 
-### Common options
+If the first run stops instead: `uv run --no-sync drinkme bootstrap --dry-run`
+prints the install plan without installing anything; `DRINKME_NO_AUTO_DEPS=1` leaves the
+accelerator packages to you ([hardware](docs/hardware.md)). With no supported
+GPU, drinkme can only serve on the CPU, which is slow; on Linux the PyPI wheel
+it installs then is a CUDA build, so `serve` refuses to start until you set
+`DRINKME_DEVICE=cpu` to confirm. Operating systems other than Linux and macOS,
+Windows included, are untested.
 
-Commands below assume the environment is activated (`source .venv/bin/activate`);
-you can also prefix them with `uv run --no-sync`.
+## What runs
+
+| Hardware | Tested on | Notes |
+|---|---|---|
+| NVIDIA (CUDA) | L4, A10, A10G, L40S, A100, H100 | Dense models (kernel launch rows measured on all but the A100). MoE defaults (fused kernels, grouped prefill) and the Qwen4 preview (Qwen4-35B-A3B, mapped n-gram table) on the A100 only; no MoE pack has run on an H100. Compressed decode is slower than BF16 on the A100 and H100 |
+| AMD (ROCm) | Strix Halo (gfx1151), RX 7600 XT (gfx1102) | Strix Halo: dense, vision and MoE models, the fused decode kernels, the Qwen4 preview. RX 7600 XT: dense models. Other gfx targets: [ROCm](docs/rocm.md#install-lanes) |
+| Apple silicon (MLX) | M4 24 GB, M6 32 GB | Dense Qwen3 and the Qwen3.5 / Qwen3.8 text models. MoE: Marco-Nano-Instruct run whole on the M6; the Qwen3.5 MoE and Nemotron 3.5 checked on 2–3-layer slices, as neither fits a 32 GB Mac. Speculation (not on Nemotron) and an in-memory prefix cache; no image input; the Qwen4 preview is refused ([Apple silicon](docs/metal.md)) |
+
+The menu ([models](docs/models.md), [hardware](docs/hardware.md)):
+
+- **Dense:** Qwen3 0.6B to 32B, Qwen2.5-72B, gemma-4-31B-it,
+  Muse-Glimmer-30B, granite-4.2-8b.
+- **Hybrid DeltaNet (the Qwen3.5 architecture):** Qwen3.8-27B, Ornith-1.5-9B,
+  MiMo-V2.6-Distill-Qwen-9B, ThinkingCap-Qwen3.6-27B.
+- **Image input (torch runtime):** Qwen3.8-27B, MiMo-V2.6-Distill-Qwen-9B,
+  gemma-4-31B-it, Muse-Glimmer-30B, Ornith-1.5-35B-A3B, Qwen3.6-35B-A3B.
+- **Mixture of experts, by name only** (automatic selection does not pick
+  them): Qwen3-30B-A3B-Instruct-2507, Marco-Nano-Instruct, Qwen3.6-35B-A3B,
+  Ornith-1.5-35B-A3B, NVIDIA-Nemotron-3.5-Lightning-30B-A3B. A decode step
+  reads only the routed experts. No MoE pack is published: the first `serve`
+  downloads the BF16 checkpoint (16–72 GB) and packs it locally.
+- **Preview, text only, torch runtime:** Qwen4-35B-A3B (`qwen4_moe`), by its
+  Hub repo name. Served and gated on Strix Halo; packed, verified upstream and
+  served compressed on an A100 80 GB with the n-gram table mapped (47.3 GiB
+  allocated; its BF16 reference arm does not fit 80 GB).
+- **Anything else:** `drinkme check --model org/repo` says from the repo's
+  metadata, without downloading weights, whether drinkme can pack it.
+
+## How it works
+
+A BF16 weight is a sign bit, 8 exponent bits and 7 mantissa bits. In a
+trained tensor the mantissa is close to random, but the exponents cluster: a
+few values cover most weights. drinkme keeps sign and mantissa as one literal
+byte and codes the exponent with a per-tensor palette. At the default
+compression profile, `sip`, the 7 most common exponents take 3 bits and the
+rest escape to a full 8: 11.25–11.37 bits per weight on the published models.
+The `gulp` profile reaches about 10.9 bits but decodes more slowly.
+
+At batch size 1 a decode step reads every weight, so reading about 0.72 of
+BF16's bytes raises the bandwidth ceiling by up to about 1.39×. The price is
+arithmetic: the GEMV kernel rebuilds each BF16 weight in registers before it
+multiplies. Where bandwidth is the limit, the trade wins; on HBM cards the
+rebuild costs more than the bytes saved. An MoE model's experts are stored as
+expert records, so a decode step reads only the rows of the experts each
+token is routed to. Prefill multiplies many tokens per weight read, so it is
+not bandwidth-bound, and compression usually makes it slower.
+
+**What is exact and what is not.** The pack is exact: every weight decodes to
+the checkpoint's bits, which is checked when the pack is written and by hash
+when it loads. Serving is not bit-identical to an uncompressed server,
+because drinkme's kernels sum in a different order from PyTorch's, so greedy
+output can differ where the top two tokens are nearly tied. Each kernel
+change is gated on agreement with the uncompressed model
+([checks](docs/checks.md)). The full argument, and how the codec relates to
+DFloat11, ZipServ and Brian Bell's Split12: [method](docs/method.md); the
+encoding: [pack format](docs/pack-format.md).
+
+## Using it
+
+Examples use `drinkme …` in the activated environment; without it, write
+`uv run --no-sync drinkme …`.
+
+```sh
+drinkme serve --model Qwen3-8B
+drinkme serve --model Qwen3.8-27B --ctx 16384
+drinkme check --model org/repo
+```
+
+`--model` takes a menu name or a Hugging Face repo id. Gated models need the
+model's licence accepted on Hugging Face and a token (`HF_TOKEN` or `hf auth
+login`).
+
+When the cache has no pack of the model, `serve` downloads a published pack
+if one exists (about 73% of the checkpoint's bytes for Qwen3-8B) and checks it
+against the SHA-256 the Hub publishes for each checkpoint file ([published
+packs](docs/serve.md#published-packs)). Otherwise it downloads the checkpoint
+and packs it, which needs disk space for both. Packs are cached under
+`~/.cache/drinkme/packs`. A pack is self-contained: besides the compressed
+weights it carries the tensors the codec leaves uncompressed (embeddings,
+norms, biases), the model configuration and the tokenizer, and it serves with
+no checkpoint and no network. Once a model is packed you can delete its
+checkpoint from the Hugging Face cache; to use the pack on another machine,
+copy its directory ([the embedded checkpoint](docs/pack-format.md#the-embedded-checkpoint),
+[source identity](docs/pack-format.md#source-identity)). A pack contains the
+model's tensors and tokenizer, so sharing one is redistributing the model,
+under the model's licence.
 
 | Option | Purpose |
 |---|---|
-| `--model MODEL` | Model name or HF repo; omitted to choose by available memory |
-| `--yes` | Accept the automatic model choice without prompting |
-| `--host HOST`, `--port PORT` | Listen address; defaults to `127.0.0.1:3215`. Use `--host 0.0.0.0 --auth TOKEN --no-image-urls` for LAN access (the server fetches image URLs a client names) |
-| `--ctx N` | Context allocation; default capped at 8192 tokens. Larger windows use more memory |
-| `--auth TOKEN` | Require a bearer token on `/v1/*`; `/health` remains open |
-| `--pack-dir DIR` | Load an existing pack from this directory |
-| `--no-auto-pack` | Fail if a pack is missing instead of creating one |
+| `--model MODEL` | Menu name or HF repo; omit it to choose by available memory |
+| `--yes` | Accept the automatic choice without prompting |
+| `--host HOST`, `--port PORT` | Listen address; default `127.0.0.1:3215` |
+| `--ctx N` | Context to allocate; default capped at 8192 tokens. Memory grows with it |
+| `--auth TOKEN` | Require a bearer token on `/v1/*`; `/health` stays open |
+| `--pack-dir DIR` | Serve the pack in this directory |
+| `--no-auto-pack` | Fail when the pack is missing instead of making one |
 | `--no-hub-pack` | Pack locally from the checkpoint instead of downloading a published pack |
 | `--prefix-slots N` | Conversations to keep cached in accelerator memory; default 1 |
-| `--spec MODE` | Speculative decoding: `auto` (default), `off`, `mtp`, `ngram`, or `ngram+mtp` |
-| `--sleep-on-idle SEC` | Release accelerator memory after an idle period; disabled by default |
+| `--spec MODE` | Speculative decoding: `auto` (default), `off`, `mtp` (the model's own multi-token-prediction head), `ngram`, or `ngram+mtp` |
+| `--sleep-on-idle SEC` | Release accelerator memory after an idle period (torch runtime); off by default |
 
-Run `drinkme serve --help` or see the [CLI reference](docs/cli.md) for all
-options and environment variables, including generation profiles and context
-extension. Runtime restrictions are listed in the [Metal docs](docs/metal.md).
+`drinkme serve --help` and the [CLI reference](docs/cli.md) list every
+option and environment variable, including generation profiles and context
+extension.
 
-## Pack and benchmark
+**On Strix Halo,** set `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1` before
+serving long prompts ([ROCm attention setup](docs/rocm.md#attention-setup)).
+Its GPU-visible memory depends on kernel parameters, not only installed RAM
+([unified memory](docs/rocm.md#unified-memory-on-strix-halo)).
 
-`serve` fetches or packs automatically. To prepare a pack separately or measure performance:
+**Serving the LAN:** `--host 0.0.0.0` listens on every interface. Set
+`--auth TOKEN` with it, and `--no-image-urls`, since the server fetches image
+URLs a client names.
 
-```sh
-drinkme pack --model Qwen3-8B
-drinkme bench --dry-run            # inspect the plan without downloading weights
-drinkme bench --model Qwen3-8B
-```
+**Benchmarking:** `drinkme bench --dry-run` prints the plan without
+downloading weights; `drinkme bench --model Qwen3-8B` times the uncompressed
+model against the compressed one on this machine, in its own decode loop,
+and writes a record to `measurements/`. `drinkme publish` posts records to
+your own atproto account; it is optional and separate. The results site
+shows the published records ([bench and publish](docs/bench.md)).
 
-Bench compares uncompressed and compressed inference and writes a record to
-`measurements/`. It times its own decode loop, not HTTP requests.
+## Status
 
-Share a record through **atproto**, under your own identity and on your
-own PDS:
+**drinkme is experimental.** We test it heavily, and every packed weight is
+checked bit for bit against the original checkpoint, but it is early
+software. It hasn't had the years of use and hardening behind mature servers
+such as llama.cpp and vLLM, so expect rough edges, and please report what
+breaks.
 
-```sh
-drinkme publish --handle you.example.com
-```
+**drinkme is developed with AI coding agents.** People direct the work, test
+it on real hardware, and review every change before it merges.
 
-The first publish opens your PDS's login and consent page. It validates the
-measurement, publishes it as a `wtf.petrichor.drinkme.measurement` record, and
-reads it back to verify the write. Publishing is optional and separate from
-benchmarking. Developers can use the [lexicon](lexicons/) to build their own
-views of the data. The results site shows the records published on atproto in
-this lexicon. See the [benchmark and publishing guide](docs/bench.md).
+What changed in each version is in the [changelog](CHANGELOG.md).
 
-## How compression works
+## Documentation
 
-drinkme compresses BF16 weights without changing their values. It stores each
-weight's sign and mantissa unchanged and gives common exponents shorter codes.
-The GPU decodes weights during inference. Embeddings, norms, and small layers
-stay uncompressed.
+The full index is [docs/README.md](docs/README.md).
 
-The default compression profile, `sip`, uses about 11.4 bits per packed weight on Qwen3-8B.
-`gulp` uses about 10.9 bits but takes more work to decode. Each packed tensor
-is checked bit for bit against its source when written, and its file hash is
-checked when loaded. Identical weights can still produce different tokens at
-near-ties because kernels accumulate sums in different orders.
-
-Compression can improve speed on bandwidth-limited hardware, and it lets
-larger models fit: on NVIDIA, Qwen3.8-27B ran on a 48 GB L40S, where BF16 did
-not load. Current numbers are on the [results site](https://drinkme.petrichor.wtf).
-
-See [method](docs/method.md) for measurement conditions and the
-codec's relationship to DFloat11, ZipServ, and Brian Bell's Split12 design.
-The [pack format](docs/pack-format.md) documents the encoding and verification.
-
-## Developer documentation
-
-Start with [AGENTS.md](AGENTS.md) for development setup, testing, and checks,
-[docs/architecture.md](docs/architecture.md) for the vocabulary, flows, and
-module map, and [docs/README.md](docs/README.md) for the full documentation index.
-
-| Area | Documentation and code |
-|---|---|
-| Serving | [Operations](docs/serve.md), [image input](docs/serve.md#image-input), [tool calling](docs/serve-tool-formats.md), [runtime](src/drinkme/serving/) |
-| Caching and decoding | [Prefix cache](docs/serve-prefix-slots.md), [speculation](docs/serve-speculation.md), [sleep/wake](docs/serve-sleep.md) |
-| Compression | [Pack format](docs/pack-format.md), [codec](src/drinkme/codec/), [Metal kernels](src/drinkme/metal/) |
-| Performance work | [Method](docs/method.md), [developer instruments](bench/README.md) |
+- **Running drinkme:** [models](docs/models.md), [hardware](docs/hardware.md),
+  [ROCm](docs/rocm.md), [Apple silicon](docs/metal.md),
+  [serving](docs/serve.md), [clients](docs/clients.md),
+  [speculative decoding](docs/serve-speculation.md),
+  [prefix cache](docs/serve-prefix-slots.md), [CLI reference](docs/cli.md).
+- **Kernels and performance:** [serving kernels](docs/serve-kernels.md) (CUDA
+  and ROCm: which kernels run by default on each GPU, and the switch for
+  each), [Metal kernels](docs/metal.md), [method](docs/method.md),
+  [bench and publish](docs/bench.md), [developer instruments](bench/README.md).
+- **Changing drinkme:** [AGENTS.md](AGENTS.md) (setup, invariants, tests),
+  [CONTRIBUTING.md](CONTRIBUTING.md), [architecture and
+  vocabulary](docs/architecture.md), [pack format](docs/pack-format.md),
+  [checks by change type](docs/checks.md).
 
 ## Contributing
 

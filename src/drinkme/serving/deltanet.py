@@ -15,8 +15,9 @@ recurrence in ONE launch per call: it reads and writes the fp32 state once
 (48 heads × 128 × 128 × 4 B = 3 MB, ~25 µs at this box's wall). A rocprof
 trace on gfx1151 measured the miss. Since transformers 5.16 the name is
 `fused_recurrent_gated_delta_rule`, so the import binds fla's kernel
-itself — unprobed, and on every device: a CPU tensor reaches the Triton
-kernel and fails ("0 active drivers"). Either way this module, not the
+itself, unprobed: up to 5.19 on every device (a CPU tensor reached the
+Triton kernel and failed, "0 active drivers"); from 5.26 a CPU tensor
+takes the torch reference. Either way this module, not the
 import, decides what runs.
 
 HOW. `route(model, device)` rebinds the modeling module's GLOBAL
@@ -95,13 +96,37 @@ def _modeling_module(mod):
     return sys.modules[type(mod).__module__]
 
 
+def _func_inner(fn):
+    """The function inside kernels' `Func` module, else `fn` itself. With
+    `kernels` installed (a transformers dependency from 5.26), the hub
+    decorator's module global is an instance of kernels' `Func` nn.Module
+    (`kernels/_internals/layer/layer.py`, `_create_func_module`), which has
+    no `__wrapped__` and keeps the decorated wrapper only in
+    `Func.forward`'s closure, as `func`."""
+    forward = getattr(type(fn), "forward", None)
+    free = getattr(getattr(forward, "__code__", None), "co_freevars", ())
+    if type(fn).__name__ == "Func" and "func" in free:
+        return forward.__closure__[free.index("func")].cell_contents
+    return fn
+
+
 def torch_reference(modeling):
-    """The pure-torch recurrence as the modeling module shipped it — through
-    the hub decorator's wrapper, or an adapter this module installed
-    earlier (both carry `__wrapped__`; the reference carries none)."""
-    fn = getattr(modeling, NAME)
+    """The pure-torch recurrence as the modeling module shipped it — inside
+    kernels' `Func` module (_func_inner), through the hub decorator's
+    wrapper, or an adapter this module installed earlier (both carry
+    `__wrapped__`; the reference carries none). Never the wrapper itself:
+    on an accelerator it dispatches to fla's kernel, not the torch loop. A
+    `Func` this cannot open (a `kernels` that keeps its function elsewhere)
+    is refused: bound as the reference it would make
+    `DRINKME_DELTANET_KERNEL=torch` run fla's kernel, and the probe compare
+    fla with itself."""
+    fn = _func_inner(getattr(modeling, NAME))
     while getattr(fn, "__wrapped__", None) is not None:
-        fn = fn.__wrapped__
+        fn = _func_inner(fn.__wrapped__)
+    if type(fn).__name__ == "Func":
+        raise RuntimeError(f"{modeling.__name__}.{NAME} is a kernels Func this route cannot "
+                           "open: the `kernels` seam it reads has moved; this kernels version "
+                           "is not supported by the DeltaNet route")
     return fn
 
 
@@ -127,6 +152,23 @@ def make_fla_adapter(fused, reference):
     return fla_recurrent_gated_delta_rule
 
 
+def probe_inputs(mod, heads: int | None = None) -> dict:
+    """The probe's random inputs at the model's own DeltaNet shape, on the
+    CPU in fp32: q and k with `heads` heads (the module's num_k_heads
+    when None, the grouped key heads transformers 5.26's forward hands the
+    rule, which repeats them itself), v, g, beta and the initial state with
+    its num_v_heads."""
+    import torch
+
+    hv, k, v = mod.num_v_heads, mod.head_k_dim, mod.head_v_dim
+    hk = mod.num_k_heads if heads is None else heads
+    gen = torch.Generator(device="cpu").manual_seed(0)
+    return dict(q=torch.randn(1, 1, hk, k, generator=gen), k=torch.randn(1, 1, hk, k, generator=gen),
+                v=torch.randn(1, 1, hv, v, generator=gen),
+                g=-torch.rand(1, 1, hv, generator=gen),  # log-space decay in (-1, 0]
+                beta=torch.rand(1, 1, hv, generator=gen), h0=torch.randn(1, hv, k, v, generator=gen))
+
+
 def probe(adapter, reference, mod, device: str) -> tuple[float, float, str]:
     """One decode step of the model's own DeltaNet shape, random inputs,
     through both implementations, twice: in fp32 (the agreement check —
@@ -134,20 +176,23 @@ def probe(adapter, reference, mod, device: str) -> tuple[float, float, str]:
     (bf16 on the served 27B: the specialization the decode loop will
     launch, compiled here rather than on the first request; its |Δ| is
     reported, not judged — the two round differently, see the module
-    docstring). Returns (max |Δ| fp32, max |Δ| model dtype, model dtype
-    name). Raises on a compile/launch failure or a shape/dtype contract
-    break (the caller catches)."""
+    docstring). Each step runs both call shapes the forwards send: q and k
+    with the grouped key heads (transformers 5.26's GatedDeltaNet forward,
+    and drinkme's fused decode) and with them repeated to the value heads
+    (5.19's forward). Returns (max |Δ| fp32 over both, max |Δ| model dtype
+    over both, model dtype name). Raises on a compile/launch failure or a
+    shape/dtype contract break (the caller catches)."""
     import torch
 
-    hv, k, v = mod.num_v_heads, mod.head_k_dim, mod.head_v_dim
     model_dtype = mod.conv1d.weight.dtype
-    gen = torch.Generator(device="cpu").manual_seed(0)
-    base = dict(q=torch.randn(1, 1, hv, k, generator=gen), k=torch.randn(1, 1, hv, k, generator=gen),
-                v=torch.randn(1, 1, hv, v, generator=gen),
-                g=-torch.rand(1, 1, hv, generator=gen),  # log-space decay in (-1, 0]
-                beta=torch.rand(1, 1, hv, generator=gen), h0=torch.randn(1, hv, k, v, generator=gen))
+    shapes = [probe_inputs(mod)]
+    if mod.num_v_heads != mod.num_k_heads:
+        shapes.append(probe_inputs(mod, mod.num_v_heads))
 
     def step(dtype):
+        return max(one(base, dtype) for base in shapes)
+
+    def one(base, dtype):
         t = {n: x.to(device) for n, x in base.items()}
         q, kk, vv = t["q"].to(dtype), t["k"].to(dtype), t["v"].to(dtype)
         # g is fp32 and the state fp32 on every path (the forward computes g

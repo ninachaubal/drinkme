@@ -856,7 +856,7 @@ def resident(pack: dict) -> dict:
                          f"for {R * NB} blocks, last {int(offsets[-1]) if offsets.size else '-'} "
                          f"vs {data.size} words")
     padded = np.concatenate([data, np.zeros(pad_words(B, widths), dtype=np.uint32)])
-    return {
+    res = {
         "R": R, "C": C, "B": B, "NB": NB, "NT": len(widths), "widths": widths,
         "TPB": B // LPT, "NW": int(data.size),
         "data": mx.array(padded),
@@ -871,6 +871,15 @@ def resident(pack: dict) -> dict:
         "profile": pack.get("profile"),
         "bpw": pack.get("bpw"),
     }
+    # Evaluated here, on the loading thread: _bound pads a small palette
+    # with an mx.concatenate, and an unevaluated mlx graph belongs to the
+    # stream of the thread that built it. `drinkme serve` loads on its main
+    # thread and runs each connection on another; the main-thread warm-up
+    # evaluated the trunk's palettes but not the MTP head's, so a request
+    # that ran the head over a reused prefix failed with "There is no
+    # Stream(gpu, 0) in current thread" (Ornith-1.5-9B on the M6).
+    mx.eval(res["data"], res["offsets"], res["palette"], res["params"])
+    return res
 
 
 def resident_bytes(res: dict) -> int:

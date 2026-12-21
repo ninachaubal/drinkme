@@ -68,7 +68,7 @@ DeltaNet recurrent state AND the conv state together (transformers builds
 both layer kinds inside the same cache), so nothing here has to know which
 is which. A request runs on the slot that serves the most of it — by
 extension, or up to a shared prefix a rewind or checkpoint reaches
-(pick_slot below, with llama.cpp's slot rules); with no such slot the LEAST
+(serving/prefix_slots.pick_slot, with llama.cpp's slot rules); with no such slot the LEAST
 RECENTLY USED slot is taken cold and rebuilt — which is why a match never
 evicts anything. Default N=1: one slot, and with --ctx-checkpoints 0
 pick_slot reduces to the extending test above verbatim.
@@ -188,7 +188,7 @@ from .engine import (Delta, Finished, GenerationRequest, GenEvent, GenResult, Sl
 from .sampling import (PenaltyState, SampleScratch, StopScanner, sample_next,
                        sample_probs)
 from . import (capability, control, ctx_checkpoints, cudagraph, cudagraph_fit, gen_config, metrics, mtp,
-               prefill, sleep, slotstore, suffix_cache)
+               prefill, sleep, slotstore, suffix_cache, tokenizer_engine)
 from .. import exitcodes
 from ..codec import identity
 from .detok import IncrementalDetok, SuffixWindow
@@ -309,163 +309,18 @@ def _apply_rope_scaling(cfg, spec: dict | None) -> None:
 
 # ------------------------------------------------------------ prefix slots --
 
-# One slot = the default engine. Anything else is an explicit ask
-# (DRINKME_PREFIX_SLOTS), because more slots is more memory and the default
-# must stay the allocation every release has made.
-DEFAULT_SLOTS = 1
+# The slot itself, the slot count and the picker are torch-free and shared
+# with the MLX engine (serving/prefix_slots.py): one reuse rule on both
+# runtimes. Re-exported here, where the tests and the benches import them.
+from .prefix_slots import (DEFAULT_SLOTS, _common, _human, _Slot, pick_slot,  # noqa: E402,F401
+                           slots_from_env)
+
 _GIB = 1024 ** 3
 # Two short probe allocations, differenced layer by layer, give each layer's
 # (fixed, per-row) cost exactly: the attention layers' keys/values scale with
 # the rows they allocate, the DeltaNet recurrent and conv states do not.
 # Short so the probe itself is never the allocation that hurts.
 PROBE_SHORT, PROBE_LONG = 16, 48
-
-
-def _human(nbytes: float) -> str:
-    """GiB once it is GiB, MiB below that. The exact byte count is always
-    printed beside this, so the only job here is to be readable."""
-    return (f"{nbytes / _GIB:.2f} GiB" if nbytes >= _GIB
-            else f"{nbytes / (1024 ** 2):.1f} MiB")
-
-
-class _Slot:
-    """One whole cache state at a prefix boundary: the StaticCache object
-    (attention KV + DeltaNet recurrent state + conv state, all of it — the
-    hybrid keeps both layer kinds inside the one cache), the width it was
-    allocated at, the ids whose KV is actually written, when it was last
-    used, its context checkpoints (serving/ctx_checkpoints.py; off unless
-    the engine turns them on), and the MTP head's KV for those ids
-    (mtp.HeadKV; None without a head, or when the slot holds none). Four
-    more, kept only with the suffix cache on (serving/suffix_cache.py):
-    `rope`, the rotary positions its ids were written at (None for text,
-    a suffix_cache.Rows after images, suffix_cache.UNKNOWN when not
-    known); `approx_at`, the first position whose state a suffix-cache
-    reuse filled with reused states (None while a full prefill would give
-    the same cache); and whose conversation it holds (suffix_cache.py,
-    WHOSE SLOT): `scope`, the conversation key of the request that wrote
-    it ("" for none, None when not known), and `opening`, a digest of that
-    request's first user message (HFEngine._opening).
-    Deliberately NOT a dataclass: slots are
-    compared by IDENTITY (which slot object is this?), and a dataclass __eq__
-    would make two empty slots equal and quietly answer "which one" wrong."""
-
-    __slots__ = ("n", "cache", "alloc", "ids", "stamp", "ckpts", "head", "rope", "approx_at",
-                 "scope", "opening")
-
-    def __init__(self, n: int = 0, ckpt_max: int = 0, ckpt_media: int = 0):
-        self.n = n  # its index, for the log lines
-        self.cache = None
-        self.alloc = 0
-        self.ids: list[int] = []
-        self.stamp = 0  # LRU clock reading of the last request that used it
-        self.ckpts = ctx_checkpoints.Checkpoints(ckpt_max, media_max=ckpt_media)
-        self.head = None
-        self.rope = None
-        self.approx_at = None
-        self.scope = self.opening = None
-
-    def clear(self) -> None:
-        self.cache, self.alloc, self.ids, self.stamp, self.head = None, 0, [], 0, None
-        self.rope = self.approx_at = self.scope = self.opening = None
-        self.ckpts.clear()
-
-
-def slots_from_env(explicit: int | None = None) -> int:
-    """`explicit` (CLI --prefix-slots, prefix slots) -> how many whole cache states to
-    keep; else DRINKME_PREFIX_SLOTS; else DEFAULT_SLOTS = 1, the default engine
-    exactly. 0 is the prefix cache OFF: a per-request cache, nothing kept
-    between calls (what /health reports as `slots: 0`).
-
-    PRECEDENCE (--ctx/DRINKME_CTX is the standing precedent in this file's
-    own `_ctx`): an explicit CLI value WINS over the
-    env var when both are set — the flag is the more specific ask, given at
-    the exact invocation that will use it, where the env var may be an old
-    export sitting in a shell profile. Unset CLI (None) falls through to the
-    env var untouched, so every existing DRINKME_PREFIX_SLOTS-only caller
-    (bench/prefix_slots_verify.py, the tests) is unaffected.
-
-    Garbage or a negative count warns and falls back rather than dying: a typo
-    must not take the server down, and must not silently change what is
-    served either (mtp.depth_from_env, same posture). There is no upper
-    clamp on purpose — the residency guard is the real ceiling, and it
-    refuses with arithmetic instead of a made-up constant."""
-    if explicit is not None:
-        if explicit < 0:
-            print(f"[drinkme] --prefix-slots {explicit} is not a slot count of "
-                  f"0 or more — using {DEFAULT_SLOTS}", file=sys.stderr, flush=True)
-            return DEFAULT_SLOTS
-        return explicit
-    raw = os.environ.get("DRINKME_PREFIX_SLOTS", "").strip()
-    if not raw:
-        return DEFAULT_SLOTS
-    try:
-        n = int(raw)
-    except ValueError:
-        n = -1
-    if n < 0:
-        print(f"[drinkme] DRINKME_PREFIX_SLOTS={raw!r} is not a slot count of "
-              f"0 or more — using {DEFAULT_SLOTS}", file=sys.stderr, flush=True)
-        return DEFAULT_SLOTS
-    return n
-
-
-def pick_slot(slots: list, ids: list[int], n_prompt: int,
-              need: int, fit=None) -> tuple[_Slot, int]:
-    """Which slot this prompt runs on, and how many of its tokens that slot
-    can serve. Pure: every mutation belongs to the caller.
-
-    A slot is ELIGIBLE when its allocation covers the whole request and it
-    can serve a prefix of the prompt while leaving at least one token to
-    compute fresh logits from: `Checkpoints.reach`. With context checkpoints
-    off (--ctx-checkpoints 0, or a cache they cannot handle) that is the
-    single-slot rule, unchanged: the prompt must extend the ENTIRE written
-    cache (lcp == len(slot.ids)). With them on, a prompt that parts from the
-    slot is served up to the furthest point a rewind by length or a
-    checkpoint reaches at or below the common prefix
-    (serving/ctx_checkpoints.py; `fit` keeps that point out of a
-    bidirectional image run), under llama.cpp's slot rule: only when that
-    is more than ctx_checkpoints.SIMILARITY of the prompt. And one drinkme
-    rule: a slot that would keep less than ctx_checkpoints.KEEP of its
-    tokens holds another conversation, and is not taken while an untouched
-    slot is free — N slots exist to keep N conversations warm. Among
-    eligible slots the one serving MOST of the prompt wins; on a tie, one
-    the prompt extends (nothing is discarded), then the least recently used.
-
-    With no eligible slot the LEAST RECENTLY USED slot comes back with 0
-    for the caller to rebuild cold. Two consequences worth naming: a match
-    never evicts anything (it returns before this line), and untouched slots
-    (stamp 0) fill in index order before any live slot is taken, because
-    min() keeps the first of a tie."""
-    free = any(s.cache is None for s in slots)
-    best, best_key = None, (0,)
-    for slot in slots:
-        if slot.cache is None or need > slot.alloc:
-            continue
-        lcp = 0
-        for a, b in zip(ids, slot.ids):
-            if a != b:
-                break
-            lcp += 1
-        n = slot.ckpts.reach(lcp, len(slot.ids), n_prompt, fit)
-        extends = n == len(slot.ids)
-        if not extends and (n <= ctx_checkpoints.SIMILARITY * n_prompt
-                            or free and n < ctx_checkpoints.KEEP * len(slot.ids)):
-            continue
-        key = (n, extends, -slot.stamp)
-        if n > 0 and key > best_key:
-            best, best_key = slot, key
-    if best is not None:
-        return best, best_key[0]
-    return min(slots, key=lambda s: s.stamp), 0
-
-
-def _common(a: list[int], b: list[int]) -> int:
-    n = 0
-    for x, y in zip(a, b):
-        if x != y:
-            break
-        n += 1
-    return n
 
 
 def cache_bytes(cache) -> int:
@@ -910,7 +765,8 @@ class HFEngine:
         cfg = self.model.config
         rows = 1
         if cudagraph.verified(self.model, "verify"):
-            plan = mtp.spec_plan(self.mtp_head is not None, mtp.depth_from_env())
+            plan = mtp.spec_plan(self.mtp_head is not None, mtp.depth_from_env(),
+                                 mtp.default_depth(self.mtp_head))
             rows = 1 if plan.mode == "off" else plan.depth + 1
         tcfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
         caches = len(self._slots) if self._reuse else 1
@@ -1769,7 +1625,7 @@ class HFEngine:
                                  template_kwargs=effective_kwargs(self.template_kwargs,
                                                                   template_kwargs),
                                  tools=tools).ids
-        return self.tok.encode(prompt)
+        return tokenizer_engine.encode(self.tok, prompt)
 
     def detokenize(self, tokens: list[int]) -> str:
         # skip_special_tokens=False: a client handing back raw ids (possibly
@@ -1913,9 +1769,11 @@ class HFEngine:
             d = mtp.depth_from_env()
             if self.mtp_head is not None:
                 # None = AUTO: the head exists (we are holding it), so auto
-                # resolves to the shipped default depth.
-                self._mtp_depth = mtp.DEFAULT_DEPTH if d is None else d
-            self._spec_plan = mtp.spec_plan(self.mtp_head is not None, d)
+                # resolves to the shipped default depth (its family's, mtp.
+                # FAMILY_DEPTH, where that was measured otherwise)
+                self._mtp_depth = mtp.default_depth(self.mtp_head) if d is None else d
+            self._spec_plan = mtp.spec_plan(self.mtp_head is not None, d,
+                                            mtp.default_depth(self.mtp_head))
             if self._spec_plan.mode != "off":
                 # The verify's rewind restores DeltaNet state from this
                 # capture whichever proposer drafted, so a head-less qwen3_5
@@ -2485,6 +2343,13 @@ def _mtp_head(model, repo: str, revision: str | None, device: str,
     d = mtp.depth_from_env()
     if d is not None:
         return mtp.load_head(model, repo, revision, device, pack_dir=pack_dir)
+    if ngram.spec_from_env() == "auto":
+        # a family whose head was measured to win only on some targets
+        # (mtp.FAMILY_TARGETS): elsewhere AUTO keeps the n-gram proposer
+        ok, why = mtp.auto_head_allowed(model.config, device)
+        if not ok:
+            mtp._warn_once("target", why)
+            return None
     # AUTO (unset): default-on when the model allows.
     # load_head already degrades politely for a head-less family; anything
     # else (I/O, OOM on the ~0.8GB head) must degrade too rather than keep a
@@ -2552,7 +2417,7 @@ def _vision_for(cfg, snap: str, repo: str, tokenizer=None):
         return None, None, f"disabled by {vision.VISION_ENV}=0"
 
     def encode(text: str) -> list[int]:  # a video's timestamps (serving/video.py)
-        return tokenizer().encode(text, add_special_tokens=False)
+        return tokenizer_engine.encode(tokenizer(), text, add_special_tokens=False)
 
     vis = vision.load(mt, snap, encode=encode if tokenizer else None)
     if vis is None:
@@ -2656,7 +2521,7 @@ def load_stock(repo: str, revision: str | None = None, device: str = "cuda",
     # GEMV and the DeltaNet recurrence, the ONE call the bench's arms and
     # load_compressed make too, so the arms cannot drift from serve
     route_kernels(model, device)
-    gd = gen_config.load(model, snap)
+    gd = gen_config.load(model, snap, repo)
     # resolvedRevision: the immutable identity of the weights just loaded —
     # the hub snapshot's commit sha, or a digest of a local directory —
     # which is what the cold tier keys its slots on (a
@@ -2783,12 +2648,38 @@ def stream_checkpoint(model, snap: str, cfg, device, name: str | None = None,
     that subtree alone: load_stock's tower, attached to a tree
     from_pretrained already filled.
 
+    MoE EXPERTS: a family whose checkpoints store experts per expert
+    (codec/experts.EXPERT_FAMILIES: Qwen3-30B-A3B's
+    `mlp.experts.{e}.gate_proj.weight`, ...) has each piece copied into its
+    rows of the fused 3D parameter, [gate; up] as transformers' converter
+    fuses them, allocated on `device` at its first piece
+    (_stream_expert_piece), so the host holds one piece where
+    from_pretrained holds the model twice; a parameter some piece never
+    reached is refused by name. A fused parameter the pack already supplied
+    (an expert record, build_compressed_model) is not read, as a swapped
+    Linear's weight is not. Both layouts: gate_up_proj / down_proj, and a
+    non-gated family's up_proj / down_proj (nemotron_h).
+
+    FLOAT32 KEPT: a tensor the model class lists in
+    `_keep_in_fp32_modules_strict` (serving/checkpoint.fp32_strict:
+    nemotron_h's router bias, e_score_correction_bias, and from
+    transformers 5.26 its router weight, gate.weight) is held in float32,
+    as from_pretrained(dtype=bf16) holds it; every other floating tensor is
+    cast to bf16, as before. A family that lists none streams exactly as it
+    did.
+
     THE RAW-TRUNK DOOR: an FP8 checkpoint (any float8 plane in the shard
     headers, or an fp8 quantization_config) is refused by name before a
     tensor is read — the one line (codec/pack.refuse_checkpoint) — since
     the bf16 cast below would otherwise store unscaled codes as the
     weight. Every loader that walks a checkpoint comes through here, so
     a --pack-dir cut from a bf16 pack cannot be served over fp8 shards.
+    THE N-GRAM TABLE: where ngram_layout.placement maps a Qwen4 tree's PLE
+    n-gram table (the default on Linux, or DRINKME_NGRAM_TABLE=mapped) it is
+    not read at all; its module is replaced by a
+    serving/ngram_table.MappedTable over the pieces' bytes in these files,
+    and a boot line says which placement is live and why
+    (ngram_table.describe).
     `name` is what the line calls the checkpoint (the repo id); the
     snapshot path when the caller has nothing better."""
     import glob
@@ -2796,8 +2687,10 @@ def stream_checkpoint(model, snap: str, cfg, device, name: str | None = None,
     from safetensors import safe_open
 
     from ..arms import ckpt_to_skel
+    from ..codec.experts import RECORD_PARAMS, family_parts, piece_of
     from ..codec.pack import refuse_checkpoint
-    from ..codec.swap import SWAPPED_LINEAR_TYPES
+    from ..codec.swap import SWAPPED_LINEAR_TYPES, is_experts_module
+    from .checkpoint import fp32_strict
 
     files = sorted(glob.glob(os.path.join(snap, "*.safetensors")))
     if not files:
@@ -2808,17 +2701,55 @@ def stream_checkpoint(model, snap: str, cfg, device, name: str | None = None,
     # wrapped checkpoints name text weights differently; the tree says
     # whether its vision tower is there to be streamed
     to_skel = ckpt_to_skel(cfg, vision=has_vision_tower(model, cfg))
+    # per-expert checkpoint tensors (codec/experts.EXPERT_FAMILIES: Qwen3-
+    # 30B-A3B's `mlp.experts.{e}.gate_proj.weight`, ...) are fused into the
+    # experts module's 3D parameters here, as transformers' converter
+    # does in from_pretrained — but in place, piece by piece, so the host
+    # holds one piece, never the 2x from_pretrained charges (fit.py)
+    parts = family_parts(getattr(cfg, "model_type", None))
+    fusing: dict = {}
+    # the tensors from_pretrained(dtype=bf16) keeps in float32 (None: none)
+    strict = fp32_strict(model)
+    # a shared expert an MoE pack's records carry as their last slot
+    # (codec/experts.py, THE SHARED EXPERT): its Linears' weights are the
+    # records' rows, so they are not read, as a supplied record is not
+    supplied = _supplied_shared(model)
+    # a parameter the checkpoint stores split along rows (arms._SPLIT_PARAMS:
+    # Flash-Next's PLE n-gram table, 128 pieces): each piece's rows, from
+    # the shard headers before any tensor is read
+    splits = _split_plan(files, to_skel, getattr(cfg, "model_type", None), only)
+    splitting: dict = {}
+    # a mapped n-gram table (serving/ngram_layout.placement): its pieces
+    # are never read; each table is served from its file
+    from . import ngram_table
+
+    mapped = ngram_table.plan(model, files, to_skel, getattr(cfg, "model_type", None), only)
+    unread = {to_skel(p.name) for pieces in mapped.found.values() for p in pieces}
     for fpath in files:
         with safe_open(fpath, framework="pt") as sf:
             for tname in sf.keys():
                 sname = to_skel(tname)
                 if sname is None or (only is not None and not sname.startswith(only)):
                     continue  # a tower this tree never builds (vision/MTP)
+                if supplied and sname.startswith(supplied):
+                    continue
+                if sname in unread:
+                    continue  # a mapped n-gram table's piece: read per lookup
+                if sname in splits:
+                    _stream_split_piece(model, splits[sname], sf, tname, device, splitting)
+                    continue
+                piece = piece_of(sname, parts) if parts else None
+                if piece is not None and _stream_expert_piece(model, piece, sf, tname, device, fusing):
+                    continue
                 mod_path, _, attr = sname.rpartition(".")
                 try:
                     mod = model.get_submodule(mod_path)
                 except AttributeError as e:
                     raise ValueError(f"checkpoint tensor {tname} has no module") from e
+                if attr in RECORD_PARAMS and is_experts_module(mod) and not _meta_param(mod, attr):
+                    # an expert record the pack supplied (engines.
+                    # build_compressed_model): the 3D tensor is not read
+                    continue
                 if isinstance(mod, SWAPPED_LINEAR_TYPES) and attr != "bias":
                     # the pack (or the twin's planes) IS this tensor;
                     # attaching it would materialize the BF16 read the codec
@@ -2827,19 +2758,20 @@ def stream_checkpoint(model, snap: str, cfg, device, name: str | None = None,
                     # (the hot-loop audit).
                     continue
                 t = sf.get_tensor(tname)
+                # float tensors go to bf16 exactly as from_pretrained(dtype=bf16)
+                # does for the stock arm — both arms must serve identical bytes —
+                # and so stay float32 where it keeps them (FLOAT32 KEPT above)
+                fdt = torch.float32 if strict is not None and strict(sname) else torch.bfloat16
                 if isinstance(mod, SWAPPED_LINEAR_TYPES):  # bias, arrived after swap
-                    mod.bias = t.clone().to(device=device, dtype=torch.bfloat16)
+                    mod.bias = t.clone().to(device=device, dtype=fdt)
                     del t
                     continue
-                # float tensors go to bf16 exactly as from_pretrained(dtype=bf16)
-                # does for the stock arm — both arms must serve identical bytes.
                 # .clone() first: get_tensor returns a view onto a MAP_PRIVATE
                 # shard, and ROCm pageable H2D from file-backed pages measured
                 # 33MB/s on a Strix Halo / Ryzen AI Max+ 395 with 128 GB unified
                 # memory (load_stock's fix, applied here too — the hot-loop
                 # audit; peak extra host = one tensor).
-                dt = t.clone().to(device=device,
-                                  dtype=torch.bfloat16 if t.is_floating_point() else None)
+                dt = t.clone().to(device=device, dtype=fdt if t.is_floating_point() else None)
                 if attr in mod._parameters:
                     mod._parameters[attr] = torch.nn.Parameter(dt, requires_grad=False)
                 elif attr in mod._buffers:
@@ -2848,6 +2780,23 @@ def stream_checkpoint(model, snap: str, cfg, device, name: str | None = None,
                     raise ValueError(f"checkpoint tensor {tname} has no home on {mod_path}")
                 del t
         gc.collect()  # one file's tensors released before the next opens
+    # a fused parameter allocated on its first piece holds whatever memory
+    # it was given until every piece lands: one never filled is refused
+    # here, by name — the leftover-meta check below cannot see it
+    for (mod_path, param), (dst, seen, want) in fusing.items():
+        if len(seen) != want:
+            lost = sorted(set((e, j) for e in range(dst.shape[0]) for j in range(want // dst.shape[0]))
+                          - seen)
+            raise ValueError(f"checkpoint is missing {want - len(seen)} per-expert tensors of "
+                             f"{mod_path}.{param} (expert, part): {lost[:8]}")
+    for (mod_path, leaf), (_dst, seen, want) in splitting.items():
+        if seen != want:
+            raise ValueError(f"checkpoint is missing pieces {sorted(want - seen)[:8]} of "
+                             f"{mod_path}.{leaf}")
+
+    ngram_table.install(model, mapped.found)
+    for line in ngram_table.describe(model, mapped.placement):
+        print(line, flush=True)
 
     # tied weights (e.g. a tied lm_head) are ABSENT from the checkpoint; retie
     # so they point at the attached embedding instead of a dead meta param
@@ -2879,6 +2828,176 @@ def stream_checkpoint(model, snap: str, cfg, device, name: str | None = None,
         p.requires_grad_(False)
 
 
+def _supplied_shared(model) -> tuple[str, ...]:
+    """The skeleton-name prefixes (`<path>.`) of every shared expert the
+    tree's CompressedExperts serve off their records (swap_experts.
+    install_shared_slot), for stream_checkpoint to skip; () for none."""
+    from ..codec.swap_experts import CompressedExperts
+
+    modules = getattr(model, "modules", None)
+    if modules is None:
+        return ()
+    return tuple(f"{m.shared_path}." for m in modules()
+                 if isinstance(m, CompressedExperts) and m.shared_path)
+
+
+def _meta_param(mod, attr: str) -> bool:
+    """Is `mod.attr` a parameter still on the meta device — one the walker
+    has to fill — rather than one already supplied (an expert record the
+    pack decoded) or absent (a module that holds its weight otherwise)?"""
+    p = mod._parameters.get(attr)
+    return p is not None and p.is_meta
+
+
+def _stream_expert_piece(model, piece, sf, tname: str, device, fusing: dict) -> bool:
+    """stream_checkpoint's per-expert half: copy checkpoint tensor `tname`,
+    expert `piece.expert`'s part `piece.index` of fused parameter
+    `piece.param` (codec/experts.piece_of), into its rows of that parameter
+    (codec/experts.piece_rows: [e*R + j*R/n, ...)). The parameter is
+    allocated on `device` at its first piece; `fusing` tracks the pieces
+    each one has. True when handled, which includes a parameter already
+    supplied (the pack's expert record: the piece is not read); False when
+    `piece.module` is not a fused experts module (transformers 4.x held the
+    same names as ModuleList Linears), so the caller attaches it as named."""
+    from ..codec.experts import Record, piece_rows
+    from ..codec.swap import is_experts_module
+
+    try:
+        mod = model.get_submodule(piece.module)
+    except AttributeError as e:
+        raise ValueError(f"checkpoint tensor {tname} has no module") from e
+    if not is_experts_module(mod):
+        return False
+    key = (piece.module, piece.param)
+    if key not in fusing:
+        if not _meta_param(mod, piece.param):
+            return True  # supplied by the pack (or no parameter to fill): not read
+        cur = mod._parameters[piece.param]
+        dst = torch.empty(cur.shape, dtype=torch.bfloat16, device=device)
+        mod._parameters[piece.param] = torch.nn.Parameter(dst, requires_grad=False)
+        fusing[key] = (dst, set(), int(cur.shape[0]) * piece.count)
+    dst, seen, _want = fusing[key]
+    E, R, C = (int(x) for x in dst.shape)
+    a, b = piece_rows(Record(piece.module, piece.param, E, R, C), piece)
+    if (piece.expert, piece.index) in seen:
+        raise ValueError(f"checkpoint tensor {tname}: expert {piece.expert}'s "
+                         f"{piece.param} part {piece.index} arrived twice")
+    t = sf.get_tensor(tname)
+    if tuple(t.shape) != (b - a, C):
+        raise ValueError(f"checkpoint tensor {tname} is {list(t.shape)}; as rows [{a}, {b}) of "
+                         f"{piece.module}.{piece.param} [{E}, {R}, {C}] it must be [{b - a}, {C}]")
+    # bf16 exactly as the rest of the walk (from_pretrained's cast), .clone()
+    # off the mmap'd shard before the device copy (the hot-loop fix above)
+    src = t.clone().to(device=device, dtype=torch.bfloat16 if t.is_floating_point() else None)
+    dst.view(E * R, C)[a:b].copy_(src)
+    seen.add((piece.expert, piece.index))
+    del t, src
+    return True
+
+
+def _split_plan(files, to_skel, model_type, only=None) -> dict:
+    """{skeleton name of a split parameter's piece (arms._SPLIT_PARAMS):
+    (module path, leaf, piece index, first row, rows, all piece indices)}
+    off the shard headers alone (shapes, no tensor bytes). A piece's rows
+    start where the pieces before it in numeric order end; the indices must
+    run 0..n-1. {} for a family with no split parameters."""
+    from safetensors import safe_open
+
+    from ..arms import _SPLIT_PARAMS, split_param
+
+    if model_type not in _SPLIT_PARAMS:
+        return {}
+    found: dict = {}
+    for fpath in files:
+        with safe_open(fpath, framework="pt") as sf:
+            for tname in sf.keys():
+                sname = to_skel(tname)
+                if sname is None or (only is not None and not sname.startswith(only)):
+                    continue
+                hit = split_param(model_type, sname)
+                if hit is not None:
+                    base, leaf, k = hit
+                    found.setdefault((base, leaf), {})[k] = (sname, int(sf.get_slice(tname).get_shape()[0]))
+    plan = {}
+    for (base, leaf), pieces in found.items():
+        ks = sorted(pieces)
+        if ks != list(range(len(ks))):
+            raise ValueError(f"checkpoint pieces of {base}.{leaf} are {ks[:8]}..., not 0..{len(ks) - 1}")
+        row = 0
+        for k in ks:
+            sname, rows = pieces[k]
+            plan[sname] = (base, leaf, k, row, rows, frozenset(ks))
+            row += rows
+    return plan
+
+
+def _stream_split_piece(model, entry, sf, tname: str, device, splitting: dict) -> None:
+    """stream_checkpoint's split-parameter half: copy checkpoint tensor
+    `tname`, piece k of a parameter stored split along rows, into its rows
+    [first, first + rows) of the parameter (_split_plan's entry), allocated
+    on `device` at its first piece; `splitting` tracks the pieces each
+    parameter has."""
+    base, leaf, k, first, rows, want = entry
+    try:
+        mod = model.get_submodule(base)
+    except AttributeError as e:
+        raise ValueError(f"checkpoint tensor {tname} has no module") from e
+    key = (base, leaf)
+    if key not in splitting:
+        if not _meta_param(mod, leaf):
+            raise ValueError(f"checkpoint tensor {tname}: {base}.{leaf} is not a parameter to fill")
+        cur = mod._parameters[leaf]
+        dst = torch.empty(cur.shape, dtype=torch.bfloat16, device=device)
+        mod._parameters[leaf] = torch.nn.Parameter(dst, requires_grad=False)
+        splitting[key] = (dst, set(), want)
+    dst, seen, _want = splitting[key]
+    t = sf.get_tensor(tname)
+    if first + rows > dst.shape[0] or tuple(t.shape[1:]) != tuple(dst.shape[1:]):
+        raise ValueError(f"checkpoint tensor {tname} is {list(t.shape)}; as rows [{first}, "
+                         f"{first + rows}) of {base}.{leaf} {list(dst.shape)} it does not fit")
+    if k == max(want) and first + rows != dst.shape[0]:
+        raise ValueError(f"the pieces of {base}.{leaf} hold {first + rows} rows, not {dst.shape[0]}")
+    # bf16 as the rest of the walk; .clone() off the mmap'd shard first
+    dst[first:first + rows].copy_(t.clone().to(device=device, dtype=torch.bfloat16))
+    seen.add(k)
+    del t
+
+
+def _pack_expert_records(model, pack_meta: dict, pack_dir: str) -> dict:
+    """{record name: codec/experts.Record} of a pack's meta.json `experts`
+    block ({} for a dense pack), each held against the tree: a record this
+    tree does not pack (swap.eligible_experts — a family this build does
+    not serve, or a transformers whose experts are not fused 3D
+    parameters), or packs at another shape, is refused by name before a
+    tensor is read. Every name must also be a pack tensor."""
+    from ..codec.experts import records_of_block
+    from ..codec.swap import eligible_experts
+
+    experts = records_of_block(pack_meta.get("experts"), pack_dir)
+    if not experts:
+        return {}
+    eligible = {r.name: r for r in eligible_experts(model)}
+    for name, rec in experts.items():
+        if name not in pack_meta.get("tensors", {}):
+            raise ValueError(f"{pack_dir}: meta.json `experts` names {name}, which is not a "
+                             "tensor of the pack")
+        mine = eligible.get(name)
+        if mine is None:
+            import transformers
+
+            raise ValueError(
+                f"{pack_dir}: an MoE pack whose expert record {name} has no fused experts "
+                f"parameter to load into here (model_type "
+                f"{getattr(model.config, 'model_type', None)!r}, transformers "
+                f"{transformers.__version__}): drinkme serves expert records of the families "
+                "codec/experts.EXPERT_FAMILIES names, on a transformers that holds experts as "
+                "fused 3D parameters")
+        if mine != rec:
+            raise ValueError(f"{pack_dir}: expert record {name} is {list(rec.shape)} per "
+                             f"meta.json, {list(mine.shape)} in this config")
+    return experts
+
+
 def build_compressed_model(repo: str, revision: str | None, pack_dir: str,
                            device: str = "cuda", rope_scaling: dict | None = None,
                            on_tensor=None, snap: str | None = None,
@@ -2907,8 +3026,10 @@ def build_compressed_model(repo: str, revision: str | None, pack_dir: str,
     Returns (model, cfg, snap, pack_meta)."""
     from transformers import AutoConfig
 
+    from ..codec.experts import RECORD_PARAMS
     from ..codec.pack import _check_format_version, iter_pack_dir
-    from ..codec.swap import make_module
+    from ..codec.swap import make_experts, make_module
+    from ..codec.swap_experts import install_shared_slot
 
     with open(os.path.join(pack_dir, "meta.json")) as f:
         pack_meta = json.load(f)
@@ -2956,18 +3077,59 @@ def build_compressed_model(repo: str, revision: str | None, pack_dir: str,
     model = skeleton(cfg, vision=vision)
     # the tree decides: a tower it does not hold has its pack tensors skipped
     skip = None if paths is None or has_vision_tower(model, cfg) else tuple(paths)
+    # an MoE pack's expert records (meta.json `experts`, codec/experts.py):
+    # each must be one this tree packs (swap.eligible_experts) at the very
+    # shape, else the pack was cut for another config or transformers
+    experts = _pack_expert_records(model, pack_meta, pack_dir)
+    by_module: dict = {}
+    for rec in experts.values():
+        by_module.setdefault(rec.module, set()).add(rec.param)
+    pending: dict = {}
 
     # -- compressed Linears, straight from the pack, one tensor at a time --
     kinds: dict = {}
     schedules: dict = {}
     for name, pack in iter_pack_dir(pack_dir, skip=skip):  # skip: the tower, not built
+        rec = experts.get(name)
+        if rec is not None:
+            # an expert record: [E*R, C], held until its module's other
+            # record arrives (they sort next to each other), then the
+            # module is built from both (swap.make_experts: a
+            # CompressedExperts over the two records)
+            if (int(pack["R"]), int(pack["C"])) != rec.stored_shape:
+                raise ValueError(f"pack tensor {name} is [{pack['R']}, {pack['C']}]; meta.json "
+                                 f"`experts` says {list(rec.stored_shape)}")
+            group = pending.setdefault(rec.module, {})
+            group[rec.param] = pack
+            if set(group) == by_module[rec.module]:
+                parent_path, _, child = rec.module.rpartition(".")
+                parent = model.get_submodule(parent_path) if parent_path else model
+                # the shared expert the records carry last: its MLP (the
+                # skeleton's, meta) goes with them, and the block runs it as
+                # slot k+1 (swap_experts.install_shared_slot)
+                shared = model.get_submodule(rec.shared) if rec.shared else None
+                new = make_experts(getattr(parent, child), group, device, shared=shared,
+                                   shared_path=rec.shared)
+                setattr(parent, child, new)
+                if shared is not None:
+                    install_shared_slot(parent, new)
+                del pending[rec.module]
+                kinds["CompressedExperts"] = kinds.get("CompressedExperts", 0) + 1
+            if on_tensor is not None:
+                on_tensor(name, pack)
+            continue
         # a ROOT-level Linear (an untied lm_head) is named "lm_head", no
         # dot (eligible_linears emits dot-free root names), so rpartition
         # hands get_submodule "" for the parent and the root is taken below
         parent_path, _, child = name.rpartition(".")
-        old = model.get_submodule(name)
+        try:
+            old = model.get_submodule(name)
+        except AttributeError:
+            old = None
         if not isinstance(old, torch.nn.Linear):
-            raise ValueError(f"pack tensor {name} is not a Linear in this config")
+            raise ValueError(f"pack tensor {name} is not a Linear in this config"
+                             + (" (named like an expert record, which meta.json's `experts` "
+                                "block does not list)" if child in RECORD_PARAMS else ""))
         # bias=None even when the Linear has one: the pack carries weights
         # only; the bias streams from the checkpoint below (bias-after-swap).
         # Empty parent_path = the root module itself (get_submodule("") does
@@ -2984,6 +3146,10 @@ def build_compressed_model(repo: str, revision: str | None, pack_dir: str,
         kinds[type(mod).__name__] = kinds.get(type(mod).__name__, 0) + 1
         if on_tensor is not None:
             on_tensor(name, pack)
+    if pending:
+        raise ValueError(f"{pack_dir}: meta.json `experts` names records the pack does not hold: "
+                         + ", ".join(f"{m}.{p}" for m in sorted(pending)
+                                     for p in sorted(by_module[m] - set(pending[m]))))
     # the boot-log line for the pack: what it is and how it is launched
     # (the profile and its launch table row, docs/pack-format.md), so a
     # served number is attributable to (pack, code) from the log alone
@@ -3011,6 +3177,13 @@ def build_compressed_model(repo: str, revision: str | None, pack_dir: str,
           f"profile {pack_meta.get('profile')} (widths "
           f"{pack_meta.get('profileWidths')}), {', '.join(f'{k} x{v}' for k, v in kinds.items())}"
           f"{'; schedule ' + sched if sched else ''}; raw tensors from {raw_from}", flush=True)
+    # an MoE pack's experts: each route and its switch, per experts family
+    # (codec/swap_experts.CompressedExperts)
+    if experts:
+        from ..codec.swap_experts import describe_routes
+
+        for line in describe_routes(model, device):
+            print(line, flush=True)
 
     # -- everything else, streamed per-tensor from the checkpoint (the same
     # `snap` the pack is bound to, resolved above): the ONE walker, shared
@@ -3109,7 +3282,7 @@ def load_compressed(repo: str, revision: str | None, pack_dir: str,
     # came from — the compressed arm's model.generation_config never saw the
     # repo's file (module docstring: skeleton() builds from AutoConfig, not
     # from_pretrained), so this is the arm that most needs the file read here.
-    gd = gen_config.load(model, snap)
+    gd = gen_config.load(model, snap, repo)
     engine = HFEngine(model, tok, model_id=repo,
                       arm="compressed", meta=meta, ctx=_ctx(cfg, ctx),
                       # the head's raw norms from the SAME snapshot (a dir is

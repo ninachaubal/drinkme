@@ -265,8 +265,8 @@ def resolve_device(torch) -> str:
     return device
 
 
-MLX_RUNTIME_NOTICE = ("[drinkme] runtime mlx: no prefix cache, so every request prefills "
-                      "its whole prompt (docs/metal.md).")
+MLX_RUNTIME_NOTICE = ("[drinkme] runtime mlx: no image input, and /sleep and /wake_up "
+                      "are not implemented (docs/metal.md).")
 
 
 def apple_silicon() -> bool:
@@ -351,35 +351,40 @@ def build_engine(repo: str, revision: str | None, pack_path: str | None, stock: 
     return engine
 
 
+def refuse_mlx_flags(rope_scaling: dict | None) -> None:
+    """The flags the MLX engine does not implement, refused by name as a
+    usage error. run() calls this before the pack step (a refused flag must
+    not cost a download or a pack), _build_engine_mlx again for callers that
+    reach it directly. (--prefix-slots is served on mlx since 1.3.0;
+    --suffix-cache is refused in _build_engine_mlx.)"""
+    if rope_scaling is not None:
+        raise exitcodes.Usage("drinkme serve: --rope-scaling is not implemented on the "
+                              "MLX engine (docs/metal.md)")
+
+
 def _build_engine_mlx(repo: str, revision: str | None, pack_path: str | None,
                       stock: bool, ctx: int | None = None,
                       prefix_slots: int | None = None,
                       rope_scaling: dict | None = None):
     """The mlx runtime's half of build_engine. The device line is printed by
     the loader itself (engine_mlx names the SoC); no SDPA announce — that
-    probe is torch's. Things the MLX engine v0 does not do are refused here
-    by name rather than accepted and ignored."""
+    probe is torch's. Things the MLX engine does not do are refused here
+    by name rather than accepted and ignored. --prefix-slots goes to the
+    loader, which charges the slots in its fit check; --ctx-checkpoints
+    reaches it as DRINKME_CTX_CHECKPOINTS (run() sets it), as on torch."""
     from .serving import suffix_cache
 
     if suffix_cache.enabled_from_env(warn=False):
         raise exitcodes.Usage("drinkme serve: --suffix-cache is not implemented on the "
-                              "MLX engine (v0 has no prefix cache to reuse — docs/metal.md)")
+                              "MLX engine (its prefix cache reuses shared prefixes only — "
+                              "docs/metal.md)")
     from .serving import engine_mlx
 
-    if prefix_slots is not None and prefix_slots not in (0, 1):
-        raise exitcodes.Usage("drinkme serve: --prefix-slots is not implemented on the "
-                              "MLX engine (v0 has no prefix cache; every request "
-                              "re-prefills — docs/metal.md)")
-    from .serving import ctx_checkpoints
-
-    if ctx_checkpoints.max_from_env() not in (0, ctx_checkpoints.DEFAULT_MAX):
-        raise exitcodes.Usage("drinkme serve: --ctx-checkpoints is not implemented on the "
-                              "MLX engine (v0 has no prefix cache to checkpoint — "
-                              "docs/metal.md)")
+    refuse_mlx_flags(rope_scaling)
     if stock:
-        return engine_mlx.load_stock_mlx(repo, revision, ctx=ctx)
+        return engine_mlx.load_stock_mlx(repo, revision, ctx=ctx, prefix_slots=prefix_slots)
     return engine_mlx.load_compressed_mlx(repo, revision, pack_path, ctx=ctx,
-                                          rope_scaling=rope_scaling)
+                                          rope_scaling=rope_scaling, prefix_slots=prefix_slots)
 
 
 def _announce_attention(engine, device: str) -> None:
@@ -726,6 +731,8 @@ def run(repo: str, revision: str | None, host: str = "127.0.0.1", port: int = DE
         return _serve(FakeEngine(model_id=repo), host, port, auth=auth,
                       advertised_ctx=advertised_ctx, served_names=names,
                       generation_profiles=profs, sleep_on_idle=idle)
+    if resolve_runtime(runtime) == "mlx":
+        refuse_mlx_flags(rope_scaling)
     # The runtime's family door, BEFORE a download or a pack (runtimes.
     # refusal_for_repo: the same predicate the no-model picker filtered
     # with, from config.json alone): a Mac asked for the 27B is told here,

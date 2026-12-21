@@ -26,20 +26,30 @@ def fits(resident_bytes: float, kv_bytes: float, budget_bytes: float,
     return (resident_bytes + kv_bytes) * headroom <= budget_bytes
 
 
-def served_resident_bytes(meta: dict, vision: bool) -> int | None:
-    """What a pack holds resident once served, from its meta.json:
-    `residentBytes`, which charges a served vision tower like any other
-    resident tensor (packed Linears at their runtime size, the rest raw),
-    less the tower's own share (the `vision` block's residentBytes, ~0.65
-    GB on Qwen3.8-27B) when the server builds no tower (`vision` False:
-    DRINKME_VISION=0). None when the pack records no residentBytes."""
+def served_resident_bytes(meta: dict, vision: bool, mapped_bytes: int = 0) -> int | None:
+    """What a pack holds once served, from its meta.json: `residentBytes`,
+    which charges a served vision tower like any other resident tensor
+    (packed Linears and expert records at their runtime size, the rest
+    raw), less the tower's own share (the `vision` block's residentBytes,
+    ~0.65 GB on Qwen3.8-27B) when the server builds no tower (`vision`
+    False: DRINKME_VISION=0), plus an MoE pack's prefill transient: one
+    experts module's records decoded to bf16 for the length of its prefill
+    forward (codec/experts.prefill_transient_bytes; 1.21 GB on
+    Qwen3-30B-A3B), which every prefill chunk pays — the fit check
+    charges it like resident bytes. Less `mapped_bytes`: what the server
+    reads from the pack's file instead of holding (a Qwen4 n-gram table
+    the loader maps, by default on Linux, serving/ngram_layout.mapped_bytes:
+    40.96 GB of Qwen4-35B-A3B's 91.6), 0 when everything is resident. None
+    when the pack records no residentBytes."""
+    from .codec.experts import prefill_transient_bytes
+
     total = meta.get("residentBytes")
     if total is None:
         return None
     block = meta.get("vision")
     if not vision and isinstance(block, dict):
         total -= int(block.get("residentBytes") or 0)
-    return int(total)
+    return int(total) - int(mapped_bytes) + prefill_transient_bytes(meta.get("experts"))
 
 
 # ------------------------------------------------------ the stock-arm fit check --

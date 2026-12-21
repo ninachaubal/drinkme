@@ -5,7 +5,8 @@ persists evicted slots to disk. Set `--prefix-slots N` or
 `DRINKME_PREFIX_SLOTS=N` (default 1; the flag wins); `0` turns the prefix
 cache off, so every request builds its own cache. An explicit slot count
 above 1 that exceeds the memory budget is refused at load; the default single
-slot only warns. The mlx runtime has no prefix reuse ([Metal](metal.md#limitations)).
+slot only warns. The mlx runtime keeps its slots in memory by the same rules, context
+checkpoints included, with no disk tier ([Metal](metal.md#prefix-cache)).
 
 When a prompt extends a cached conversation, the engine reuses its state and
 prefills the new suffix. When a prompt shares a prefix with a slot and then
@@ -37,6 +38,8 @@ Full-attention KV rewinds to that point by length. Three kinds of state
 cannot rewind: a sliding-window layer's ring (gemma-4, Muse-Glimmer), which
 shifts rows out once the window is full, and a gated-DeltaNet layer's
 recurrent and conv states (Qwen3.5), which have no sequence dimension. A
+Mamba2 mixer's conv and SSM states (Nemotron 3.5) are of the same kind, and
+the Qwen4 preview adds its PLE convolution states and QSA indexer keys. A
 context checkpoint is a snapshot of only those, taken during a prefill
 ([`serving/ctx_checkpoints.py`](../src/drinkme/serving/ctx_checkpoints.py)).
 drinkme follows llama.cpp's `--ctx-checkpoints`; the module's docstring
@@ -164,9 +167,11 @@ derivations):
   model. The no-model picker charges it only for a family it serves. The
   moves copy at most 1,024 rows of one layer at a time.
 - **Models:** the torch runtime, on caches of full-attention and
-  gated-DeltaNet layers in the Qwen3.5, Qwen3 and Qwen2 families. Refused
-  with the reason on the boot line: gemma-4 and Muse-Glimmer (their
-  sliding-window rings), other families, rotary scalings whose frequencies
+  gated-DeltaNet layers in the dense Qwen3 and Qwen2 families, Qwen3.5 and
+  the Qwen3.5 MoE. Refused with the reason on the boot line: gemma-4 and
+  Muse-Glimmer (their sliding-window rings), the `qwen3_moe` models
+  (Qwen3-30B-A3B-Instruct-2507, Marco-Nano-Instruct), Nemotron 3.5, the
+  Qwen4 preview, other families, rotary scalings whose frequencies
   depend on the sequence length, `--prefix-slots 0`, and the MLX runtime.
 - **The disk tier** never receives a slot holding reused states: not on
   eviction, not at `SIGTERM`, not at sleep. A request that reuses the slot

@@ -531,9 +531,12 @@ def test_the_engines_greedy_is_the_references(toy, spec, chunk):
     reference's greedy token for token (the slot holds every written id),
     and the count routes' prompt count is generate()'s. At window 16 the
     toy generates <|patch|> itself; the verify forwards embed it as the
-    wrapper does (mtp.trunk_ids), or n-gram leaves the reference there."""
+    wrapper does (mtp.trunk_ids), or n-gram leaves the reference there.
+    36 tokens: on transformers 5.26, whose patch embedder reads the position
+    table at (w, h), the window-16 toy's first <|patch|> is its 34th token
+    (on 5.19 it came within 10)."""
     ref, model, tok, tower = toy
-    n = 10
+    n = 36
     ids = ImagePrompt(rendered(tok, MSGS), two_images(), tower, model).ids
     want = ref_greedy(ref, ids, two_images(), n)
     if model.config.get_text_config().sliding_window == 16:

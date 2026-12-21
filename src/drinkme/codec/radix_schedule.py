@@ -257,16 +257,52 @@ TWIN_TABLES: dict = {
     "gfx1151": {cls: dict(gemv_tiles=0, gemv_warps=8) for cls in CLASSES},
 }
 
+# THE TWIN'S EXPERT ROWS: an expert record read raw (swap_experts.
+# make_experts_twin, the stock arm's experts under swap.STOCK_EXPERTS: the
+# row-group GEMV with RAW=True over [E*R, C] bf16) at the gemv schedule
+# that reads its PER-EXPERT shape fastest, where TWIN_TABLES' class row is
+# not it. Keyed by box class and the per-expert (R, C), so only measured
+# shapes have a row; any other shape takes select_twin's class row.
+#   gfx1151: bench/moe_expert_microbench.py's warp sweep (T1,
+#   Qwen3-30B-A3B-Instruct-2507's layer 24, the whole row per program, one token's 8
+#   experts, distractor mode, median of 128): gate_up [1536, 2048] 281.6 /
+#   216.4 / 225.8 us at 1 / 4 / 8 warps, down [2048, 768] 114.8 / 140.4 us at
+#   1 / 8 warps. The class row (eight warps) is 4% slow on gate_up and 22%
+#   slow on down; a twin there would flatter compressed / twin by ~11%.
+#   The Qwen3.5 MoE's (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B):
+#   bench/moe_expert_twin_rows.py (T5) over Ornith-1.5-35B-A3B's layer 20
+#   off its sip pack, one token's 8 experts and the shared expert's slot (9
+#   groups), fresh routes each step, median of 5 passes of 200: gate_up
+#   [1024, 2048] 203.2 / 158.9 / 146.8 / 150.3 us at 1 / 2 / 4 / 8 warps,
+#   down [2048, 512] 78.2 / 74.5 / 76.2 / 99.1 us. The class row is 2% slow
+#   on gate_up and 33% on down.
+#   nemotron_h's non-gated records (Nemotron-3.5-Lightning-30B-A3B):
+#   bench/nemotron_experts.py over the real layer 1's 128 experts, k = 6
+#   fresh routes a step, median of 9 passes of 200: up [1856, 2688] 261.3
+#   / 256.1 / 251.4 / 255.5 us at 1 / 2 / 4 / 8 warps, down [2688, 1856]
+#   254.5 / 256.0 / 252.0 / 255.7; a 5-pass run picked 4 warps for both
+#   too. The class row is 1.6% and 1.4% slow: inside the spread,
+#   consistent across both runs.
+EXPERT_TWIN_ROWS: dict = {
+    "gfx1151": {(1536, 2048): dict(gemv_tiles=0, gemv_warps=4),
+                (2048, 768): dict(gemv_tiles=0, gemv_warps=1),
+                (1024, 2048): dict(gemv_tiles=0, gemv_warps=4),
+                (2048, 512): dict(gemv_tiles=0, gemv_warps=2),
+                (1856, 2688): dict(gemv_tiles=0, gemv_warps=4),
+                (2688, 1856): dict(gemv_tiles=0, gemv_warps=4)},
+}
+
 # The parts each box class's rows were MEASURED on. The table is keyed by the
 # box class, so every other part of that class takes the same rows
 # unmeasured; measured_note() says so in the boot log rather than letting a
 # row measured on a Strix Halo pass for a measurement on an RX 9070.
-#   gfx1151: Strix Halo (gfx1151) and
-#            RX 7600 XT 16 GB (gfx1102) — the two
-#            AMD machines that ran the rotation protocol
+#   gfx1151: Strix Halo (gfx1151)
+#   gfx1102: RX 7600 XT 16 GB (gfx1102), its own rows (THE gfx1102 ROW above;
+#            the gfx1151 rows lost there by 4-8% a class)
 #   cuda: the five Modal cards (L4, A10, A10G, L40S, H100)
 MEASURED = {
-    "gfx1151": ("gfx1151", "gfx1102"),
+    "gfx1151": ("gfx1151",),
+    "gfx1102": ("gfx1102",),
     "cuda": ("L4", "A10", "A10G", "L40S", "H100"),
 }
 
@@ -307,7 +343,7 @@ def is_measured(box: str, arch: str | None) -> bool:
 def measured_note(box: str, arch: str | None) -> str | None:
     """None when the table's rows were measured on this part; else the
     boot-log clause naming the class that stood in — `no measured row for
-    gfx1201: the gfx1151 rows (measured on gfx1151, gfx1102) stand in`."""
+    gfx1201: the gfx1151 rows (measured on gfx1151) stand in`."""
     if is_measured(box, arch):
         return None
     measured = ", ".join(MEASURED.get(box, ()))
@@ -504,6 +540,25 @@ def select_twin(R: int, C: int, block_size: int = 1024, widths=(3, 8),
                   source="twin-table" if spec == "table" else "twin-table:" + box, mc_scalar=base.mc_scalar)
 
 
+def select_twin_expert(R: int, C: int, block_size: int = 1024, widths=(3, 8),
+                       override: str | None = None) -> Launch:
+    """select_twin for an expert record read raw, at its PER-EXPERT shape
+    [R, C]: the box class's EXPERT_TWIN_ROWS row for that exact shape when
+    it has one, else select_twin's row. Wherever select_twin falls back to
+    the compressed tensor's own row (DRINKME_TWIN_SCHEDULE=served, an
+    experiment's DRINKME_RADIX_SCHEDULE), so does this."""
+    base = select_twin(R, C, block_size, widths, override)
+    if not base.source.startswith("twin-table"):
+        return base
+    row = EXPERT_TWIN_ROWS.get(base.box_class, {}).get((int(R), int(C)))
+    if row is None:
+        return base
+    return Launch(gemv_tiles=row["gemv_tiles"], gemv_warps=row["gemv_warps"], mc_tiles=base.mc_tiles,
+                  mc_warps=base.mc_warps, shape_class=base.shape_class, family=base.family,
+                  box_class=base.box_class, source=base.source.replace("twin-table", "twin-experts", 1),
+                  mc_scalar=base.mc_scalar)
+
+
 @functools.lru_cache(maxsize=8)
 def _per_class_table(spec: str) -> dict:
     """A per-class override (module docstring): inline JSON or @path. Cached
@@ -549,6 +604,11 @@ for _table in TABLES.values():
 for _box, _rows in TWIN_TABLES.items():
     if _box not in TABLES or set(_rows) != set(CLASSES):
         raise ValueError(f"TWIN_TABLES[{_box!r}]: a known box class with a row for every shape class")
+    for _cfg in _rows.values():
+        _validate({**SPIKE, **_cfg})
+for _box, _rows in EXPERT_TWIN_ROWS.items():
+    if _box not in TWIN_TABLES:
+        raise ValueError(f"EXPERT_TWIN_ROWS[{_box!r}]: a box class with twin rows")
     for _cfg in _rows.values():
         _validate({**SPIKE, **_cfg})
 _validate(SPIKE)

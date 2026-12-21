@@ -524,6 +524,7 @@ def test_the_runtime_dict_carries_the_pad_and_the_payload_view(tmp_path):
     payload alone (radix_pack._payload), read_bytes counts the payload,
     resident_bytes counts the pad (it is resident), and a pack's
     meta.json residentBytes follows."""
+    pytest.importorskip("triton")  # the runtime dict is built by radix_ops, which imports it
     import torch
     from drinkme.codec.pack import resident_bytes
     from drinkme.codec.swap import to_device_radix

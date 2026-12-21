@@ -1,0 +1,11 @@
+This directory vendors encoding_qwen4.py from the Hugging Face repository
+Qwen/Qwen4-35B-A3B at commit 849378c8db0d4537b7c6731738147378729d8920,
+byte for byte (sha256 65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7,
+CRLF line endings as published). The repository is licensed under the Apache
+License, Version 2.0; its LICENSE file is included beside this NOTICE
+verbatim. The file carries no licence header of its own. It is not modified;
+drinkme's adapter is serving/qwen4_chat.py.
+
+  Copyright 2026 Alibaba Cloud
+  Licensed under the Apache License, Version 2.0 (the "License");
+  http://www.apache.org/licenses/LICENSE-2.0

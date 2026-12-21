@@ -228,8 +228,10 @@ MIN_WORK = 1 << 20
 MOVE_ROWS = 1024
 # text model types whose attention caches keys after transformers'
 # rotate_half rotary on the leading dims (apply_rotary_pos_emb), checked
-# against the modeling code of transformers 5.15
-FAMILIES = frozenset({"qwen3_5_text", "qwen3", "qwen2"})
+# against the modeling code of transformers 5.15; qwen3_5_moe_text (the
+# Qwen3.5 MoE's text model) against 5.19's, where its attention, rotary and
+# GatedDeltaNet are qwen3_5's line for line but for the class names
+FAMILIES = frozenset({"qwen3_5_text", "qwen3_5_moe_text", "qwen3", "qwen2"})
 # rotary types whose inverse frequencies change with the sequence length
 UNSHIFTABLE_ROPE = frozenset({"dynamic", "longrope"})
 
@@ -301,7 +303,7 @@ def unsupported(model, cache) -> str | None:
 
     kinds = cc.kinds(cache)
     odd = sorted({type(layer).__name__ for layer, k in zip(cache.layers, kinds)
-                  if k not in (cc.FULL, cc.LINEAR)})
+                  if k not in (cc.FULL, cc.LINEAR, cc.EMPTY)})
     if odd:
         return "a cache layer whose rows cannot be relocated: " + ", ".join(odd)
     if cc.FULL not in kinds:
@@ -802,6 +804,8 @@ def relocate(cache, spans, old_rows, new_rows, rotary, prefix: int,
     first first, each copied from its start. Spans are in the same order in
     the slot and the prompt and lie past the prefix in both, so a move
     lands only on rows already read or never needed."""
+    from . import ctx_checkpoints as cc
+
     full = full_layers(cache)
     if not full:
         return
@@ -826,21 +830,28 @@ def relocate(cache, spans, old_rows, new_rows, rotary, prefix: int,
                 layer.values[:, :, p + a:p + b] = v
     for layer in full:
         layer.rewind(layer.live - prefix)
+    cc.set_linear_length(cache, prefix)
 
 
 def advance(cache, n: int) -> None:
     """Take the next n rows of every full-attention layer into its live
-    window: rows `relocate` already wrote."""
+    window: rows `relocate` already wrote. The linear layers' token counts
+    follow (ctx_checkpoints.set_linear_length)."""
+    from . import ctx_checkpoints as cc
+
     for layer in full_layers(cache):
         layer.cumulative_length.add_(n)
         layer.live += n
+    cc.set_linear_length(cache, cc.length(cache))
 
 
 def restore_linear(cache, ck, recurrent: bool = True) -> None:
     """Copy a snapshot's linear-attention states back into the cache in
     place, leaving the full layers where they are (ctx_checkpoints.restore
     also rewinds those). `recurrent` False restores the conv states only,
-    keeping what was written into the recurrent states since (carry)."""
+    keeping what was written into the recurrent states since (carry). The
+    linear layers' token counts are set to where the full layers stand
+    (ctx_checkpoints.set_linear_length)."""
     from . import ctx_checkpoints as cc
 
     for i, (layer, kind) in enumerate(zip(cache.layers, cc.kinds(cache))):
@@ -851,6 +862,7 @@ def restore_linear(cache, ck, recurrent: bool = True) -> None:
                 if rec is not None and recurrent:
                     layer.recurrent_states[s].copy_(rec)
                 layer.has_previous_state[s] = prev
+    cc.set_linear_length(cache, cc.length(cache))
 
 
 def describe(p: Plan, where: str = "", moved: float | None = None,

@@ -90,3 +90,27 @@ def test_settle_never_waits_past_its_cap(monkeypatch):
 def test_settle_is_a_no_op_off_macos_or_without_vm_stat(monkeypatch):
     assert _settle(monkeypatch, [], system="Linux") == 0.0
     assert _settle(monkeypatch, [None]) == 0.0
+
+
+# --- the per-pass memory line -----------------------------------
+
+def test_the_memory_line_names_rss_and_mlxs_own_counters(monkeypatch, capsys):
+    mx = types.ModuleType("mlx.core")
+    mx.get_active_memory = lambda: 3 * 2**30
+    mx.get_cache_memory = lambda: 2**29
+    mx.get_peak_memory = lambda: 4 * 2**30
+    resets: list = []
+    mx.reset_peak_memory = lambda: resets.append(1)
+    monkeypatch.setattr(arms_mlx, "_rss_bytes", lambda: 5 * 2**30)
+    arms_mlx._log_memory(mx, "pass 1 (stock), released", reset_peak=True)
+    assert capsys.readouterr().out == ("[drinkme] memory pass 1 (stock), released: rss 5.00 GiB · "
+                                       "mlx active 3.00 GiB · cache 0.50 GiB · peak 4.00 GiB\n")
+    assert resets == [1]
+    arms_mlx._log_memory(mx, "again")
+    assert resets == [1]  # the peak is reset only when asked
+
+
+def test_the_memory_line_survives_an_mlx_without_the_counters_and_an_unreadable_rss(monkeypatch, capsys):
+    monkeypatch.setattr(arms_mlx, "_rss_bytes", lambda: None)
+    arms_mlx._log_memory(types.ModuleType("mlx.core"), "x", reset_peak=True)
+    assert capsys.readouterr().out == "[drinkme] memory x: rss ?\n"

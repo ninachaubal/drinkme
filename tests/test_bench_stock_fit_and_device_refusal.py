@@ -463,6 +463,35 @@ def test_pack_dir_refuses_a_pack_of_another_format_before_any_arm(monkeypatch, t
     assert ran == []
 
 
+def test_a_named_model_runs_when_no_menu_point_fits(monkeypatch):
+    """`drinkme bench --model X` names its own point: a menu whose automatic
+    points cannot be sized here (no local cache, the Hub not asked; the T5
+    run pointed HF_HUB_CACHE at a drive holding only the 35B-A3Bs) must not
+    refuse it as "no-ratio-model-fits", which only a bare `bench` (nothing
+    named, nothing that fits) means."""
+    from drinkme import suggest as suggest_mod
+
+    m = _model("RungA")
+    hw = _hw(device_source="table")
+    monkeypatch.setattr(bench, "detect", lambda: hw)
+    monkeypatch.setattr(bench, "gemma_gate_open", lambda: False)
+    monkeypatch.setattr(bench, "suggest", lambda *a, **k: _suggestion(ratio=None, fit=None))
+    monkeypatch.setattr(suggest_mod, "MODELS", [m])
+    from drinkme.codec import radix_pack
+
+    monkeypatch.setattr(radix_pack, "refuse_unless_encoder_available", lambda **k: None)
+    ran = []
+    monkeypatch.setattr(bench, "_run_point", lambda hw_, point, *a, **k: ran.append(point.name) or {})
+    bench.run(model_name="RungA", no_gemma=True, runtime="torch")
+    assert ran == ["RungA"]
+    ran.clear()
+    from drinkme import probe
+
+    monkeypatch.setattr(probe, "measure_bandwidth", lambda: {"read_bytes_s": 1e11, "copy_bytes_s": 1e11})
+    out = bench.run(no_gemma=True, runtime="torch")
+    assert out["incomplete"] == "no-ratio-model-fits" and ran == []
+
+
 def test_pack_dir_front_door_is_torch_free(tmp_path):
     """The refusal fires before torch is imported: the whole point of a front
     door is that a box with no accelerator environment gets the line."""

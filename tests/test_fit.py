@@ -172,3 +172,24 @@ def test_served_resident_bytes_leaves_the_vision_tower_out_only_when_images_are_
     assert served_resident_bytes(meta, False) == 700
     assert served_resident_bytes({"residentBytes": 1000}, False) == 1000
     assert served_resident_bytes({}, True) is None
+
+
+def test_served_resident_bytes_charges_an_moe_packs_prefill_transient():
+    """An MoE pack's expert records sit resident at their runtime size
+    (residentBytes); its prefill decodes one experts module's records to
+    bf16 at a time (codec/swap_experts.CompressedExperts), so the charge
+    adds the largest module's bf16 records once — Qwen3-30B-A3B's 1.21 GB."""
+    from drinkme.codec.experts import experts_block, prefill_transient_bytes, Record
+    from drinkme.fit import served_resident_bytes
+
+    recs = []
+    for L in range(48):
+        m = f"model.layers.{L}.mlp.experts"
+        recs += [Record(m, "gate_up_proj", 128, 1536, 2048), Record(m, "down_proj", 128, 2048, 768)]
+    block = experts_block(recs)
+    want = 2 * 128 * (1536 * 2048 + 2048 * 768)
+    assert prefill_transient_bytes(block) == want == 1_207_959_552
+    assert served_resident_bytes({"residentBytes": 1000, "experts": block}, True) == 1000 + want
+    assert prefill_transient_bytes(None) == 0
+    assert prefill_transient_bytes({"version": 99, "modules": {}}) == 0
+    assert served_resident_bytes({"residentBytes": 1000}, True) == 1000  # dense: unchanged

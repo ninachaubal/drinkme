@@ -192,7 +192,11 @@ def test_live_attention_masks_and_grouped_heads(monkeypatch, padded, suffix):
             assert heads == eng.model.config.num_key_value_heads
         else:
             assert not gqa
-            assert heads == eng.model.config.num_attention_heads
+            # a one-row query under a mask: transformers 5.26 folds its heads
+            # onto the key/value heads (integrations/sdpa_attention.pack_gqa)
+            # where longer queries repeat the keys and values (repeat_kv)
+            assert heads == (eng.model.config.num_key_value_heads if suffix == 1
+                             else eng.model.config.num_attention_heads)
             expected = torch.arange(n + suffix)[None, :] <= torch.arange(n, n + suffix)[:, None]
             if padded:
                 expected[:, 0] = False

@@ -15,12 +15,25 @@ CHECKPOINT_BYTES = {
     "meta-models/Muse-Glimmer-30B": 59_553_253_376,
     "ibm-granite/granite-4.2-8b": 17_583_185_920,
     "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B": 18_819_627_488,
+    # read 2026-10-23 at 489cb979 (suggest.checkpoint_bytes over the local cache)
+    "ornith-ai/Ornith-1.5-9B": 19_306_208_736,
     "Qwen/Qwen3-0.6B": 1_503_264_768,
     "Qwen/Qwen3-1.7B": 4_063_479_808,
     "Qwen/Qwen3-4B": 8_044_936_192,
     "Qwen/Qwen3-14B": 29_536_614_400,
     "Qwen/Qwen3-32B": 65_524_246_528,
     "Qwen/Qwen2.5-72B-Instruct": 145_412_407_296,
+    # read 2026-10-22 at 0d7cf239 (suggest.checkpoint_bytes over the local cache)
+    "Qwen/Qwen3-30B-A3B-Instruct-2507": 61_064_245_248,
+    # read 2026-10-23 at 10fbf86f and 995ad96e (the stash snapshots' shard headers)
+    "ornith-ai/Ornith-1.5-35B-A3B": 71_903_645_408,
+    "Qwen/Qwen3.6-35B-A3B": 71_903_645_408,
+    # read 2026-10-23 at b66c34e5 (the index's total_size, the same as Qwen3.8-27B's)
+    "bottlecapai/ThinkingCap-Qwen3.6-27B": 55_562_855_904,
+    # read 2026-10-25 at a9904d24 (the stash snapshot's shard headers, the MTP head included)
+    "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16": 65_826_538_624,
+    # read 2026-10-30 at 4ff10d07 (the index's total_size)
+    "ATH-MaaS/Marco-Nano-Instruct": 16_002_908_160,
 }
 
 # The suite's toy row, ToyModel (toy/model), which several bench tests run

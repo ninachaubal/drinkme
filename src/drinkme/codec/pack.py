@@ -41,6 +41,7 @@ import shutil
 
 import numpy as np
 
+from . import experts as _experts
 from . import identity as _identity
 from . import radix as _radix
 from . import radix_pack as _rx
@@ -313,9 +314,10 @@ def refusal_for_meta(meta: dict, path: str | None = None) -> str | None:
     refusal: a pack cut from an FP8 checkpoint (its `sourceDtype` / `dtype`
     says `fp8_e4m3`), a format version other than the one implemented (or
     none), or — at that version — a `profile` name this build does not
-    know. A tool-written meta without those fields is judged by its tensors
-    (iter_pack_dir). Keys this build does not read (a format-1 pack's
-    `method`, say) are ignored, not refused."""
+    know, or an `experts` block (an MoE pack's expert records) of a version
+    it does not read. A tool-written meta without those fields is judged by
+    its tensors (iter_pack_dir). Keys this build does not read (a format-1
+    pack's `method`, say) are ignored, not refused."""
     if is_fp8_pack_meta(meta):
         return f"{meta.get('hfRepo') or path or '<pack>'}: {FP8_REFUSAL}"
     v = meta.get("formatVersion")
@@ -324,7 +326,10 @@ def refusal_for_meta(meta: dict, path: str | None = None) -> str | None:
     prof = meta.get("profile")
     if prof is not None and prof not in _rx.PROFILES:
         return refusal_for_compression_profile(prof, path, meta.get("hfRepo"))
-    return None
+    # an MoE pack's `experts` block (expert records, codec/experts.py): one
+    # of another version is a later drinkme's, refused by name here at
+    # every door rather than misread by the loader
+    return _experts.refusal_for_experts_block(meta, path)
 
 
 def _check_format_version(meta: dict, path: str | None = None) -> int:
@@ -921,10 +926,14 @@ REMAINDER_FILE = "remainder.safetensors"
 # The small files carried along: the patterns snapshot_dir fetches beside
 # the weights (config, tokenizer, templates, generation defaults, processor
 # configs), plus the license and model card, since a self-contained pack
-# redistributes the model. Top level only; never a weight file or the
-# shard index (identity keeps the index's bytes instead).
+# redistributes the model. Top level, plus the same patterns one level down
+# in identity.EMBED_SUBFOLDERS (by name: Qwen4-35B-A3B's tokenizer-compat/,
+# its only HF tokenizer and chat template) and nowhere else; never a weight
+# file or the shard index (identity keeps the index's bytes instead).
 _EMBED_PATTERNS = ("*.json", "*.jinja", "*.txt", "*.model", "*.md", "LICENSE*", "NOTICE*")
-_EMBED_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_EMBED_BASENAME = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+_EMBED_FILE = re.compile(
+    rf"(?:(?:{'|'.join(re.escape(d) for d in _identity.EMBED_SUBFOLDERS)})/)?{_EMBED_BASENAME}\Z")
 _COPY_CHUNK = 16 << 20
 
 
@@ -954,14 +963,15 @@ def _embedded_files(path: str, meta: dict) -> dict:
 
 def _embedded_file(path: str, fn) -> str:
     """The on-disk path of one embedded file, refused BY NAME unless `fn` is
-    a bare basename that resolves inside `<pack>/checkpoint/` — the same
-    rule _tensor_file holds meta.json's tensor map to."""
+    a bare basename, or one inside an identity.EMBED_SUBFOLDERS folder, that
+    resolves to that place inside `<pack>/checkpoint/` — the same rule
+    _tensor_file holds meta.json's tensor map to."""
     if not isinstance(fn, str) or not _EMBED_FILE.fullmatch(fn):
         raise ValueError(f"{path}/meta.json: embedded file {fn!r} is not a bare file name — "
                          "refusing to open it")
     root = os.path.realpath(embedded_dir(path))
     fp = os.path.realpath(os.path.join(root, fn))
-    if os.path.dirname(fp) != root:
+    if os.path.dirname(fp) != os.path.join(root, *fn.split("/")[:-1]):
         raise ValueError(f"{path}/meta.json: embedded file {fn!r} resolves to {fp}, outside "
                          f"{EMBED_SUBDIR}/ — refusing to open it")
     return os.path.join(embedded_dir(path), fn)
@@ -1025,31 +1035,38 @@ def tied_output_weight(model) -> str | None:
 
 
 def embedded_tensor_names(snap: str, to_skel, trunk_weights: set, head_weights: set,
-                          tied: str | None = None) -> list[str]:
+                          tied: str | None = None, record_sources=frozenset()) -> list[str]:
     """The checkpoint tensors a self-contained pack must carry: exactly the
     ones the loaders read raw. `to_skel` is arms.ckpt_to_skel(cfg);
     `trunk_weights` the skeleton names (`<linear>.weight`) the trunk packed;
-    `head_weights` the checkpoint keys (`mtp.<linear>.weight`) the `mtp/`
-    sub-pack packed.
+    `head_weights` the checkpoint keys the `mtp/` sub-pack packed
+    (`mtp.<linear>.weight`, and its expert records' sources).
 
       trunk  every tensor with a place in the text skeleton that the pack
              does not carry (stream_checkpoint's rule: a packed Linear's
              weight is skipped, its bias is read)
-      head   every mtp.* tensor the head sub-pack does not carry (its norms;
-             the whole raw head when the pack has no sub-pack, which is
-             what mtp.load_head then reads)
+      head   every mtp.* tensor the head sub-pack does not carry (its norms,
+             its sub-bar Linears; the whole raw head when the pack has no
+             sub-pack, which is what mtp.load_head then reads). An MoE
+             head's expert record sources are the sub-pack's
+             (_HeadPacker.owned), so they are not carried either
 
     A tower the served tree never builds (arms._NON_TEXT_TOWERS: a
     text-config Qwen3.5 checkpoint's model.visual; `to_skel` says None) is
     not carried: no loader reads it; neither is a tied output
     embedding (`tied`, tied_output_weight), which the loaders re-tie. A
     served vision tower (arms._VISION_TOWERS) is part of the tree, so its
-    raw tensors are carried like the text model's."""
+    raw tensors are carried like the text model's. `record_sources`: the
+    checkpoint tensors the pack's expert records hold (codec/experts.
+    plan_sources' — a fused 3D tensor, or every per-expert piece of one),
+    packed like a Linear's weight and so not carried."""
     names = []
     for tname in _shard_headers(snap):
         if tname.startswith("mtp."):
             if tname not in head_weights:
                 names.append(tname)
+            continue
+        if tname in record_sources:
             continue
         sname = to_skel(tname)
         if sname is not None and sname not in trunk_weights and sname != tied:
@@ -1058,20 +1075,27 @@ def embedded_tensor_names(snap: str, to_skel, trunk_weights: set, head_weights: 
 
 
 def _embed_small_files(snap: str) -> list[str]:
+    """The small files a pack embeds, as names relative to `snap`: the top
+    level's, then each identity.EMBED_SUBFOLDERS folder's as `<folder>/<name>`."""
     import fnmatch
 
     out = []
-    for name in sorted(os.listdir(snap)):
-        if (name.endswith(".safetensors") or name == _identity.INDEX_FILE
-                or not os.path.isfile(os.path.join(snap, name))):
+    for sub in ("", *_identity.EMBED_SUBFOLDERS):
+        where = os.path.join(snap, sub)
+        if sub and not os.path.isdir(where):
             continue
-        if any(fnmatch.fnmatch(name, pat) for pat in _EMBED_PATTERNS):
-            if not _EMBED_FILE.fullmatch(name):
-                continue  # a name meta.json could not record (spaces, a leading dot)
-            if name in (_identity.EMBEDDED_IDENTITY_FILE, REMAINDER_FILE):
-                raise ValueError(f"{snap}/{name}: the checkpoint ships a file under a name the "
-                                 "embedded checkpoint reserves; cannot embed it")
-            out.append(name)
+        for base in sorted(os.listdir(where)):
+            name = f"{sub}/{base}" if sub else base
+            if (base.endswith(".safetensors") or name == _identity.INDEX_FILE
+                    or not os.path.isfile(os.path.join(where, base))):
+                continue
+            if any(fnmatch.fnmatch(base, pat) for pat in _EMBED_PATTERNS):
+                if not _EMBED_FILE.fullmatch(name):
+                    continue  # a name meta.json could not record (spaces, a leading dot)
+                if name in (_identity.EMBEDDED_IDENTITY_FILE, REMAINDER_FILE):
+                    raise ValueError(f"{snap}/{name}: the checkpoint ships a file under a name "
+                                     "the embedded checkpoint reserves; cannot embed it")
+                out.append(name)
     return out
 
 
@@ -1093,7 +1117,9 @@ def write_embedded(snap: str, dest: str, tensor_names, progress=print) -> dict:
     equals content_digest(snap). A failure raises; the caller discards
     `dest`."""
     os.makedirs(dest)
-    for name in _embed_small_files(snap):
+    small = _embed_small_files(snap)
+    for name in small:
+        os.makedirs(os.path.dirname(os.path.join(dest, name)), exist_ok=True)
         shutil.copyfile(os.path.join(snap, name), os.path.join(dest, name))
     with open(os.path.join(dest, _identity.EMBEDDED_IDENTITY_FILE), "w") as f:
         json.dump(_identity.embedded_identity_record(snap), f, indent=1)
@@ -1160,7 +1186,8 @@ def write_embedded(snap: str, dest: str, tensor_names, progress=print) -> dict:
         raise ValueError(f"embedded checkpoint digests {got[:16]}…, the source {want_digest[:16]}… "
                          "— an identity file was not carried")
 
-    files = {name: _sha256_file(os.path.join(dest, name)) for name in sorted(os.listdir(dest))}
+    files = {name: _sha256_file(os.path.join(dest, name))
+             for name in sorted([*small, _identity.EMBEDDED_IDENTITY_FILE, REMAINDER_FILE])}
     nbytes = sum(os.path.getsize(os.path.join(dest, name)) for name in files)
     progress(f"  embedded checkpoint: {len(entries)} tensors ({off / 2**20:.1f} MiB) + "
              f"{len(files) - 2} files, {nbytes / 2**20:.1f} MiB in {EMBED_SUBDIR}/")
@@ -1184,34 +1211,38 @@ def resident_bytes(runtime: dict) -> int:
 
 
 # safetensors header dtype strings -> resident width. A floating tensor's
-# resident width is ALWAYS 2 (load_compressed's raw-tensor loop converts
-# every one to bf16, `.to(dtype=bf16 if is_floating_point else None)`,
-# regardless of what it was on disk); a non-floating one keeps its own.
+# resident width is 2 (load_compressed's raw-tensor loop converts it to
+# bf16, `.to(dtype=bf16 if is_floating_point else None)`, regardless of
+# what it was on disk) unless the model class keeps it in float32
+# (serving/checkpoint.fp32_strict: 4); a non-floating one keeps its own.
 _RESIDENT_FLOAT_DTYPES = {"F64", "F32", "F16", "BF16"}
 _RESIDENT_NONFLOAT_NBYTES = {"I64": 8, "I32": 4, "I16": 2, "I8": 1,
                             "U64": 8, "U32": 4, "U16": 2, "U8": 1, "BOOL": 1}
 
 
-def raw_resident_bytes(dtype: str, shape) -> int:
+def raw_resident_bytes(dtype: str, shape, fp32: bool = False) -> int:
     """Bytes ONE raw (unpacked) checkpoint tensor costs resident, from its
     safetensors header dtype and shape: a float plane at bf16 width (every
     raw loader converts to bf16 — engines.load_compressed's raw-tensor
-    loop, engine_mlx._stream_checkpoint's astype), a non-float at its own.
-    Pure arithmetic, torch-free: the packer's measurer below and the MLX
-    loader's pre-materialisation estimate charge the same rule."""
+    loop, engine_mlx._stream_checkpoint's astype), or at float32 width with
+    `fp32` (one the model class keeps in float32, serving/checkpoint.
+    fp32_strict, which engines.stream_checkpoint holds so), a non-float at
+    its own. Pure arithmetic, torch-free: the packer's measurer below and
+    the MLX loader's pre-materialisation estimate charge the same rule."""
     n = 1
     for d in shape:
         n *= int(d)
-    width = 2 if dtype in _RESIDENT_FLOAT_DTYPES else _RESIDENT_NONFLOAT_NBYTES.get(dtype, 2)
+    width = ((4 if fp32 else 2) if dtype in _RESIDENT_FLOAT_DTYPES
+             else _RESIDENT_NONFLOAT_NBYTES.get(dtype, 2))
     return n * width
 
 
-def _raw_resident_bytes(sf, tname: str) -> int:
+def _raw_resident_bytes(sf, tname: str, fp32: bool = False) -> int:
     """raw_resident_bytes off an open safetensors file (get_slice —
     shape+dtype, zero tensor bytes touched): the same charge
     load_compressed's raw-tensor loop actually pays for it."""
     sl = sf.get_slice(tname)
-    return raw_resident_bytes(sl.get_dtype(), sl.get_shape())
+    return raw_resident_bytes(sl.get_dtype(), sl.get_shape(), fp32)
 
 
 
@@ -1222,15 +1253,40 @@ def mtp_head_names(cfg, trunk):
     family has no head. The head skeleton is built at the TRUNK's dtype, which
     is what makes swap.eligible's bf16 test mean the same thing here as it
     does at load."""
-    from ..serving.mtp import MTPHead, is_supported
-
-    if not is_supported(cfg):
+    head = _head_skeleton(cfg, trunk)
+    if head is None:
         return {}
-    text_cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
-    head = MTPHead(text_cfg, trunk)
     from .swap import eligible_linears
 
     return {f"mtp.{name}.weight": name for name, _, _, _ in eligible_linears(head)}
+
+
+def mtp_head_records(cfg, trunk) -> dict:
+    """{head-pack tensor name: codec/experts.Record} for the MTP head's expert
+    records, decided from the same zero-byte MTPHead skeleton by the rule the
+    trunk's are (swap.eligible_experts): the Qwen3.5 MoE head's one sparse
+    block, its shared expert as the records' last slot. Named by the head's
+    paths ("layers.0.mlp.experts.gate_up_proj"), as its Linears are. Empty for
+    a family whose head has no experts (the dense qwen3_5) or none at all,
+    and for a family whose head this build packs no records for
+    (_experts.HEAD_EXPERT_PARTS)."""
+    head = _head_skeleton(cfg, trunk)
+    if head is None or _experts.head_parts(head.cfg.model_type) is None:
+        return {}
+    from .swap import eligible_experts
+
+    return {r.name: r for r in eligible_experts(head)}
+
+
+def _head_skeleton(cfg, trunk):
+    """A zero-byte MTPHead for `cfg` (meta, at the trunk's dtype), or None for
+    a family serving/mtp.py has no head for."""
+    from ..serving.mtp import MTPHead, is_supported
+
+    if not is_supported(cfg):
+        return None
+    text_cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+    return MTPHead(text_cfg, trunk)
 
 
 def default_pack_dir(hf_repo: str, revision: str | None, compression_profile: str | None = None) -> str:
@@ -1334,11 +1390,34 @@ class _HeadPacker:
     The writer is created on the FIRST head tensor, never in __init__:
     is_supported(cfg) says the FAMILY can carry a head, the checkpoint says
     whether this one does, and a checkpoint that does not must leave no empty
-    sub-pack behind."""
+    sub-pack behind.
+
+    EXPERT RECORDS (the Qwen3.5 MoE head: mtp_head_records): planned from the
+    shard headers (`headers`, _shard_headers') before a byte is read, exactly
+    as the trunk's are (codec/experts.plan_sources over the head's names and
+    the family's HEAD_EXPERT_PARTS: a fused 3D tensor or per-expert pieces,
+    the shared expert's Linears as the last slot); offer() takes their
+    sources without reading them, and finish() gathers, encodes and verifies
+    each record (pack._gather_record, _pack_one) into the same writer, named
+    in mtp/meta.json's own `experts` block. A checkpoint with no mtp.*
+    tensor plans none."""
 
     def __init__(self, cfg, trunk, out: str, compression_profile: str, progress=print,
-                 replace: bool = False) -> None:
+                 replace: bool = False, headers: dict | None = None) -> None:
         self.want = mtp_head_names(cfg, trunk)
+        records = mtp_head_records(cfg, trunk)
+        head_names = {} if headers is None else {
+            t: v for t, v in headers.items() if _experts.head_name(t) is not None}
+        if records and head_names:
+            text = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+            self.sources = _experts.plan_sources(head_names, _experts.head_name, records,
+                                                 _experts.head_parts(text.model_type))
+        else:
+            # no headers to plan from (a caller that passes none packs no
+            # records), or no head in this checkpoint at all
+            records, self.sources = {}, {}
+        self.records = records
+        self.source_names = {src.tensor for srcs in self.sources.values() for src in srcs}
         self.out = mtp_pack_dir(out)  # inside the trunk's STAGING dir when fed by pack_model
         self.compression_profile, self.progress = compression_profile, progress
         self.replace = replace
@@ -1350,9 +1429,24 @@ class _HeadPacker:
         self.encode_seconds = 0.0
         self.source_dtypes: set[str] = set()  # str(torch dtype) of every tensor packed
 
+    def owned(self) -> set:
+        """The checkpoint keys the sub-pack carries: its Linears' weights and
+        every source of its expert records (embedded_tensor_names leaves them
+        out of the embedded remainder, as it leaves the trunk's)."""
+        return set(self.want) | self.source_names
+
+    def _writer(self):
+        if self.writer is None:
+            self.writer = PackWriter(self.out, list(self.want.values()) + list(self.records),
+                                     replace=self.replace)
+        return self.writer
+
     def offer(self, tname: str, sf) -> bool:
         """Consume `tname` if it belongs to the head. True = handled (the
         caller must not also pack it), False = not ours."""
+        if tname in self.source_names:
+            self._writer()
+            return True  # an expert record's rows: gathered whole in finish()
         name = self.want.get(tname)
         if name is None:
             if not tname.startswith("mtp."):
@@ -1366,8 +1460,6 @@ class _HeadPacker:
             self.unpacked_count += 1
             del w
             return True
-        if self.writer is None:
-            self.writer = PackWriter(self.out, list(self.want.values()), replace=self.replace)
         import time
 
         t0 = time.time()
@@ -1376,24 +1468,51 @@ class _HeadPacker:
         p = _pack_one(w, self.compression_profile, name=tname)
         del w
         self.encode_seconds += time.time() - t0
+        self._add(name, p)
+        self.progress(f"  packed mtp/{name}  {_describe(p)}  bpw={p['bpw']:.3f}")
+        del p
+        return True
+
+    def _add(self, name: str, p: dict) -> None:
         if _rx.is_radix_pack(p):
             self.radix_count += 1
         else:
             self.raw_fallback_count += 1
-        self.writer.add(name, p)
+        writer = self._writer()
+        writer.add(name, p)
         self.bpws.append(p["bpw"])
         self.numels.append(int(p["R"]) * int(p["C"]))
         self.bpw_by_name[name] = round(p["bpw"], 4)
         # rawBytes: what the head costs served raw at the checkpoint's own
         # width, bf16
         self.raw_bytes += 2 * p["R"] * p["C"]
-        self.packed_bytes += os.path.getsize(self.writer.file_path(name))
+        self.packed_bytes += os.path.getsize(writer.file_path(name))
         # what the fit guard will be charged, measured on the very dict the
         # loader hands CompressedLinear
         self.resident_bytes += resident_bytes(_runtime_dict(p))
-        self.progress(f"  packed mtp/{name}  {_describe(p)}  bpw={p['bpw']:.3f}")
-        del p
-        return True
+
+    def _pack_records(self, hf_repo: str) -> None:
+        """Each expert record gathered from its sources (any shards), encoded
+        and verified like a Linear's weight, one at a time."""
+        import gc
+        import time
+
+        for name in sorted(self.records):
+            rec = self.records[name]
+            t0 = time.time()
+            w = _gather_record(rec, self.sources[name], hf_repo)
+            self.source_dtypes.add(str(w.dtype))
+            p = _pack_one(w, self.compression_profile, name=f"mtp.{name}")
+            del w
+            self.encode_seconds += time.time() - t0
+            self._add(name, p)
+            self.progress(f"  packed mtp/{name}  {_describe(p)}  bpw={p['bpw']:.3f}  "
+                          f"{p['R']}x{p['C']}  ({rec.experts} experts x {rec.rows}x{rec.cols}"
+                          f"{' + the shared expert' if rec.shared else ''}, from "
+                          f"{len(self.sources[name])} checkpoint tensor"
+                          f"{'s' if len(self.sources[name]) != 1 else ''})")
+            del p
+            gc.collect()
 
     def finish(self, hf_repo: str, revision: str | None,
                source: dict | None = None) -> dict | None:
@@ -1404,6 +1523,7 @@ class _HeadPacker:
         does, so the sub-pack is bound to it the same way."""
         if self.writer is None:
             return None
+        self._pack_records(hf_repo)
         meta = {
             "module": MTP_SUBDIR,
             "hfRepo": hf_repo,
@@ -1411,7 +1531,7 @@ class _HeadPacker:
             "source": source,
             "dtype": "bf16",
             "sourceDtype": _source_dtype_meta(self.source_dtypes),  # what offer() read
-            "tensorCount": len(self.want),
+            "tensorCount": len(self.want) + len(self.records),
             "meanBpw": round(float(np.mean(self.bpws)), 3),
             "weightedBpw": round(weighted_bpw(self.bpws, self.numels), 3),  # the head's packed population
             "bpwByTensor": self.bpw_by_name,
@@ -1428,9 +1548,14 @@ class _HeadPacker:
             "rawFallbackTensorCount": self.raw_fallback_count,
             "radixEncodeSeconds": round(self.encode_seconds, 1),
         }
+        if self.records:
+            # the head's expert records, as the trunk's meta.json names its own
+            # (codec/experts.experts_block; docs/pack-format.md#expert-records)
+            meta["experts"] = _experts.experts_block(self.records.values())
         self.writer.finish(meta)
         self.progress(
-            f"   mtp head: {len(self.want)} tensors packed "
+            f"   mtp head: {len(self.want)} tensors"
+            f"{f' + {len(self.records)} expert records' if self.records else ''} packed "
             f"({self.raw_bytes / 2**20:.1f} MiB bf16 -> "
             f"{self.resident_bytes / 2**20:.1f} MiB resident, mean "
             f"{meta['meanBpw']} bpw) + {self.unpacked_count} raw "
@@ -1494,7 +1619,7 @@ def pack_mtp_head(hf_repo: str, revision: str | None = None,
     cfg = AutoConfig.from_pretrained(snap)
     model = skeleton(cfg)
     head = _HeadPacker(cfg, model, out or default_pack_dir(hf_repo, revision, compression_profile),
-                       compression_profile, progress, replace=replace)
+                       compression_profile, progress, replace=replace, headers=_shard_headers(snap))
     del model
     gc.collect()
     if not head.want:
@@ -1565,6 +1690,14 @@ def pack_model(hf_repo: str, revision: str | None = None, out: str | None = None
     that omits it owes nothing (never assert an export detail as a
     correctness property).
 
+    EXPERT RECORDS (codec/experts.py): in a family whose experts pack
+    (EXPERT_FAMILIES), every fused experts parameter swap.eligible_experts
+    names is one more pack tensor, [E*R, C], gathered from the checkpoint
+    tensors that hold its rows (the fused 3D tensor, or per-expert pieces in
+    any shards) after the shard pass, encoded and verified by _pack_one
+    like a Linear's weight, and named in meta.json's `experts` block. A
+    model without experts packs exactly as before.
+
     THE MTP HEAD (`mtp=True`): a checkpoint that carries a trained
     MTP draft head gets that head's eligible Linears packed too, into the
     `mtp/` sub-pack (see MTP_SUBDIR above) — same codec, same eligibility
@@ -1622,7 +1755,7 @@ def pack_model(hf_repo: str, revision: str | None = None, out: str | None = None
     from transformers import AutoConfig
 
     from ..arms import ckpt_to_skel, skeleton, vision_tower_paths
-    from .swap import eligible_linears
+    from .swap import eligible_experts, eligible_linears
 
     source = checkpoint_identity(snap, hf_repo)
     cfg = AutoConfig.from_pretrained(snap)
@@ -1634,17 +1767,29 @@ def pack_model(hf_repo: str, revision: str | None = None, out: str | None = None
     # checkpoint key -> pack name (identical strings; kept as a mapping
     # so the pack name stays the loader-side contract if they ever diverge)
     want = {f"{name}.weight": name for name, _, _, _ in eligible_linears(model)}
+    # the expert records (codec/experts.py): every fused experts parameter
+    # of a family EXPERT_FAMILIES names, each mapped to the checkpoint
+    # tensors that hold its rows — the fused 3D tensor or the per-expert
+    # pieces, in whatever shards — from the headers, so a checkpoint that
+    # cannot fill a record is refused before a byte is read; empty for a
+    # dense model, whose pack is 1.2.0's byte for byte
+    records = {r.name: r for r in eligible_experts(model)}
+    headers = _shard_headers(snap)
+    sources = (_experts.plan_sources(headers, to_skel, records,
+                                     _experts.family_parts(cfg.model_type)) if records else {})
+    record_sources = {s.tensor for srcs in sources.values() for s in srcs}
     # the source-dtype contract over the skeleton's EXACT eligible set (the
     # door above applied it over the header estimate): a checkpoint that
     # stores any of these as anything but BF16 is refused by name here,
     # before a shard is opened — never cast (SOURCE_DTYPE).
-    refuse_checkpoint(hf_repo, snap, eligible=lambda tname: (to_skel(tname) or "") in want)
+    refuse_checkpoint(hf_repo, snap, eligible=lambda tname: ((to_skel(tname) or "") in want
+                                                             or tname in record_sources))
     out = out or default_pack_dir(hf_repo, revision, compression_profile)
     for stale in sorted(glob.glob(f"{out}.staging-*")):
         if stale != f"{out}.staging-{os.getpid()}":
             progress(f"note: leftover staging dir from an earlier run: {stale} "
                      "— safe to delete")
-    writer = PackWriter(out, list(want.values()), replace=replace)
+    writer = PackWriter(out, list(want.values()) + list(records), replace=replace)
     head = None
     try:
         # The head's eligible Linears, from the head skeleton the loader
@@ -1652,17 +1797,22 @@ def pack_model(hf_repo: str, revision: str | None = None, out: str | None = None
         # everything but qwen3_5, so this costs those checkpoints nothing).
         # Its sub-pack is written INSIDE the trunk's staging dir, so the
         # trunk's one publishing rename carries it.
-        head = (_HeadPacker(cfg, model, writer.staging, compression_profile, progress)
+        head = (_HeadPacker(cfg, model, writer.staging, compression_profile, progress,
+                            headers=headers)
                 if mtp else None)
         tied = tied_output_weight(model)
         paths = vision_tower_paths(cfg)
         vision = None if paths is None else {"tower": paths[0], "paths": list(paths),
                                              "imageTokenId": int(cfg.image_token_id)}
+        # the raw tensors the loader holds in float32 (residentBytes)
+        from ..serving.checkpoint import fp32_strict
+
+        strict = fp32_strict(model)
         del model
         gc.collect()
         return _pack_model_into(writer, head, snap, source, want, to_skel, hf_repo,
                                 revision, compression_profile, progress, t0, embed, tied,
-                                vision)
+                                vision, records, sources, fp32_strict=strict)
     except BaseException:
         if head is not None:
             head.abort()
@@ -1780,7 +1930,14 @@ def header_eligible(name: str, shape, config: dict) -> bool:
     rule is applied to exactly what this names. check.assess estimates
     its packable mass with this; refuse_checkpoint applies the dtype rule
     with it when the caller has nothing more exact (pack_model does, and
-    checks the skeleton's own set as well)."""
+    checks the skeleton's own set as well).
+
+    And of swap.eligible_experts: in a family whose experts pack
+    (codec/experts.EXPERT_FAMILIES, by config's model_type), a fused 3D
+    experts tensor or a per-expert piece of one, cols % 4 == 0, no min-dim
+    rule (codec/experts.header_expert_eligible)."""
+    if _experts.header_expert_eligible(name, shape, config):
+        return True
     if len(shape) != 2:
         return False
     r, c = int(shape[0]), int(shape[1])
@@ -1859,9 +2016,36 @@ def _describe(p: dict) -> str:
     return "RAW (coding would expand it)"
 
 
+def _gather_record(rec, srcs, hf_repo: str):
+    """An expert record's [E*R, C] bf16 tensor on the host, its rows read
+    from the checkpoint tensors plan_sources mapped them to (each shard
+    opened once). A source stored as anything but BF16 is refused by name,
+    never cast (SOURCE_DTYPE). Peak: the record, plus one source tensor."""
+    import torch
+    from safetensors import safe_open
+
+    buf = torch.empty(rec.stored_shape, dtype=torch.bfloat16)
+    by_shard: dict[str, list] = {}
+    for src in srcs:
+        by_shard.setdefault(src.path, []).append(src)
+    for path, group in by_shard.items():
+        with safe_open(path, framework="pt") as sf:
+            for src in group:
+                t = sf.get_tensor(src.tensor)
+                if t.dtype != torch.bfloat16:
+                    seen = _SAFETENSORS_DTYPE_OF.get(str(t.dtype), str(t.dtype))
+                    raise UnsupportedCheckpoint(
+                        f"{hf_repo}: {source_dtype_refusal_reason([(src.tensor, seen)], lambda _n: True)}")
+                buf[src.first:src.stop].copy_(t.reshape(src.stop - src.first, rec.cols))
+                del t
+    return buf
+
+
 def _pack_model_into(writer, head, snap, source, want, to_skel, hf_repo, revision,
                      compression_profile, progress, t0, embed: bool = True,
-                     tied: str | None = None, vision: dict | None = None) -> str:
+                     tied: str | None = None, vision: dict | None = None,
+                     records: dict | None = None, sources: dict | None = None,
+                     fp32_strict=None) -> str:
     """pack_model's streaming body, under its transactional guard. Every
     tensor in `want` (skeleton sname -> pack name, keyed the way
     eligible_linears always has been) goes through the radix codec at
@@ -1869,7 +2053,18 @@ def _pack_model_into(writer, head, snap, source, want, to_skel, hf_repo, revisio
     names the served vision tower when the tree holds one (`tower` the ViT,
     `paths` every subtree it spans: gemma-4's projection sits beside its
     ViT): its tensors are tallied as they pass, into meta.json's `vision`
-    block."""
+    block.
+
+    `records` ({name: codec/experts.Record}) and `sources` (plan_sources'
+    {name: [Source]}): the expert records, each gathered from its sources
+    once the shard pass is done (a record's rows can span two shards),
+    encoded and verified exactly as a Linear's weight is (_pack_one), and
+    counted in every total below like one; meta.json's `experts` block
+    names them. Their sources are skipped by the shard pass.
+
+    `fp32_strict` (serving/checkpoint.fp32_strict of the skeleton, or None)
+    names the raw tensors the loader holds in float32; residentBytes
+    charges them at that width."""
     import gc
     import glob
     import time
@@ -1900,9 +2095,13 @@ def _pack_model_into(writer, head, snap, source, want, to_skel, hf_repo, revisio
     # the resident bytes the loader holds for them
     vpaths = None if vision is None else tuple(vision["paths"])
     v_count = v_packed = v_bytes = 0
+    records, sources = records or {}, sources or {}
+    record_sources = {src.tensor for srcs in sources.values() for src in srcs}
     for fpath in files:
         with safe_open(fpath, framework="pt") as sf:
             for tname in sf.keys():
+                if tname in record_sources:
+                    continue  # an expert record's rows: packed below, whole
                 sname = to_skel(tname)
                 # looked up by SKELETON name (eligible_linears')
                 name = want.get(sname) if sname else None
@@ -1916,7 +2115,8 @@ def _pack_model_into(writer, head, snap, source, want, to_skel, hf_repo, revisio
                     # exactly what load_compressed's raw-tensor loop streams.
                     consumed = head.offer(tname, sf) if head is not None else False
                     if not consumed and sname is not None:
-                        nbytes = _raw_resident_bytes(sf, tname)
+                        nbytes = _raw_resident_bytes(sf, tname, fp32_strict is not None
+                                                     and fp32_strict(sname))
                         raw_resident_bytes_total += nbytes
                         raw_tensor_count += 1
                         if vpaths is not None and under(sname, vpaths):
@@ -1949,7 +2149,32 @@ def _pack_model_into(writer, head, snap, source, want, to_skel, hf_repo, revisio
                     progress(f"  packed {name}  {_describe(p)}  bpw={p['bpw']:.3f}  {p['R']}x{p['C']}")
                 del w, p
         gc.collect()  # one shard's transients released before the next opens
-    missing = sorted(set(want.values()) - writer.written)
+    for name in sorted(records):
+        rec = records[name]
+        t_rx = time.time()
+        w = _gather_record(rec, sources[name], hf_repo)
+        source_dtypes.add(str(w.dtype))
+        p = _pack_one(w, compression_profile, name=name)
+        encode_seconds += time.time() - t_rx
+        del w
+        writer.add(name, p)
+        disk_bytes = os.path.getsize(writer.file_path(name))
+        packed_disk_bytes += disk_bytes
+        packed_resident_bytes += resident_bytes(_runtime_dict(p))
+        bpws.append(p["bpw"])
+        numels.append(int(p["R"]) * int(p["C"]))
+        if _rx.is_radix_pack(p):
+            radix_tensor_count += 1
+            radix_disk_bytes += disk_bytes
+        else:
+            raw_fallback_count += 1
+            raw_fallback_bytes += disk_bytes
+        progress(f"  packed {name}  {_describe(p)}  bpw={p['bpw']:.3f}  {p['R']}x{p['C']}"
+                 f"  ({rec.experts} experts x {rec.rows}x{rec.cols}, from "
+                 f"{len(sources[name])} checkpoint tensor{'s' if len(sources[name]) != 1 else ''})")
+        del p
+        gc.collect()  # one record's host copy and encode scratch, gone before the next
+    missing = sorted((set(want.values()) | set(records)) - writer.written)
     if missing:
         raise ValueError(
             f"checkpoint is missing {len(missing)} eligible weights the "
@@ -1970,7 +2195,7 @@ def _pack_model_into(writer, head, snap, source, want, to_skel, hf_repo, revisio
         # the profile the pack's tensors (trunk and head) are encoded at —
         # the pack's name; docs/pack-format.md
         **_profile_meta(compression_profile),
-        "tensorCount": len(want),
+        "tensorCount": len(want) + len(records),
         "meanBpw": round(float(np.mean(bpws)), 3) if bpws else None,
         # weightedBpw: total encoded payload
         # bits over total weights of the PACKED population — the trunk's
@@ -2010,6 +2235,11 @@ def _pack_model_into(writer, head, snap, source, want, to_skel, hf_repo, revisio
         # which the fit leaves out when images are off (fit.served_resident_bytes).
         meta["vision"] = {**vision, "tensorCount": v_count, "packedTensorCount": v_packed,
                           "residentBytes": v_bytes}
+    if records:
+        # an MoE pack: the expert records, by module (codec/experts.py,
+        # docs/pack-format.md#expert-records). Absent from a dense pack's
+        # meta.json, which stays 1.2.0's
+        meta["experts"] = _experts.experts_block(records.values())
     head_meta = head.finish(hf_repo, revision, source=source) if head else None
     if head_meta is not None:
         _head_meta_keys(meta, head_meta)
@@ -2017,12 +2247,15 @@ def _pack_model_into(writer, head, snap, source, want, to_skel, hf_repo, revisio
         # inside the trunk's staging dir, so the one publishing rename
         # carries it with the rest; the head's packed keys are the ones
         # _HeadPacker wrote, none when the checkpoint has no head
-        head_weights = set(head.want) if head_meta is not None else set()
+        head_weights = head.owned() if head_meta is not None else set()
         meta["embedded"] = write_embedded(
             snap, embedded_dir(writer.staging),
-            embedded_tensor_names(snap, to_skel, set(want), head_weights, tied), progress)
+            embedded_tensor_names(snap, to_skel, set(want), head_weights, tied,
+                                  record_sources=record_sources), progress)
     writer.finish(meta)
-    progress(f"-> {out}  ({len(want)} tensors: {radix_tensor_count} {compression_profile} + "
+    progress(f"-> {out}  ({len(want) + len(records)} tensors"
+             f"{f' ({len(records)} expert records)' if records else ''}: "
+             f"{radix_tensor_count} {compression_profile} + "
              f"{raw_fallback_count} raw fallback, {raw_tensor_count} raw, "
              f"{meta['weightedBpw']} bpw weighted ({meta['meanBpw']} mean over tensors), {meta['packSeconds']}s; encoder {meta['radixEncoder']}, "
              f"{meta['radixEncodeSeconds']}s encoding)")

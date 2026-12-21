@@ -189,6 +189,9 @@ def _recording_loaders(two, monkeypatch, sources: dict):
                 return types.SimpleNamespace(input_ids=_Ids())
             return types.SimpleNamespace(input_ids=[1, 2, 3])
 
+        def encode(self, text, **kw):  # the prefill passage (tokenizer_engine.encode)
+            return [1, 2, 3]
+
     def tokenizer(path, **kw):
         sources["tokenizer"] = two.snapshot_dir(path, kw.get("revision"))
         return _Tok()
@@ -305,11 +308,12 @@ def test_mlx_run_arms_hands_both_loaders_and_the_tokenizer_the_packs_bound_snaps
         sources["tokenizer"] = two.snapshot_dir(path, revision)
         return _Tok()
 
-    def stock(model_id, revision, ctx=None, snap=None):
+    def stock(model_id, revision, ctx=None, snap=None, prefix_slots=None):
         sources["stock"] = snap or checkpoint.snapshot_dir(model_id, revision)
         return _Eng()
 
-    def compressed(model_id, revision, pack_dir, ctx=None, path=None, rope_scaling=None, snap=None):
+    def compressed(model_id, revision, pack_dir, ctx=None, path=None, rope_scaling=None, snap=None,
+                   prefix_slots=None):
         import json
 
         meta = json.load(open(os.path.join(pack_dir, "meta.json")))

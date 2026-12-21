@@ -16,8 +16,15 @@ The decode is lossless and everything after it is the same source, so the
 claim is BITWISE equality of the two modules' outputs:
 
   kernels   radix_ops.gemv_fused (M=1, with and without a bias; bf16 out),
-            radix_ops.gemv (M=1, fp32 out) and radix_ops.gemv_mc (M=2..8)
-            at every launch-table row (codec/radix_schedule.TABLES: each
+            radix_ops.gemv (M=1, fp32 out), radix_ops.gemv_mc (M=2..8)
+            and radix_ops.gemv_groups (the MoE experts' row-group GEMV,
+            swap.CompressedExperts: its x shared and its x per group, the
+            shared one also against gemv_fused's own rows), and on the
+            expert widths radix_ops.gemv_grouped (the grouped route's GEMV,
+            codec/swap_experts.py THE GROUPED ROUTE: one row or two a
+            program, x by token or in sorted order, the gated act in its
+            store, chunks of the served GROUPED_MAXM and of 4) at every
+            launch-table row (codec/radix_schedule.TABLES: each
             box class's row for the tensor, via override="table=<box>"),
             the `spike` schedule, and a tiles x warps grid.
   module    the two modules' forward at this box's own table row and at
@@ -33,7 +40,21 @@ claim is BITWISE equality of the two modules' outputs:
             are not multiples of the 1024-weight block), and — with the packs present — the
             real Qwen3-8B layer-0 tensors and lm_head off the sip pack and
             layer 0 off the gulp pack (bench/parity_common.py), every
-            profile (sip, balanced, gulp) for the fixtures and synthetics.
+            profile (sip, balanced, gulp) for the fixtures and synthetics;
+            and the MoE expert records' per-expert rows (EXPERT_WIDTHS: the
+            down projections' C = 768, 512 and 704 are one ragged block,
+            aligned to radix_ops.LEAN_RAGGED_ALIGN). Run once as served
+            and once under DRINKME_RADIX_DECODER=lean (`--only experts`):
+            the second run is what radix_ops.LEAN_RAGGED_ROCM's widths rest
+            on.
+  records   the grouped route whole (GROUPED_RECORDS: each MoE model's
+            gate_up / up and down widths as records of four experts, the
+            shared expert's slot on the Qwen3.5 MoE): radix_ops.
+            experts_grouped (the fused route: plan, gate_up with the act in
+            its store, down, the combine), and for the non-gated family
+            the unfused route (two gemv_grouped launches around relu^2, the
+            torch combine), the compressed records against their twins at
+            the records' gfx1151 row and each gated row's warps.
 
 The verdict GATES the schedules a box serves (every table row and spike)
 and the twin's own rows (radix_schedule.TWIN_TABLES: the bench's twin arm
@@ -124,6 +145,44 @@ REAL_WIDTHS = {
     "qwen2.5-72b-row": ((1024, 29568),),
     "head-class": ((32768, 1024),),
 }
+# one expert's rows of an MoE expert record (codec/experts.py: [E*R, C],
+# launched at the per-expert shape class): gate_up [2I, H] and down [H, I].
+# No min-dim rule for records, so the down rows are ONE ragged block each
+# (C < 1024), aligned (C % 8 == 0): Qwen3-30B-A3B's 768, Qwen3.6-35B-A3B's
+# 512, gemma-4-26B-A4B's 704
+EXPERT_WIDTHS = {
+    "experts qwen3-30b-a3b": ((1536, 2048), (2048, 768)),
+    "experts qwen3.6-35b-a3b": ((1024, 2048), (2048, 512)),
+    "experts gemma-4-26b-a4b": ((2816, 704),),
+    # nemotron_h's non-gated records: up [I, Hin] and down [Hin, I],
+    # Lightning-30B-A3B's Hin = H = 2688 (up rows 2.625 blocks), Bolt-74B-A9B's
+    # Hin = moe_latent_size 1024 at its four I (down rows 1.5 / 2.25 / 2.5
+    # blocks, 2048 whole): ragged rows wider than one block
+    "experts nemotron-3.5-lightning": ((1856, 2688), (2688, 1856)),
+    "experts nemotron-3.5-bolt": ((1536, 1024), (1024, 1536), (2048, 1024), (1024, 2048),
+                                  (2304, 1024), (1024, 2304), (2560, 1024), (1024, 2560)),
+}
+# nemotron_h's dense Linears at ragged C: Lightning's in_proj,
+# q_proj and shared expert at H = 2688, its shared down at 3712, and a
+# head-class row at 2688 (its lm_head is [131072, 2688]); Bolt's shared
+# down at 5376
+REAL_WIDTHS["nemotron-3.5-lightning"] = ((10304, 2688), (4096, 2688), (3712, 2688), (2688, 3712), (32768, 2688))
+REAL_WIDTHS["nemotron-3.5-bolt"] = ((4096, 5376),)
+# the grouped route's records, per MoE model whose route was measured: its
+# experts' (first record, down) per-expert widths, gated or not, and whether
+# the records carry the shared expert as a last slot (codec/experts.py)
+GROUPED_RECORDS = {
+    "grouped qwen3-30b-a3b": (EXPERT_WIDTHS["experts qwen3-30b-a3b"], True, False),
+    "grouped qwen3.6-35b-a3b": (EXPERT_WIDTHS["experts qwen3.6-35b-a3b"], True, True),
+    "grouped nemotron-3.5-lightning": (EXPERT_WIDTHS["experts nemotron-3.5-lightning"], False, False),
+}
+# (tokens, experts a token routes to, chunk size): one pair a chunk, the
+# served chunk, chunks split at 4 (many per expert), and two served chunks
+# for an expert
+GROUPED_CASES = ((3, 2, 64), (8, 4, 64), (37, 4, 4), (150, 4, 64))
+# the per-tensor arm's cases: the served chunk, k = 4 (each constexpr is a
+# compile per tensor width and warp count)
+GROUPED_TENSOR_CASES = ((3, 4, 64), (8, 4, 64), (150, 4, 64))
 GRID_WARPS = (1, 2, 4, 8)  # every warp count a table row names (radix_schedule._validate's set)
 GRID_TILES = (1, 2, 4, 0)  # 0 = the whole row
 MC_GRID = ((1, 1), (1, 2), (1, 4), (2, 1), (0, 1))
@@ -157,6 +216,10 @@ def schedules(R: int, C: int, B: int, widths, grid: bool) -> list[tuple[str, dic
     for box in rs.TWIN_TABLES:  # the bench's twin arm runs here: the compressed kernels must match it
         launch = rs.select_twin(R, C, B, widths, override=f"table={box}").as_dict()
         gated.setdefault(_cfg(launch), (launch, []))[1].append(f"twin={box}")
+    for box, rows in rs.EXPERT_TWIN_ROWS.items():  # an expert record read raw (the MoE twin, stock experts)
+        if (R, C) in rows:
+            launch = rs.select_twin_expert(R, C, B, widths, override=f"table={box}").as_dict()
+            gated.setdefault(_cfg(launch), (launch, []))[1].append(f"twin-experts={box}")
     out += [("+".join(labels), launch, True) for launch, labels in gated.values()]
     if not grid:
         return out
@@ -211,6 +274,139 @@ def _compare_arm(rec: list, label: str, arm: str, fn, rt: dict, tw: dict, gated:
     return 1
 
 
+def _groups(R: int) -> tuple[int, torch.Tensor]:
+    """(rows per group, group ids) for the row-group arm over an [R, C]
+    tensor: the most groups of 2, 4 or 8 that divide R (else single rows),
+    picked out of order and one of them twice, as a token's experts are."""
+    n = next((g for g in (8, 4, 2) if R % g == 0), R)
+    rg = R // n
+    ids = [n - 1, 0, n // 2, 0] if n > 2 else [n - 1, 0, 0]
+    return rg, torch.tensor(ids, dtype=torch.int64, device=DEVICE)
+
+
+def _compare_rows(rec: list, label: str, rt: dict, x1: torch.Tensor, ids: torch.Tensor, rg: int,
+                  gated: bool) -> int:
+    """The row-group GEMV with x shared against the M=1 GEMV's own rows
+    (gemv_fused over the whole tensor, the groups' rows picked after):
+    bitwise, as bench/radix_subset_bitpin.py holds gemv_rows."""
+    a = radix_ops.gemv_groups(rt, x1, ids, rg, 0)
+    rows = (ids[:, None] * rg + torch.arange(rg, device=ids.device)[None, :]).reshape(-1)
+    b = radix_ops.gemv_fused(rt, x1, None, torch.bfloat16).reshape(-1)[rows]
+    ok, n, mad = _bits_equal(a, b)
+    if not ok:
+        rec.append({"schedule": label, "arm": "groups == gemv_fused rows", "differing": n,
+                    "max_abs_diff": mad, "gated": gated, "equal_with_fp_fusion_off": None})
+    return 1
+
+
+def _grouped_ids(n: int, T: int, k: int, seed: int) -> torch.Tensor:
+    """[T, k] distinct experts per token out of n, skewed (expert 0 is in
+    every token's set from the second on, so its run spans chunks) and
+    fixed by `seed`."""
+    g = torch.Generator().manual_seed(seed)
+    rows = []
+    for t in range(T):
+        perm = torch.randperm(n, generator=g)[:k].tolist()
+        if t and 0 not in perm:
+            perm[t % k] = 0
+        rows.append(perm)
+    return torch.tensor(rows, dtype=torch.int64, device=DEVICE)
+
+
+def _compare_grouped(rec: list, label: str, rt: dict, tw: dict, R: int, C: int, gated: bool) -> int:
+    """radix_ops.gemv_grouped over the tensor as a record of n experts of
+    rg rows (_groups' split), per GROUPED_CASES: one row a program and two,
+    x by token (and the gated act in the store, rg even) and x in sorted
+    order with the rows stored in pair order — compressed against twin."""
+    rg, _ = _groups(R)
+    n = R // rg
+    cases = 0
+    for T, k, maxm in GROUPED_TENSOR_CASES:
+        k = min(k, n)
+        ids = _grouped_ids(n, T, k, 239 + T)
+        plan = radix_ops.grouped_plan(ids, n, maxm)
+        g = torch.Generator(device=DEVICE).manual_seed(T)
+        xt = torch.randn((T, C), device=DEVICE, dtype=torch.bfloat16, generator=g)
+        xs = torch.randn((T * k, C), device=DEVICE, dtype=torch.bfloat16, generator=g)
+        tag = f"grouped T={T} k={k} m={maxm}"
+        for two in (False, True):
+            cases += _compare_arm(rec, label, f"{tag} x by token, rows {1 + two}",
+                                  lambda p, two=two: radix_ops.gemv_grouped(p, xt, plan, rg, k, False, True, False,
+                                                                            torch.bfloat16, None, two),
+                                  rt, tw, gated)
+            cases += _compare_arm(rec, label, f"{tag} x sorted, pair order, rows {1 + two}",
+                                  lambda p, two=two: radix_ops.gemv_grouped(p, xs, plan, rg, 1, True, False, False,
+                                                                            torch.bfloat16, None, two),
+                                  rt, tw, gated)
+        if rg % 2 == 0:
+            cases += _compare_arm(rec, label, f"{tag} gate",
+                                  lambda p: radix_ops.gemv_grouped(p, xt, plan, rg, k, False, True, True,
+                                                                   torch.bfloat16),
+                                  rt, tw, gated)
+    return cases
+
+
+def check_records(receipt: list, name: str, shapes, gate: bool, shared: bool, rng, g, launches,
+                  corrupt: bool = False) -> tuple[int, int]:
+    """The grouped route whole over a model's two records (GROUPED_RECORDS)
+    of four routed experts (and the shared slot): the compressed records
+    against their twins, bitwise, per GROUPED_CASES at each launch."""
+    E = 4
+    S = E + int(shared)
+    (Rg, Cg), (Rd, Cd) = shapes
+    recs, twins = {}, {}
+    for key, (Rr, Cr) in (("gu", (Rg, Cg)), ("dn", (Rd, Cd))):
+        bits = _finite_bits(rng, (S * Rr, Cr))
+        W = _bf16(bits)
+        pack = rp.pack_weight_radix(W, "sip")
+        if pack["codec"] != "radix":
+            raise Mismatch(f"{name}: the synthetic {key} record packed raw")
+        recs[key] = to_device_radix(pack, DEVICE)
+        twins[key] = to_device_twin(W, pack["widths"], DEVICE)
+    if corrupt:
+        twins["gu"]["weight"].view(torch.int16)[0, 0] ^= 0x4000
+    I, H = (Rg // 2 if gate else Rg), Cg
+    bad: list = []
+    cases = 0
+    for label, launch in launches:
+        rt = {k: dict(v, rx_launch=launch) for k, v in recs.items()}
+        tw = {k: dict(v, rx_launch=launch) for k, v in twins.items()}
+        for T, k, maxm in GROUPED_CASES:
+            ids = _grouped_ids(E, T, min(k, E), 239 + T)
+            kk = int(ids.shape[1])
+            gx = torch.Generator(device=DEVICE).manual_seed(T)
+            x = torch.randn((T, H), device=DEVICE, dtype=torch.bfloat16, generator=gx)
+            w = torch.softmax(torch.randn((T, kk), device=DEVICE, generator=gx), -1).to(torch.bfloat16)
+            sg = torch.randn((T,), device=DEVICE, generator=gx).to(torch.bfloat16) if shared else None
+
+            if gate:
+                def route(r, ids=ids, x=x, w=w, sg=sg, kk=kk, maxm=maxm):
+                    return radix_ops.experts_grouped(r["gu"], r["dn"], x, ids, w, sg, kk, I, H, E,
+                                                     torch.bfloat16, maxm)
+            else:
+                def route(r, ids=ids, x=x, w=w, kk=kk, maxm=maxm):
+                    plan = radix_ops.grouped_plan(ids, E, maxm)
+                    up = radix_ops.gemv_grouped(r["gu"], x, plan, Rg, kk, False, True, False)
+                    h = torch.square(torch.relu(up))
+                    y = radix_ops.gemv_grouped(r["dn"], h, plan, H, 1, True, False, False)
+                    return (y * w.reshape(-1, 1)).view(T, kk, H).sum(dim=1)
+            a, b = route(rt), route(tw)
+            ok, n, mad = _bits_equal(a, b)
+            cases += 1
+            if not ok:
+                bad.append({"schedule": label, "arm": f"route T={T} k={kk} m={maxm}", "differing": n,
+                            "max_abs_diff": mad, "gated": True, "equal_with_fp_fusion_off": None})
+    receipt.append({"name": name, "shapes": [list(shapes[0]), list(shapes[1])], "experts": E, "shared": shared,
+                    "gated_family": gate, "cases": cases, "mismatches": bad})
+    print(f"{'PASS' if not bad else 'FAIL'}  {name:44s} records {Rg}x{Cg} / {Rd}x{Cd} x{S} "
+          f"{cases} cases, {len(bad)} mismatched"
+          + "".join(f"\n      {m['schedule']:28s} {m['arm']:16s} {m['differing']} differ, max |d| "
+                    f"{m['max_abs_diff']:.3g}" for m in bad[:8]), flush=True)
+    del recs, twins
+    torch.cuda.empty_cache()
+    return cases, len(bad)
+
+
 def check_tensor(receipt: list, name: str, W: torch.Tensor, pack: dict, x: torch.Tensor,
                  strict: bool, grid: bool, corrupt: bool = False) -> tuple[int, int]:
     """Every schedule x arm, then the modules at this box's row. Returns
@@ -228,6 +424,7 @@ def check_tensor(receipt: list, name: str, W: torch.Tensor, pack: dict, x: torch
     x1 = x[0]
     bad: list = []
     cases = 0
+    grouped_warps: set = set()  # the grouped kernel reads only a launch's warps
     for label, launch, gated in schedules(R, C, B, pack["widths"], grid):
         g = gated or strict
         rt2, tw2 = dict(rt, rx_launch=launch), dict(tw, rx_launch=launch)
@@ -245,6 +442,18 @@ def check_tensor(receipt: list, name: str, W: torch.Tensor, pack: dict, x: torch
         for M in (2, MC_MAX):  # an fp32 activation: its 4-wide load sets the loop's layout
             cases += _compare_arm(bad, label, f"mc M={M} x fp32",
                                   lambda p, M=M: radix_ops.gemv_mc(p, x[:M].float()), rt2, tw2, g)
+        # the experts' row-group GEMV (swap.CompressedExperts): groups of rg
+        # rows picked by id, x shared (gate_up at one token) or one x row
+        # per group (down: each pair's activation)
+        rg, ids = _groups(R)
+        cases += _compare_arm(bad, label, "groups x shared",
+                              lambda p: radix_ops.gemv_groups(p, x1, ids, rg, 0), rt2, tw2, g)
+        cases += _compare_arm(bad, label, "groups x per group",
+                              lambda p: radix_ops.gemv_groups(p, x[:ids.numel()], ids, rg, rg), rt2, tw2, g)
+        cases += _compare_rows(bad, label, rt2, x1, ids, rg, g)
+        if name.startswith("experts") and gated and launch["gemv_warps"] not in grouped_warps:
+            grouped_warps.add(launch["gemv_warps"])
+            cases += _compare_grouped(bad, label, rt2, tw2, R, C, g)
     # the modules at the compressed tensor's row and at the twin's own (the
     # bench's twin arm runs there), both modules at the same one each time
     rows = {"module": rt["rx_launch"]}
@@ -310,7 +519,10 @@ def run_device(a, receipt) -> tuple[int, int]:
                                        for R, C in RAGGED]
     if not a.fixtures_only and not a.real_only:
         tensors += [(f"{model} {R}x{C}", _finite_bits(rng, (R, C)), i == 0 or a.grid == "all")
-                    for model, shapes in REAL_WIDTHS.items() for i, (R, C) in enumerate(shapes)]
+                    for model, shapes in {**REAL_WIDTHS, **EXPERT_WIDTHS}.items()
+                    for i, (R, C) in enumerate(shapes)]
+    if a.only:
+        tensors = [t for t in tensors if a.only in t[0]]
     for name, bits, grid in tensors:
         W = _bf16(bits)
         for profile in a.profiles:
@@ -321,6 +533,19 @@ def run_device(a, receipt) -> tuple[int, int]:
                 continue
             c, b = check_tensor(receipt["tensors"], f"{name}", W, pack, _x(int(pack["C"]), g),
                                 a.strict, grid, corrupt)
+            corrupt = False
+            cases, bad = cases + c, bad + b
+    if not a.fixtures_only and not a.real_only:
+        for name, (shapes, gate, shared) in GROUPED_RECORDS.items():
+            if a.only and a.only not in name and a.only != "experts":
+                continue
+            seen, launches = set(), []
+            for R, C in shapes:  # each record's gated rows' warps: the grouped kernel reads only the warps
+                for label, launch, gated in schedules(R, C, 1024, (3, 8), False):
+                    if gated and launch["gemv_warps"] not in seen:
+                        seen.add(launch["gemv_warps"])
+                        launches.append((f"w{launch['gemv_warps']} ({label})", launch))
+            c, b = check_records(receipt["tensors"], name, shapes, gate, shared, rng, g, launches, corrupt)
             corrupt = False
             cases, bad = cases + c, bad + b
     if not a.no_real:
@@ -590,6 +815,8 @@ def main() -> int:
     ap.add_argument("--no-real", action="store_true", help="skip the real Qwen3-8B tensors (no packs here)")
     ap.add_argument("--fixtures-only", action="store_true", help="fixtures only (a quick run)")
     ap.add_argument("--real-only", action="store_true", help="the real pack tensors only (--real-arms)")
+    ap.add_argument("--only", default=None,
+                    help="the synthetic tensors whose name holds this text (e.g. `experts`)")
     ap.add_argument("--grid", choices=("some", "all"), default="some",
                     help="the tiles x warps grid on the fixtures and one tensor per model (some) or every tensor")
     ap.add_argument("--profiles", nargs="*", default=list(PROFILES))
@@ -617,7 +844,8 @@ def main() -> int:
     receipt = {"gate": "radix twin bit-pin", "device": torch.cuda.get_device_name(0),
                "torch": torch.__version__, "triton": triton.__version__, "box_class": rs.box_class(),
                "fp_fusion": radix_ops.FUSION, "strict": a.strict, "selftest": a.selftest,
-               "profiles": a.profiles, "launch_table": rs.TABLES, "tensors": []}
+               "profiles": a.profiles, "launch_table": rs.TABLES, "only": a.only,
+               "decoder_env": os.environ.get(radix_ops.DECODER_ENV, ""), "tensors": []}
     t0 = time.perf_counter()
     status = 1
     try:

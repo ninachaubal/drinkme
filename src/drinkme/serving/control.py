@@ -7,9 +7,13 @@ one of those markers is a special token in gemma's vocab, and the serve
 loop decoded with `skip_special_tokens=True` before the tool scanner
 looked. The client got `call:get_weather{city:Hilo}` as prose, a
 `thought` channel as more prose, and a hallucinated answer after it,
-because nothing ended the turn at the call's close. Qwen's `<tool_call>`
-and `<think>` survive only because Qwen's vocab adds them as PLAIN-TEXT
+because nothing ended the turn at the call's close. Qwen3.x's `<tool_call>`
+and `<think>` survive only because its vocab adds them as PLAIN-TEXT
 tokens (special=False); the scanners were never told the difference.
+Qwen4-35B-A3B's vocab makes the same four strings special, and the same
+bug followed on its first GPU run (the whole turn in `reasoning_content`):
+the `qwen-xml` row declares them, and resolving per vocab keeps Qwen3.x's
+set empty.
 
 Two things, both read off the row (tool_formats.ToolFormat.control_tokens)
 and resolved against THIS tokenizer at engine construction:
@@ -46,9 +50,9 @@ and resolved against THIS tokenizer at engine construction:
      call: gemma's template renders parallel calls back to back) continues
      the turn and anything else — the family's own end-of-calls EOS, or
      hallucinated prose — ends it, that token unemitted, exactly as at EOS.
-     A row whose close marker is plain text (Qwen's `</tool_call>`) resolves
-     to no stop at all; Qwen ends its calls on its own EOS and that path is
-     untouched.
+     A close marker that is plain text in this vocab (Qwen3.x's
+     `</tool_call>`) resolves to no stop at all; Qwen3.x ends its calls on
+     its own EOS and that path is untouched.
 
 Pure over the tokenizer's vocabulary: no torch, no model. Every engine
 resolves at construction, beside the capability probe.

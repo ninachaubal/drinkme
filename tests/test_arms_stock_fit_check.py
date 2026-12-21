@@ -15,6 +15,7 @@ test_bench_record_shape.py's `_assigned_dict_keys` style.
 from __future__ import annotations
 
 import ast
+import os
 import pathlib
 
 import pytest
@@ -29,6 +30,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 # ----------------------------------------------------- live_available_bytes --
 
 
+@pytest.mark.skipif(not os.path.exists("/proc/meminfo"), reason="Linux only: reads /proc/meminfo")
 def test_live_available_bytes_unified_reads_proc_meminfo():
     avail = arms.live_available_bytes("unified")
     assert avail is not None and avail > 0  # a real Linux box always has this

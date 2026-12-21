@@ -58,8 +58,8 @@ version-carrying segments (drinkme, then the runtime), every kernel segment is
 version wherever that implementation has one:
 
 ```
-drinkme <semver> / torch <version>[+<accel tag>] / deltanet <fla <ver> | torch | none> / conv <fla <ver> | torch | none> / narrow-gemv <triton | torch> / stock-gemv <mv | linear | triton> / raw-gemv <twin | stock>[ / decode <eager | cudagraph>]
-drinkme <semver> / mlx <version>
+drinkme <semver> / torch <version>[+<accel tag>] / deltanet <fla <ver> | torch | none> / conv <fla <ver> | torch | none> / narrow-gemv <triton | torch> / stock-gemv <mv | linear | triton> / raw-gemv <twin | stock>[ / decode <eager | cudagraph>[ / stock-experts <gemv | grouped_mm | batched_mm | eager>][ / fused <norm | attn | moe | deltanet | mamba>[+...]][ / mamba-prefill <fla <ver> | torch>][ / experts <grouped | pair>][ / qsa <batched | reference>][ / ngram <mapped | device>]]
+drinkme <semver> / mlx <version>[ / experts <grouped | long | transient>][ / head radix]
 ```
 
 The torch form's kernel segments come from the routing record the arms agreed
@@ -78,8 +78,51 @@ Linears at or above it that the compressed and twin arms hold (a tied
 `lm_head`): `twin` for the twin arm's Triton GEMV, `stock` for the
 `stock-gemv` call. The decode segment names the step path the decode figures
 ran on (a replayed CUDA graph, or eager); a record without it decoded eager.
+On an MoE model only, the stock-experts segment follows it and names what the
+stock arm's BF16 experts ran: `gemv` for the twin arm's row-group GEMV over
+the raw experts at decode (transformers' forward over the same weights at
+prefill), or the transformers experts implementation (`grouped_mm`,
+`batched_mm`, `eager`). The fused segment follows, only when any ran: the
+fused decode kernels every arm ran, joined by `+` in the order `norm`, `attn`,
+`moe`, `deltanet`, `mamba` (docs/serve-kernels.md, "Fused decode kernels"); a
+record without it fused nothing. The mamba-prefill segment follows, on a
+model with Mamba2 mixers only: the mixers' prefill convolution and chunked
+scan every arm ran — fla's causal conv and `chunk_simple_gla` with fla's
+version, or transformers' torch references (docs/serve-kernels.md, "Mamba2
+prefill"). It does not pair with the deltanet and conv segments, which stay
+DeltaNet's. Reading rule: an absent mamba-prefill segment means the model has
+no Mamba2 mixers; a Mamba model's record from a drinkme release before the
+segment existed ran the torch references; `mamba-prefill none` appears only
+on records written between its introduction and the segment becoming
+Mamba-only. On an MoE model only, the experts segment follows, after
+mamba-prefill when there is one: the route the
+compressed and twin arms' experts took below the transient switch, `grouped`
+for the pairs sorted by expert and each expert's rows decoded once per chunk
+of its tokens, `pair` for the per-pair row-subset GEMVs (docs/serve-kernels.md,
+"MoE experts"); an MoE record without it ran the per-pair GEMVs. On a
+Qwen4 model only (`qwen4_exp` or `qwen4_moe`), the qsa segment follows: the
+route of its QSA (sparse attention) indexer, `batched` for drinkme's batched
+indexer (`serving/qsa.py`), `reference` for transformers' indexer loop
+(`DRINKME_QSA=reference`). On a model with a PLE n-gram table only
+(`qwen4_exp` or `qwen4_moe`), the ngram segment follows, last: where every
+arm held the table, `mapped` for its rows read per lookup from the
+checkpoint file, `device` for a parameter on the device
+(`DRINKME_NGRAM_TABLE`, docs/models.md, "Qwen4's n-gram table"). A string
+without it is a model without the table, or a Qwen4 record written by a
+1.3.0 development build before the segment existed, which held the table on
+the device unless that run set `DRINKME_NGRAM_TABLE=mapped`.
 The runtime version is `torch.__version__` verbatim, accelerator tag included.
-The mlx form stops at the runtime; `environment.platform` says `metal`. For
+The mlx form names the runtime (`environment.platform` says `metal`) and, on
+an MoE model only, `experts`: the route the compressed and twin arms' experts
+took below the transient switch — `grouped` for the pairs sorted by expert and
+each expert's rows decoded once per chunk of at most 32 pairs (the experts
+kernels on Metal), `long` for the same with chunks of up to 256 pairs whose
+rows are decoded once for all of them (the long program, on GPUs with neural
+accelerators), or `transient` with that route off, the records decoded whole
+to BF16 for mlx-lm's `gather_mm` (docs/metal.md, "MoE on Metal"). Then, last,
+`head radix` when the compressed arm's tied embedding table was coded at load
+with the pack's codec and its output head ran the radix GEMV; a record without
+it ran the raw table's matmul (docs/metal.md, "The coded tied head"). For
 example, `drinkme 1.0.0 / torch 2.12.0a0+rocm7.13.0a20260411 / deltanet fla
 0.5.2 / conv fla 0.5.2 / narrow-gemv triton / stock-gemv triton / raw-gemv twin`
 is a hybrid model on fla's kernels under ROCm on gfx1151, and `drinkme 1.0.0

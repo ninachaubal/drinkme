@@ -13,6 +13,9 @@
   sampling.py  pure logits -> token sampling + stop-sequence scanning
   constrain.py the exact grammar constraint behind response_format
   template.py  chat templating over tokenizer.apply_chat_template
+  tokenizer_engine.py
+               text -> ids for every family: toks where its load-time
+               probes equal the HF tokenizer's ids, the HF tokenizer otherwise
   detok.py     incremental detokenization: prefix diff + grapheme hold-back
   think.py     the think channel: reasoning split off content, incrementally
   tools.py     tool calling over Qwen's <tool_call> blocks, both directions
@@ -22,6 +25,12 @@
                context checkpoints (llama.cpp's --ctx-checkpoints): a slot
                is reused up to a prefix a prompt shares with it, from a
                snapshot of the state a rewind by length cannot reach
+  prefix_slots.py
+               the prefix slot and the picker both runtimes keep their
+               slots by, torch- and mlx-free
+  prefix_mlx.py
+               the MLX engine's cache surfaces for its prefix slots: mlx-lm's
+               caches rewound by length and checkpointed by reference
   sleep.py     sleep/wake: park a loaded model in host RAM and resume it
                instead of tearing the process down
   kernel_route.py

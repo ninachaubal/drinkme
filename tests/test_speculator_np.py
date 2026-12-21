@@ -514,13 +514,17 @@ def test_off_and_constrained_requests_decode_serially(monkeypatch):
     assert sp.maybe_speculate(ToyTrunk(), object(), GREEDY, plan).mode == "mtp"
 
 
-def test_a_pinned_depth_past_the_ceiling_is_kept_and_said(monkeypatch, capsys):
+def test_a_pinned_depth_past_the_ceiling_is_held_to_it_and_said(monkeypatch, capsys):
     monkeypatch.setenv("DRINKME_MTP_DEPTH", "9")
     monkeypatch.delenv("DRINKME_SPEC", raising=False)
     spec_env._warned.discard("deepk")
-    plan = sp.plan_from_env(True, 7, lambda k: f"depth {k} is past the window")
-    assert plan.depth == 9
-    assert "depth 9 is past the window" in capsys.readouterr().err
+    plan = sp.plan_from_env(True, 7, lambda k: f"depth {k} is past the window.")
+    assert plan.depth == 7
+    assert "depth 9 is past the window. Using depth 7." in capsys.readouterr().err
+    # without a caller's line, the reader says it in its own words
+    spec_env._warned.discard("deepk")
+    assert sp.plan_from_env(True, 7).depth == 7
+    assert "DRINKME_MTP_DEPTH=9 is past this engine's deepest draft depth, 7" in capsys.readouterr().err
 
 
 def test_the_summary_line_reads_the_stats():

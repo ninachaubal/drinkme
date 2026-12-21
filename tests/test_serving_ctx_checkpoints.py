@@ -443,6 +443,10 @@ def _same_state(a, b):
             for s in la.conv_states:
                 assert torch.equal(la.conv_states[s], lb.conv_states[s]), i
                 assert torch.equal(la.recurrent_states[s], lb.recurrent_states[s]), i
+            # transformers 5.26's token count, which Cache.get_seq_length
+            # reads off layer 0 and the text positions follow
+            assert int(la.cumulative_length_linear) == int(lb.cumulative_length_linear), i
+    assert int(a.get_seq_length()) == int(b.get_seq_length())
 
 
 @pytest.mark.parametrize("window", [16, 64, 512])
@@ -472,6 +476,59 @@ def test_a_restored_deltanet_cache_is_the_cache_that_stopped_there(qwen_toy):
         prefill.run(model, ids, 50, cache, "cpu", 0)
         cc.restore(cache, snap)
     _same_state(cache, _cache_after(model, eng, ids[:50]))
+
+
+def test_a_restored_deltanet_cache_counts_the_tokens_it_holds(qwen_toy):
+    """A restore to 50 after the cache went on to 80: every linear layer's
+    count (transformers 5.26's cumulative_length_linear, which
+    Cache.get_seq_length reads off layer 0 and the text positions follow)
+    is 50, where the full layers stand."""
+    model, tok, _head, _cfg = qwen_toy
+    eng = engine(model, tok)
+    ids = [(3 + 7 * i) % 96 for i in range(80)]
+    cache = _cache_after(model, eng, ids[:50])
+    with torch.inference_mode():
+        snap = cc.snapshot(cache, task=1)
+        prefill.run(model, ids, 50, cache, "cpu", 0)
+        assert int(cache.get_seq_length()) == 80
+        cc.restore(cache, snap)
+    linear = [layer for layer, k in zip(cache.layers, cc.kinds(cache)) if k == cc.LINEAR]
+    assert linear and cc.kinds(cache)[0] == cc.LINEAR
+    assert [int(layer.cumulative_length_linear) for layer in linear] == [50] * len(linear)
+    assert int(cache.get_seq_length()) == cc.length(cache) == 50
+
+
+def test_a_nemotron_h_cache_is_checkpointed_and_restores_its_count():
+    """nemotron_h's MoE and MLP blocks hold no cache: transformers 5.26
+    gives each a DummyLayer (5.19 an empty LinearAttentionLayer), which
+    checkpoints read as EMPTY, so the Mamba2 hybrid is checkpointed as
+    before instead of turning checkpoints off. A restore to 6 after the
+    cache went on to 11 is the cache that stopped at 6, and every Mamba2
+    layer counts 6 (cumulative_length_linear, which Cache.get_seq_length
+    reads off layer 0)."""
+    from drinkme.serving.kvcache import LiveStaticCache
+
+    from test_cudagraph_policy import toy_nemotron_h
+
+    model = toy_nemotron_h()
+    ids = torch.randint(0, 128, (1, 11), generator=torch.Generator().manual_seed(1))
+
+    def cache_after(n):
+        cache = LiveStaticCache(config=model.config, max_cache_len=64)
+        with torch.inference_mode():
+            model(ids[:, :n], past_key_values=cache, use_cache=True)
+        return cache
+
+    cache = cache_after(6)
+    assert cc.kinds(cache) == [cc.LINEAR, cc.EMPTY, cc.FULL, cc.LINEAR, cc.EMPTY]
+    assert cc.supported(cache) and cc.needs_checkpoints(cache)
+    with torch.inference_mode():
+        snap = cc.snapshot(cache, task=1)
+        model(ids[:, 6:], past_key_values=cache, use_cache=True)
+        assert int(cache.get_seq_length()) == 11
+        cc.restore(cache, snap)
+    _same_state(cache, cache_after(6))
+    assert int(cache.get_seq_length()) == cc.length(cache) == 6
 
 
 def test_the_kinds_the_families_carry(gemma_toys, qwen_toy):

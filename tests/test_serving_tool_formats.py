@@ -447,7 +447,19 @@ def test_atem_declares_its_message_markers_and_addressed_messages():
     assert row.message_open == "<|start|>assistant"
 
 
-@pytest.mark.parametrize("name", [n for n in ROW_NAMES if n not in ("gemma", "atem")])
+def test_qwen_xml_keeps_qwen4s_four_special_tags():
+    """Qwen4-35B-A3B's vocab makes `<tool_call>`, `</tool_call>`, `<think>`
+    and `</think>` special ids; Qwen3.x's makes them plain text, and resolves
+    to nothing (tests/test_serving_control.py, on the real cached vocabs).
+    The real-tokenizer test is tests/test_serving_qwen4_dialect.py. The think
+    tags stay Qwen's."""
+    row = tf.row("qwen-xml")
+    assert row.control_tokens == ("<tool_call>", "</tool_call>", "<think>", "</think>")
+    assert (row.think_open, row.think_close, row.think_channel) == ("<think>", "</think>", None)
+    assert (row.message_open, row.recipient_open, row.message_body) == (None, None, None)
+
+
+@pytest.mark.parametrize("name", [n for n in ROW_NAMES if n not in ("gemma", "atem", "qwen-xml")])
 def test_every_other_row_declares_nothing_today(name):
     """The empty columns ARE today's behaviour: no kept ids, the Qwen think
     tags, the exact old decode. A row that gains control tokens moves out of

@@ -83,6 +83,20 @@ class Model:
     # support from, so the no-model picker can filter the menu with no
     # config on disk (a row without one is treated as an unknown family).
     model_type: str | None = None
+    # Sampling this row serves when its checkpoint ships no
+    # generation_config.json (serving/gen_config.load): SampleParams field
+    # names (gen_config.SAMPLING_FIELDS). Under the checkpoint's file, the
+    # user's --profile and the request; over drinkme's built-in default.
+    sampling: tuple[tuple[str, float], ...] | None = None
+
+
+def sampling_default(hf_repo: str) -> dict:
+    """The menu row's sampling default for `hf_repo`, {} for a repo with none
+    (or not on the menu)."""
+    for m in MODELS:
+        if m.hf_repo == hf_repo and m.sampling:
+            return dict(m.sampling)
+    return {}
 
 
 @dataclass(frozen=True)
@@ -199,7 +213,11 @@ def sizes(m: Model, profile: str | None = None, vision: bool = True,
     if est is None:
         return None
     meta, where = _pack_meta(m, est.profile, pack_dir)
-    resident = served_resident_bytes(meta, vision) if meta is not None else None
+    from .serving.ngram_layout import mapped_bytes
+
+    # an n-gram table the loader will map (ngram_layout.placement) is not resident
+    resident = (served_resident_bytes(meta, vision, mapped_bytes(where))
+                if meta is not None else None)
     if resident is None:
         return est
     return Sizes(est.bf16_gb, resident / GB, est.profile, where)
@@ -270,6 +288,15 @@ def unsized_note(rows: list[Model]) -> str:
 # suggest()/serve_pick() never read list position — both filter and re-sort
 # by each row's sizes (`sizes`) — so reordering here is pure curation with
 # zero effect on which model a budget actually picks.
+# Ornith's model card ("Recommended sampling parameters", precise coding
+# tasks), served only where the checkpoint ships no generation_config.json
+# (serving/gen_config.load): Ornith-1.5-9B ships none; Ornith-1.5-35B-A3B
+# ships one (temperature 1.0, top_p 0.95, top_k 20), which wins. The card's
+# min_p=0.0, presence_penalty=0.0 and repetition_penalty=1.0 are the no-op
+# values; drinkme has no min_p, and the other two are SampleParams' own
+# defaults, so only these three are carried.
+ORNITH_SAMPLING = (("temperature", 0.6), ("top_p", 0.95), ("top_k", 20))
+
 MODELS = [
     # The showcase model: hybrid DeltaNet 27B, validated on a Strix Halo
     # (Ryzen AI Max+ 395) — the stock A/B, tools, think and MTP.
@@ -295,6 +322,29 @@ MODELS = [
     # "qwen-xml", and a get_weather request on Strix Halo came back
     # as a parsed tool_calls, finish_reason "tool_calls". Not auto_eligible.
     Model("MiMo-V2.6-Distill-Qwen-9B", "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B", "2367e865d009c13ac81713a2878291d33ab28177", model_type="qwen3_5"),
+    # Coverage tier: ornith-ai's Ornith-1.5-9B (MIT), a coding and agent
+    # model on the Qwen3.5-9B architecture (hybrid DeltaNet, its MTP head in
+    # the checkpoint), every tensor stored BF16 (Qwen3.5-9B keeps A_log and
+    # the gated norms F32). Packed, verified upstream and served on the M6
+    # mini's mlx runtime (2026-10-23): MTP on, thinking split into
+    # reasoning_content, tool calls in qwen-xml, the format its template
+    # writes back. It ships no generation_config.json, so the card's sampling
+    # (temperature 0.6, top_p 0.95, top_k 20 for coding) is not the served
+    # default; the row carries the card's coding set as its sampling default
+    # (ORNITH_SAMPLING). auto_eligible (Nina, 2026-10-23): it takes Qwen3-8B's
+    # seat on 16-24 GB budgets.
+    Model("Ornith-1.5-9B", "ornith-ai/Ornith-1.5-9B", "489cb97981b8654bcfcf30ce1f94ed1b62e07b53", auto_eligible=True, model_type="qwen3_5", sampling=ORNITH_SAMPLING),
+    # Coverage tier: BottleCap AI's ThinkingCap-Qwen3.6-27B (Apache-2.0, its
+    # card and LICENSE), Qwen3.6-27B post-trained (a LoRA, merged) to think
+    # about half as long; its tensors have Qwen3.8-27B's names, shapes and
+    # dtypes (the base's MTP head ships in model-base-aux.safetensors). The
+    # checkpoint ships a generation_config.json (temperature 1.0, top_p 0.95,
+    # top_k 20), so the row carries no sampling default. The repo is gated on the
+    # Hub (a request form; not `gated=True`, which is the gemma gate probe).
+    # Not auto_eligible. Its sibling ThinkingCap-Qwen3.8-27B is PolyForm Small
+    # Business 1.0.0 plus a personal-use grant, terms the Qwen3.8-27B row
+    # (Apache-2.0) does not carry, and has no row.
+    Model("ThinkingCap-Qwen3.6-27B", "bottlecapai/ThinkingCap-Qwen3.6-27B", "b66c34e5b51cd07f1cab1ce23f568fbc06bd50ea", model_type="qwen3_5"),
     # The rest of the spine, by size.
     Model("Qwen3-0.6B", "Qwen/Qwen3-0.6B", None, auto_eligible=True, model_type="qwen3"),
     Model("Qwen3-1.7B", "Qwen/Qwen3-1.7B", "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e", auto_eligible=True, model_type="qwen3"),
@@ -302,6 +352,42 @@ MODELS = [
     Model("Qwen3-14B", "Qwen/Qwen3-14B", None, auto_eligible=True, model_type="qwen3"),
     Model("Qwen3-32B", "Qwen/Qwen3-32B", None, auto_eligible=True, model_type="qwen3"),
     Model("Qwen2.5-72B", "Qwen/Qwen2.5-72B-Instruct", "495f39366efef23836d0cfae4fbe635880d2be31", auto_eligible=True, model_type="qwen2"),
+    # The first MoE row: 128 experts, 8 routed, 48 layers, 61.1 GB bf16 of
+    # which 58.0 GB are experts, served off expert records
+    # (docs/pack-format.md#expert-records). Its compressed arm is a pack on
+    # disk only (`bench --pack-dir`: the in-memory arm packs Linears, not
+    # records). Benched, and its parity gate passed (docs/bench.md#moe-models);
+    # not auto_eligible: it runs when named.
+    Model("Qwen3-30B-A3B-Instruct-2507", "Qwen/Qwen3-30B-A3B-Instruct-2507", "0d7cf23991f47feeb3a57ecb4c9cee8ea4a17bfe", model_type="qwen3_moe"),
+    # The Qwen3.5 MoE (qwen3_5_moe): 256 experts, 8 routed, 40 layers on the
+    # hybrid DeltaNet trunk, a sigmoid-gated shared expert served as each
+    # record's last slot (codec/experts.py), a vision tower served, an MTP
+    # head served from the pack's mtp/ sub-pack (AUTO loads it on gfx1151
+    # only: serving/mtp.FAMILY_TARGETS). 71.9 GB bf16, packs only on disk as
+    # above. Benched, and its parity gate passed on both checkpoints
+    # (docs/bench.md#moe-models); not auto_eligible: it runs when named.
+    # DeepReinforce's coding model, licence MIT per its model card's front
+    # matter (the repo ships no LICENSE file; the card's license_link 404s).
+    Model("Ornith-1.5-35B-A3B", "ornith-ai/Ornith-1.5-35B-A3B", "10fbf86fed7ecee4a061f8b499a618f46001cac1", model_type="qwen3_5_moe", sampling=ORNITH_SAMPLING),
+    # The same architecture from Qwen, Apache-2.0 (its card and LICENSE).
+    Model("Qwen3.6-35B-A3B", "Qwen/Qwen3.6-35B-A3B", "995ad96eacd98c81ed38be0c5b274b04031597b0", model_type="qwen3_5_moe"),
+    # Nemotron 3.5 (nemotron_h): 23 Mamba2, 23 MoE and 6 attention layers;
+    # 128 non-gated relu2 experts, 6 routed by a sigmoid router, and a shared
+    # expert packed as two Linears; an MTP head carried raw and not served.
+    # 65.8 GB bf16, packs only on disk as above. Licence OpenMDW-1.1 (its
+    # card's front matter; the repo's LICENSE holds the full text, which a
+    # pack embeds). Its generation_config.json carries its sampling. Not
+    # auto_eligible.
+    Model("NVIDIA-Nemotron-3.5-Lightning-30B-A3B", "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+          "a9904d24bcc1d289a1950fa9d2b978c47cf903b9", model_type="nemotron_h"),
+    # The small qwen3_moe that fits a 32 GB Mac resident beside its own BF16
+    # arm (16.0 GB bf16; the sip pack 11.4 GB resident): 232 experts of 384,
+    # 8 routed, 28 layers, upcycled from Qwen3-0.6B by AIDC-AI's ATH-MaaS.
+    # Licence Apache-2.0 per its card's front matter (the repo ships no
+    # LICENSE file). The mlx runtime's MoE bring-up model (docs/metal.md,
+    # "MoE on Metal"); packs only on disk as above. Not auto_eligible.
+    Model("Marco-Nano-Instruct", "ATH-MaaS/Marco-Nano-Instruct", "4ff10d07e506d5d492a70b1d3be1a4e2ee6a1823",
+          model_type="qwen3_moe"),
 ]
 
 

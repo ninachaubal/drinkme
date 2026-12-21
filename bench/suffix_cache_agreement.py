@@ -67,7 +67,8 @@ def main(argv=None) -> int:
     if not snaps:
         raise SystemExit(f"{a.model} is not in the HF cache (this script never downloads)")
     tok = AutoTokenizer.from_pretrained(snaps[0])
-    model = AutoModelForCausalLM.from_pretrained(snaps[0], dtype=torch.float32).eval()
+    model = AutoModelForCausalLM.from_pretrained(snaps[0], dtype=torch.float32,
+                                                 use_kernels=False).eval()  # arms.load_cpu: no Hub kernels
     for p in model.parameters():
         p.requires_grad_(False)
     os.environ[sc.ENV] = "1"

@@ -151,11 +151,11 @@ def checkpoint_key(name: str) -> str:
     wrapped spelling arms._TEXT_WRAP undoes at load (Qwen3.8-27B ships its
     text weights as model.language_model.* and the pack calls them
     model.*), else the one index key that ends in `.name.weight`."""
-    from drinkme.arms import _TEXT_WRAP
+    from drinkme.arms import _TEXT_WRAP, text_wraps
     key = name + ".weight"
     if key in _SAFE_INDEX:
         return key
-    for ckpt_prefix, skel_prefix in _TEXT_WRAP.values():
+    for ckpt_prefix, skel_prefix in (pair for mt in _TEXT_WRAP for pair in text_wraps(mt)):
         if name.startswith(skel_prefix):
             cand = ckpt_prefix + name[len(skel_prefix):] + ".weight"
             if cand in _SAFE_INDEX:
@@ -304,6 +304,9 @@ def rotation(fns, passes: int, settle_s: float = 0.3, prime: bool = False):
 
 
 def wall_bytes_s(path="verification/parity/wall.json") -> int:
+    if not Path(path).is_file():
+        raise SystemExit(f"{path} not found: run bench/roofline_wall.py first (it writes the wall record; "
+                         "verification/ is untracked, so a fresh clone has none)")
     report = json.loads(Path(path).read_text())
     if report["verdict"] != "PASS":
         raise ValueError(f"{path} is not a PASS record")

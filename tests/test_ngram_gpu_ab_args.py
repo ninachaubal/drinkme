@@ -186,6 +186,28 @@ def test_draft_vocab_arms_carry_their_subset(ab):
             ab.parse_args(["--arms", f"off,{bad}"])
 
 
+def test_depth_arms_pin_the_mtp_depth_per_request(ab, monkeypatch):
+    cfg = ab.parse_args(["--arms", "off,mtp@1,mtp@4,mtp"])
+    assert [ab.needs_head(a) for a in cfg["arms"]] == [False, True, True, True]
+    assert [ab.arm_depth(a) for a in cfg["arms"]] == [None, 1, 4, None]
+    for bad in ("mtp@", "mtp@0", "mtp@x"):
+        with pytest.raises(SystemExit, match="unknown arm"):
+            ab.parse_args(["--arms", f"off,{bad}"])
+
+    class Engine:
+        mtp_head = None
+        _spec_plan = _mtp_depth = "cached"
+
+    monkeypatch.setenv("DRINKME_SPEC", "auto")
+    monkeypatch.setenv("DRINKME_MTP_DEPTH", "9")
+    e = Engine()
+    ab.set_spec(e, "mtp@2")
+    assert (os.environ["DRINKME_SPEC"], os.environ["DRINKME_MTP_DEPTH"]) == ("mtp", "2")
+    assert e._spec_plan is None and e._mtp_depth is None
+    ab.set_spec(e, "mtp")
+    assert os.environ["DRINKME_SPEC"] == "mtp" and "DRINKME_MTP_DEPTH" not in os.environ
+
+
 def test_set_spec_puts_each_arms_projection_on_the_head_and_takes_it_off(ab, monkeypatch):
     class Head:
         draft_proj = "stale"
@@ -202,3 +224,19 @@ def test_set_spec_puts_each_arms_projection_on_the_head_and_takes_it_off(ab, mon
         ab.set_spec(e, arm)
         assert os.environ["DRINKME_SPEC"] == spec and e.mtp_head.draft_proj == proj, arm
         assert e._spec_plan is None and e._mtp_depth is None
+
+
+def test_sample_parses_a_model_cards_settings(ab):
+    assert ab.parse_args([])["sample"] is None
+    assert ab.parse_args(["--sample", "0.6,0.95,20"])["sample"] == (0.6, 0.95, 20)
+    for bad in ("0.6,0.95", "hot,1,0", "0,1,0"):
+        with pytest.raises(SystemExit):
+            ab.parse_args(["--sample", bad])
+
+
+def test_draft_vocab_arms_can_pin_a_depth(ab):
+    cfg = ab.parse_args(["--arms", "off,mtp-dv=96000@2,mtp-dv=96000"])
+    assert [ab.arm_depth(a) for a in cfg["arms"]] == [None, 2, None]
+    assert [ab.dv_spec(a) for a in cfg["arms"][1:]] == ["96000", "96000"]
+    with pytest.raises(SystemExit, match="unknown arm"):
+        ab.parse_args(["--arms", "off,mtp-dv=96000@x"])

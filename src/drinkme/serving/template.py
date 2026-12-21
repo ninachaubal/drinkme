@@ -2,7 +2,7 @@
 
 A thin adapter over tokenizer.apply_chat_template — the template itself is
 the model family's, shipped with the tokenizer, and we do not re-implement
-it. Three accommodations the raw call lacks:
+it. Four accommodations the raw call lacks:
 
   1. Families with no system role (gemma) RAISE on {"role": "system"}. The
      community convention is to fold the system text into the first user
@@ -24,6 +24,20 @@ it. Three accommodations the raw call lacks:
      Nothing here is ambient: no thread-local, no context variable
      — what a caller gets is a function of what it
      passed.
+  4. The rendered string is encoded by the tokenizer's engine
+     (serving/tokenizer_engine.py: toks where its load-time probes equal
+     this tokenizer's ids, else the HF tokenizer), not inside
+     apply_chat_template. A tokenizer without an engine attached (the
+     suite's fakes), an HF engine, and a render with one of
+     apply_chat_template's tokenizing arguments keep the one
+     apply_chat_template(tokenize=True) call.
+
+One family renders without its template: Qwen4-35B-A3B's tokenizer is
+remote code, and its compat Jinja template, rendered to one string and
+tokenized whole, lets message text become control tokens and merges BPE
+across segment edges. Its tokenizer (serving/qwen4_chat.py) carries the
+model's own chat encoder, and render_prompt routes to it; no other
+family's call changes.
 
 Unit-tested against a fake tokenizer; no download, no network.
 """
@@ -32,6 +46,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from . import tokenizer_engine
+from .qwen4_chat import CHAT_ATTR, Qwen4Chat
 from .think import OPENS as THINK_OPENS
 
 # apply_chat_template arguments this module supplies itself: a request's
@@ -121,32 +137,58 @@ def render_prompt(tokenizer, messages: list[dict], add_generation_prompt: bool =
                   template_kwargs: dict | None = None,
                   tools: list | None = None) -> Prompt:
     """messages -> Prompt(ids, opens_think) via the tokenizer's own chat
-    template. `template_kwargs` are passed through as given — the caller
-    has already merged its layers (effective_kwargs).
+    template, encoded by its engine (accommodation 4). `template_kwargs`
+    are passed through as given — the caller has already merged its
+    layers (effective_kwargs).
 
     On a template error with a system message present, folds and retries
-    (accommodation 1 above). Any other failure propagates — a broken
-    template must not degrade into a silently different prompt.
+    (accommodation 1 above, apply_template). Any other failure propagates
+    — a broken template must not degrade into a silently different prompt.
 
     `tools` (OpenAI tool definitions) passes through to apply_chat_template
     only when non-empty — the template renders them (Qwen3 does natively);
     absence must leave the call byte-identical to a tool-less prompt."""
     kw = dict(template_kwargs or {})
+    chat = getattr(tokenizer, CHAT_ATTR, None)
+    if isinstance(chat, Qwen4Chat):
+        # the model's own chat encoder (serving/qwen4_chat.py): it renders a
+        # system turn natively, so there is no fold to retry with
+        ids = chat.render(messages, add_generation_prompt=add_generation_prompt,
+                          tools=tools or None, **kw)
+        return Prompt(ids, _ends_open_think(tokenizer, ids))
     if tools:
         kw["tools"] = tools
+    engine = tokenizer_engine.attached(tokenizer)
+    if engine is not None and engine.encodes_rendered(kw):
+        # accommodation 4: the template renders to a string, the engine
+        # encodes it (serving/tokenizer_engine.py); apply_chat_template's
+        # own tokenize=True is the same encode of the same string, which
+        # the engine's load-time probes checked for this tokenizer
+        text = apply_template(tokenizer, messages, add_generation_prompt, kw, tokenize=False)
+        ids = engine.encode(text, add_special_tokens=False)
+    else:
+        out = apply_template(tokenizer, messages, add_generation_prompt, kw, tokenize=True)
+        # transformers 5 hands back a BatchEncoding from tokenize=True; this
+        # function's declared contract is the ids, so unwrap rather than making
+        # every caller know the transformers version.
+        ids = out if isinstance(out, list) else out["input_ids"]
+    # accommodation 3: whether THIS prompt left a think block open, for
+    # whoever has to route the tokens that answer it (serving/think.py)
+    return Prompt(ids, _ends_open_think(tokenizer, ids))
+
+
+def apply_template(tokenizer, messages: list[dict], add_generation_prompt: bool, kw: dict,
+                   tokenize: bool):
+    """apply_chat_template, and on a template error with a system message
+    present, the folded messages once more (accommodation 1). Any other
+    failure propagates — a broken template must not degrade into a
+    silently different prompt."""
     try:
-        out = tokenizer.apply_chat_template(
-            messages, add_generation_prompt=add_generation_prompt, tokenize=True, **kw)
+        return tokenizer.apply_chat_template(
+            messages, add_generation_prompt=add_generation_prompt, tokenize=tokenize, **kw)
     except Exception:
         folded = fold_system(messages)
         if folded is messages:  # nothing to fold -> the failure is real
             raise
-        out = tokenizer.apply_chat_template(
-            folded, add_generation_prompt=add_generation_prompt, tokenize=True, **kw)
-    # transformers 5 hands back a BatchEncoding from tokenize=True; this
-    # function's declared contract is the ids, so unwrap rather than making
-    # every caller know the transformers version.
-    ids = out if isinstance(out, list) else out["input_ids"]
-    # accommodation 3: whether THIS prompt left a think block open, for
-    # whoever has to route the tokens that answer it (serving/think.py)
-    return Prompt(ids, _ends_open_think(tokenizer, ids))
+        return tokenizer.apply_chat_template(
+            folded, add_generation_prompt=add_generation_prompt, tokenize=tokenize, **kw)

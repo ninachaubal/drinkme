@@ -141,10 +141,8 @@ def test_prefill_prompt_is_deterministic_and_exactly_the_requested_length():
     prefill_tok_s comparable across tokenizers with different piece counts
     for the same passage."""
     class _StubTok:
-        def __call__(self, text, add_special_tokens=False):
-            class _Enc:
-                input_ids = list(range(len(text.split())))
-            return _Enc()
+        def encode(self, text, add_special_tokens=False):
+            return list(range(len(text.split())))
 
     tok = _StubTok()
     ids_a = arms.build_prefill_ids(tok, length=37)
@@ -260,8 +258,12 @@ def _per_token(packed: int, raw: int, row: int = 2048) -> dict:
 
 def _build_record(monkeypatch, no_gemma=True) -> dict:
     """A torch record through the real bench.run, on a Linux host (pinned:
-    on a Mac bench.run resolves the mlx runtime and runs the mlx arms)."""
+    on a Mac bench.run resolves the mlx runtime and runs the mlx arms, and
+    bench._engine_env reads a torch with MPS as platform metal)."""
+    import torch
+
     pin_linux_host(monkeypatch)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
     monkeypatch.setattr(bench, "detect", _fake_hw)
     monkeypatch.setattr(bench, "suggest", lambda *a, **k: _fake_suggestion())
     monkeypatch.setattr(arms, "run_arms", lambda *a, **k: _fake_raw())

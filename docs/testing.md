@@ -67,6 +67,13 @@ Graphics)`, or `drinkme lane: cpu (torch sees no CUDA or ROCm device;
 accelerator, never beside a server someone is using; `flock` waits for
 other GPU work that takes the same lock.
 
+The command leaves `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL` as the shell
+has it. On the ROCm parts AOTriton classifies experimental the variable
+changes which kernel SDPA runs ([attention setup](rocm.md#attention-setup)),
+and torch reads it once per process, so a test whose answer depends on it
+starts a pytest of its own for each setting: `test_moe_mtp.py`'s
+speculative-verify tests run that way.
+
 A release runs both lanes, and so does a change in the serving loop, kernel
 or image-input rows of [checks by change type](checks.md). On a Strix Halo
 (gfx1151, 2026-10-16) the GPU lane took 11 minutes and skipped 28 tests: the
@@ -101,6 +108,34 @@ in `test_serving_vision_attention.py`, `test_serving_glimmer_vision.py` and
 `test_serving_glimmer_channel.py`; Qwen3.8-27B's video config, template and
 tokenizer in `test_serving_video.py`) skip on a machine whose Hugging Face
 cache lacks them, naming the missing revision. They never download.
+
+`test_qwen4_chat.py` runs on a toy tokenizer everywhere; its tests over the
+real Qwen4-35B-A3B `tokenizer-compat/` skip, naming the revision, when the
+cache lacks it, and its toks tests skip where toks cannot be used (not
+installed on a platform with no toks wheel), naming the
+reason. `test_tokenizer_engine.py`'s real-toks tests skip the same way;
+its other tests use a stand-in `toks` and run everywhere.
+
+`DRINKME_REQUIRE_TOKS=1` turns each of those toks skips into a failure
+(`tests/fixtures.skip_without_toks`). Set it on the release checklist's
+runs on a supported Python and platform, where a toks skip would mean the
+default dependency did not install:
+
+```sh
+DRINKME_REQUIRE_TOKS=1 DRINKME_NO_AUTO_DEPS=1 HIP_VISIBLE_DEVICES='' CUDA_VISIBLE_DEVICES='' \
+  OMP_NUM_THREADS=4 DRINKME_HOME=$(mktemp -d) \
+  .venv/bin/python -m pytest -q tests/test_tokenizer_engine.py tests/test_qwen4_chat.py
+```
+`test_serving_qwen4_dialect.py` uses the same two tokenizers and skips its
+real-tokenizer half the same way.
+
+No test builds the project. `test_tokenizer_engine.py` checks the one setting
+a build has failed on (`allow-direct-references`, which hatchling requires
+for toks' URL dependency), and the release checklist builds the wheel once:
+
+```sh
+uv build --wheel --out-dir "$(mktemp -d)"
+```
 
 The video tests that decode (`test_serving_video.py`,
 `test_serving_video_prompt.py`, the video halves of

@@ -8,7 +8,8 @@ get_safetensors_metadata — per-tensor dtype/shape, zero weight bytes).
 
 The check PREDICTS, pack PROVES: the estimate below approximates which
 tensors the swap will touch (codec/pack.header_eligible: 2D, shape gates,
-minus embeddings and a tied head — the SAME predicate refuse_checkpoint
+minus embeddings and a tied head, plus the MoE expert tensors of a family
+whose experts pack as records — the SAME predicate refuse_checkpoint
 applies at every loader's door), and the source-dtype contract over them is
 the same function too (codec/pack.source_dtype_refusal_reason: an eligible
 tensor stored as anything but BF16 refuses the checkpoint by name); the
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .codec.experts import header_expert_eligible
 from .codec.pack import (checkpoint_refusal_reason, header_eligible, source_dtype_refusal_reason,
                          unsupported_format)
 
@@ -140,12 +142,14 @@ def assess(repo: str, revision: str | None, config: dict,
     notes: list[str] = []
     packable = 0
     n_pack = 0
+    n_expert = 0
     for name, (dtype, shape) in tensors.items():
         if not header_eligible(name, shape, config):
             continue  # a checkpoint that omits a tied lm_head owes nothing
                       # (never assert an export detail as a correctness property)
-        packable += 2 * int(shape[0]) * int(shape[1])
+        packable += 2 * math.prod(int(x) for x in shape)
         n_pack += 1
+        n_expert += header_expert_eligible(name, shape, config)
     if n_pack == 0:
         return Verdict(repo, revision, False,
                          "no tensors pass the shape gates (2D BF16, cols%4==0, "
@@ -164,10 +168,16 @@ def assess(repo: str, revision: str | None, config: dict,
             pass  # no transformers here (pure-pack machine) — not the check's call
 
     est = packable * PACKED_RATIO + (total - packable)
-    # 3D bf16 tensors are not Linears, so they ride raw. Name what they are:
-    # [C, 1, K] is a depthwise conv's weight (a dense hybrid's DeltaNet
-    # conv1d), anything else a fused or MoE expert layout.
-    three_d = [s for d, s in tensors.values() if d == _BF16 and len(s) == 3]
+    if n_expert:
+        # an MoE family whose experts pack (codec/experts.EXPERT_FAMILIES):
+        # its fused 3D or per-expert tensors become expert records
+        notes.append(f"{n_expert} MoE expert tensors pack as expert records")
+    # other 3D bf16 tensors are not Linears, so they ride raw. Name what they
+    # are: [C, 1, K] is a depthwise conv's weight (a dense hybrid's DeltaNet
+    # conv1d), anything else a fused or MoE expert layout of a family whose
+    # experts this build does not pack.
+    three_d = [s for n, (d, s) in tensors.items()
+               if d == _BF16 and len(s) == 3 and not header_eligible(n, s, config)]
     conv = sum(1 for s in three_d if s[1] == 1)
     if conv:
         notes.append(f"{conv} conv weights [C, 1, K] ride raw")
@@ -218,6 +228,7 @@ def _check(repo: str, revision: str | None = None) -> Verdict:
     try:
         from huggingface_hub import get_safetensors_metadata, hf_hub_download
         from huggingface_hub.errors import (EntryNotFoundError, GatedRepoError,
+                                            LocalEntryNotFoundError,
                                             NotASafetensorsRepoError,
                                             RepositoryNotFoundError)
     except ImportError as e:  # pragma: no cover
@@ -235,6 +246,11 @@ def _check(repo: str, revision: str | None = None) -> Verdict:
     except RepositoryNotFoundError:
         return Verdict(repo, revision, False, "repo not found on HF (typo, or "
                          "private without a token)")
+    except LocalEntryNotFoundError as e:
+        # the Hub could not be asked (HF_HUB_OFFLINE, no connection) and the
+        # cache does not hold config.json at this revision: the checker
+        # failed, not the repo. A subclass of EntryNotFoundError, so first.
+        raise CheckUnavailable(f"could not reach HF for config.json: {e}")
     except EntryNotFoundError:
         return Verdict(repo, revision, False, "no config.json — not a "
                          "transformers-loadable checkpoint")

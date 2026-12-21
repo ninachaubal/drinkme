@@ -32,7 +32,10 @@ Three stages, and the seam between them:
    Then comes `load()` (a GIF or animated WebP/PNG yields its first frame),
    `ImageOps.exif_transpose`, and `convert("RGB")`. This is transformers'
    `image_utils.load_image`, so an RGBA image's alpha is dropped, not
-   composited.
+   composited. A colour key (a PNG's tRNS, which `convert("RGB")` keeps
+   in `info`) is then composited onto white, as the processors'
+   `do_convert_rgb` step does from transformers 5.26
+   (`image_transforms.convert_to_rgb`).
 3. THE ARCHITECTURE'S PREPROCESSOR, looked up in a registry by the
    checkpoint's `model_type`. It turns the RGB image into `pixel_values` and
    a `grid_thw`, and it can also plan the same image from its header alone
@@ -568,12 +571,19 @@ def _oriented_size(im: Image.Image, image: EncodedImage) -> tuple[int, int]:
 def decode(image: EncodedImage, *, where: str) -> Image.Image:
     """EncodedImage -> an RGB PIL image, oriented. This is transformers'
     load_image (exif_transpose, then convert("RGB")) with the bomb guard in
-    front. A GIF or animated WebP/PNG gives its first frame."""
+    front, then its processors' convert_to_rgb (transformers 5.26: a colour
+    key the RGB image still carries, a PNG's tRNS, composited onto white;
+    after convert("RGB") there is no alpha band left to composite). A GIF
+    or animated WebP/PNG gives its first frame."""
     im = _open(image, where)
     try:
         im.load()
         im = ImageOps.exif_transpose(im)
-        return im if im.mode == "RGB" else im.convert("RGB")
+        im = im if im.mode == "RGB" else im.convert("RGB")
+        if im.info.get("transparency") is not None:
+            white = Image.new("RGBA", im.size, (255, 255, 255, 255))
+            im = Image.alpha_composite(white, im.convert("RGBA")).convert("RGB")
+        return im
     except Exception as e:  # noqa: BLE001 — untrusted bytes: any decoder failure is a 400
         raise ImageError(where, "image_decode",
                          f"could not decode the {image.format.upper()} image "
@@ -1070,6 +1080,15 @@ def _qwen3_5(cfg: dict | None) -> QwenVLPreprocessor | None:
     return None if cfg is None else QwenVLPreprocessor.from_config("qwen3_5", cfg)
 
 
+@register("qwen3_5_moe")
+def _qwen3_5_moe(cfg: dict | None) -> QwenVLPreprocessor | None:
+    # The Qwen3.5 MoE (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B) carries qwen3_5's
+    # vision tower under its own class names (transformers 5.19's
+    # modeling_qwen3_5_moe: Qwen3_5MoeVisionModel, identical to
+    # Qwen3_5VisionModel but for the names) and the same Qwen3VLProcessor.
+    return None if cfg is None else QwenVLPreprocessor.from_config("qwen3_5_moe", cfg)
+
+
 # ---------------------------------------------------------- gemma-4 -------
 
 # The soft-token budgets Gemma4ImageProcessorPil accepts for its
@@ -1457,11 +1476,13 @@ MIN_ROWS = 256
 
 # The attention classes bounded_attention replaces, by architecture.
 _BOUNDED_TYPES = {"qwen3_5": ("Qwen3_5VisionAttention",),
+                  "qwen3_5_moe": ("Qwen3_5MoeVisionAttention",),
                   "gemma4": ("Gemma4VisionAttention",),
                   "muse_glimmer": ("MuseGlimmerVisionAttention",)}
 # The patch embeddings route_patch_embed replaces, by architecture: a Conv3d
 # whose kernel IS its stride, over input already cut into patches.
-_PATCH_EMBED_TYPES = {"qwen3_5": ("Qwen3_5VisionPatchEmbed",)}
+_PATCH_EMBED_TYPES = {"qwen3_5": ("Qwen3_5VisionPatchEmbed",),
+                      "qwen3_5_moe": ("Qwen3_5MoeVisionPatchEmbed",)}
 
 
 def enabled_from_env() -> bool:
@@ -1590,16 +1611,19 @@ def glimmer_patch_embed(module, pixel_values, grid_thw=None, **kwargs):
     operation, with the dtype read off the position table, which a served
     tree holds in the same dtype (bf16). Pinned equal to the stock forward
     and, packed, to transformers' get_image_features
-    (tests/test_serving_glimmer_vision.py). transformers 5.19's forward:
+    (tests/test_serving_glimmer_vision.py). transformers 5.26's forward:
     the position table resampled through vision_utils' shared
     interpolation helper (taps on axis 1, the module's own mode, corners
-    and padding)."""
+    and padding), the grid handed over as (t, w, h): patch (h, w) reads
+    the table at (w, h), as the reference code's
+    `meshgrid(pos_h, pos_w, indexing="xy")` into `grid_sample` does (5.19
+    passed (t, h, w), which differs on a grid that is not square)."""
     from transformers.vision_utils import get_vision_interpolation_indices_and_weights
 
     target_dtype = module.position_embedding_table.weight.dtype
     embeddings = module.patch_embedding(pixel_values.to(dtype=target_dtype))
     interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
-        grid_thw, num_grid_per_side=module.num_grid_per_side, mode=module.interpolation_mode,
+        grid_thw[:, [0, 2, 1]], num_grid_per_side=module.num_grid_per_side, mode=module.interpolation_mode,
         align_corners=module.interpolation_align_corners, spatial_merge_size=1,
         padding=module.interpolation_padding, kwargs=kwargs)
     pos_embeds = (module.position_embedding_table(interp_indices)

@@ -25,7 +25,12 @@ migration ([pack format](pack-format.md)). A format 2 would ship as 2.0.0,
 and every pack would be rebuilt with `drinkme pack --model <repo> --replace`.
 
 A change to the tensor encoding or to an existing `meta.json` field is a new
-format. Launch schedules are chosen at load and never stored in a pack, so a kernel
+format. A minor may add an optional `meta.json` block that earlier 1.x
+releases do not read: an MoE pack's `experts` block (1.3.0, with
+`minDrinkme`) is one. Drinkme 1.2.0 and earlier cannot serve an MoE pack:
+they fail at its first expert record, a pack tensor that is not a Linear.
+Dense packs are unchanged byte for byte
+([expert records](pack-format.md#expert-records)). Launch schedules are chosen at load and never stored in a pack, so a kernel
 or schedule change needs no re-pack
 ([launch schedule](pack-format.md#the-launch-schedule)).
 
@@ -129,4 +134,6 @@ adds these:
   in `build_points.py`, `identityOf` and `identityKey` in `site/index.html`,
   and `cell_key` in the aggregator change together.
   `tests/test_site_points.py` runs the page's grouping block under Node, and
-  the aggregator has its own tests (`site/aggregator/tests`).
+  the aggregator has its own tests (`site/aggregator/tests`), which bare
+  `pytest` does not collect: install `site/aggregator/requirements-test.txt` and
+  run `pytest site/aggregator/tests`.

@@ -52,12 +52,24 @@ the mode the engine actually reported per request, not the mode we asked for.
         --model Qwen/Qwen3.8-27B --revision 1d4bf0f2ff60 --stock \\
         --arms off,mtp --prompts chat,code --reps 3 --json /tmp/ngram_ab_27b_bf16.json
 
+THE DEPTH ARMS. An arm `mtp@<k>` (or `mtp-dv=<K>@<k>`) is the MTP head at draft depth k (a
+DRINKME_MTP_DEPTH value, 1 up to the fused window's depth, mtp.FUSED_M_MAX - 1):
+the depth is read once per engine with the plan, so set_spec drops both and
+sets it per request; `mtp` is the default depth (mtp.DEFAULT_DEPTH). The
+engine's per-position counters (Speculator.stats: drafted_at / accepted_at)
+ride in each cell's `spec`.
+
 THE DRAFT-VOCAB ARMS. An arm `mtp-dv=<K|path>` (a DRINKME_MTP_DRAFT_VOCAB
 value) is the MTP head drafting over that subset (serving/draft_vocab.py),
 installed on the resident head before each of its requests and taken off
 again before every other arm's, so `mtp` and any number of subsets run on
 one build. The engine serves `mtp` for each; the receipt's `draft_vocab`
 says what each arm drafted over.
+
+SAMPLED. `--sample T,TOP_P,TOP_K` samples every request at those settings
+(a model card's defaults, say) with seed 235 + rep, so the speculating arms
+run rejection sampling (serving/speculative.py) and the cells' acceptance
+is the sampled one; identity against `off` is then not expected.
 
 REPS AND PROMPTS. `--prompts a,b` runs only those prompts (names from PROMPTS
 below; default all four), in the order given. `--reps N` builds the engine
@@ -98,13 +110,37 @@ from agreement import PickTap, fork  # noqa: E402
 
 USAGE = ("usage: ngram_gpu_ab.py [--model REPO] [--revision SHA] [--pack DIR] "
          "[--stock] [--arms a,b] [--prompts a,b] [--reps N] [--tokens N] "
-         "[--ctx N] [--ngram-min N] [--json PATH]   (arms: off ngram mtp ngram+mtp mtp-dv=<K|PATH>)")
+         "[--sample T,TOP_P,TOP_K] "
+         "[--ctx N] [--ngram-min N] [--json PATH]   (arms: off ngram mtp mtp@<k> ngram+mtp mtp-dv=<K|PATH>)")
 DV = "mtp-dv="  # the draft-vocab arms' prefix
+AT = "mtp@"     # the depth arms' prefix
 
 
 def needs_head(arm: str) -> bool:
     """The arms that need the MTP head resident."""
-    return arm in ("mtp", "ngram+mtp") or arm.startswith(DV)
+    return arm in ("mtp", "ngram+mtp") or arm.startswith(DV) or arm.startswith(AT)
+
+
+def arm_depth(arm: str) -> int | None:
+    """A depth arm's k (`mtp@<k>`, or a draft-vocab arm's `mtp-dv=<K>@<k>`),
+    else None."""
+    if arm.startswith(AT):
+        tail = arm[len(AT):]
+    elif arm.startswith(DV) and "@" in arm:
+        tail = arm.rpartition("@")[2]
+    else:
+        return None
+    try:
+        k = int(tail)
+    except ValueError:
+        return None
+    return k if k >= 1 else None
+
+
+def dv_spec(arm: str) -> str:
+    """A draft-vocab arm's subset spec, its `@<k>` depth taken off."""
+    spec = arm[len(DV):]
+    return spec.rpartition("@")[0] if "@" in spec else spec
 
 
 def parse_args(argv: list[str]) -> dict:
@@ -140,6 +176,7 @@ def parse_args(argv: list[str]) -> dict:
         "ctx": int(opt("--ctx", "16384")),
         "out_json": opt("--json"),
         "ngram_min": opt("--ngram-min"),
+        "sample": opt("--sample"),
         "stock": flag("--stock"),
     }
     if argv:
@@ -148,6 +185,14 @@ def parse_args(argv: list[str]) -> dict:
         cfg["reps"] = int(cfg["reps"])
     except ValueError:
         raise SystemExit(f"--reps takes a whole number, got {cfg['reps']!r}")
+    if cfg["sample"] is not None:
+        try:
+            t, p, k = cfg["sample"].split(",")
+            cfg["sample"] = (float(t), float(p), int(k))
+        except ValueError:
+            raise SystemExit(f"--sample takes TEMPERATURE,TOP_P,TOP_K, got {cfg['sample']!r}")
+        if cfg["sample"][0] <= 0:
+            raise SystemExit("--sample's temperature must be > 0 (greedy is the default)")
     if cfg["reps"] < 1:
         raise SystemExit(f"--reps must be at least 1, got {cfg['reps']}")
     unknown = [p for p in cfg["prompts"] if p not in PROMPTS]
@@ -156,7 +201,8 @@ def parse_args(argv: list[str]) -> dict:
     if len(set(cfg["prompts"])) != len(cfg["prompts"]):
         raise SystemExit(f"--prompts names a prompt twice: {','.join(cfg['prompts'])}")
     bad = [a for a in cfg["arms"] if a not in ("off", "ngram", "mtp", "ngram+mtp")
-           and not (a.startswith(DV) and a[len(DV):].strip())]
+           and not (a.startswith(DV) and dv_spec(a).strip() and ("@" not in a or arm_depth(a)))
+           and arm_depth(a) is None]
     if bad:
         raise SystemExit(f"unknown arm(s) {bad}\n{USAGE}")
     return cfg
@@ -186,7 +232,12 @@ def set_spec(engine, mode: str) -> None:
     speculation plan AND the depth it hangs off (module docstring). An
     mtp-dv=<spec> arm is `mtp` with that arm's draft-vocab projection on the
     head; every other arm takes it off."""
-    os.environ["DRINKME_SPEC"] = "mtp" if mode.startswith(DV) else mode
+    os.environ["DRINKME_SPEC"] = "mtp" if (mode.startswith(DV) or mode.startswith(AT)) else mode
+    k = arm_depth(mode)
+    if k is None:
+        os.environ.pop("DRINKME_MTP_DEPTH", None)
+    else:
+        os.environ["DRINKME_MTP_DEPTH"] = str(k)
     engine._spec_plan = None
     engine._mtp_depth = None
     head = getattr(engine, "mtp_head", None)
@@ -202,7 +253,11 @@ def free_gib():
     return round(torch.cuda.mem_get_info()[0] / 1024 ** 3, 3)
 
 
-def run_once(engine, prompt, n_tokens):
+SAMPLE = None  # (temperature, top_p, top_k) under --sample: every request sampled, seed SEED + rep
+SEED = 235
+
+
+def run_once(engine, prompt, n_tokens, rep: int = 0):
     from drinkme.serving.engine import GenerationRequest, SampleParams, complete
 
     deltas, t_first = [], None
@@ -216,7 +271,14 @@ def run_once(engine, prompt, n_tokens):
         return True
 
     _LAST_STATS.clear()
-    p = SampleParams(temperature=0.0, max_tokens=n_tokens)
+    if SAMPLE is None:
+        p = SampleParams(temperature=0.0, max_tokens=n_tokens)
+    else:
+        # sampled: the rejection-sampling path (serving/speculative.py), each
+        # arm drawing from the same seed per rep so their streams are
+        # comparable in distribution, not token for token
+        p = SampleParams(temperature=SAMPLE[0], top_p=SAMPLE[1], top_k=SAMPLE[2], seed=SEED + rep,
+                         max_tokens=n_tokens)
     with PickTap() as tap:
         r = complete(engine, GenerationRequest([{"role": "user", "content": prompt}], p), on_delta)
     picks, margins = tap.take()
@@ -291,8 +353,10 @@ def summarize_cell(runs: list[dict]) -> dict:
 
 
 def main(argv=None):
+    global SAMPLE
     cfg = parse_args(sys.argv[1:] if argv is None else argv)
     arms, reps, stock = cfg["arms"], cfg["reps"], cfg["stock"]
+    SAMPLE = cfg["sample"]
     # The head must be RESIDENT for the mtp/ngram+mtp arms to be togglable at all
     # (a mode that cannot use a head does not load one — ngram.wants_head), so the
     # build asks for it and the per-request toggle does the rest.
@@ -323,7 +387,7 @@ def main(argv=None):
 
         conf = engine.model.config
         text = conf.get_text_config() if hasattr(conf, "get_text_config") else conf
-        picked = draft_vocab.ids_from_spec(a[len(DV):], conf, int(text.vocab_size),
+        picked = draft_vocab.ids_from_spec(dv_spec(a), conf, int(text.vocab_size),
                                            lambda key, msg: print(f"[ngram-ab] {msg}", flush=True))
         if picked is None:
             raise SystemExit(f"arm {a!r} names no subset")
@@ -337,6 +401,7 @@ def main(argv=None):
               "arm": engine.arm, "meta": engine.meta, "arms": arms,
               "head_resident": has_head, "n_tokens": cfg["n_tokens"], "ctx": cfg["ctx"],
               "ngram_min": cfg["ngram_min"], "prompt_names": cfg["prompts"], "reps": reps,
+              "sample": cfg["sample"], "seed": SEED if cfg["sample"] else None,
               "draft_vocab": dv, "prompts": {}}
     fails, notes = [], []
     report["warmup"] = warm_up(engine, arms, cfg["prompts"][0], cfg["n_tokens"], has_head)
@@ -350,7 +415,7 @@ def main(argv=None):
                         notes.append(f"{name}: arm {a} skipped — no MTP head resident")
                     continue
                 set_spec(engine, a)
-                r = run_once(engine, prompt, cfg["n_tokens"])
+                r = run_once(engine, prompt, cfg["n_tokens"], rep)
                 r["rep"] = rep + 1
                 runs.setdefault(a, []).append(r)
                 got = r["spec"].get("mode") if r["spec"] else "off"
@@ -361,7 +426,7 @@ def main(argv=None):
                 if a == "off" and got not in (None, "off"):
                     fails.append(f"{name} rep {rep + 1}: the `off` arm reported mode {got!r} — "
                                  "the toggle did not take (stale plan cache?)")
-                want = "mtp" if a.startswith(DV) else a
+                want = "mtp" if (a.startswith(DV) or a.startswith(AT)) else a
                 if a != "off" and got != want:
                     fails.append(f"{name} rep {rep + 1}: asked for {want!r}, engine served {got!r}")
         # identity per rep, against the same rep's off run

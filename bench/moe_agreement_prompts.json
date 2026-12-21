@@ -1,0 +1,1042 @@
+{
+ "seed": 215,
+ "tokens": 256,
+ "generator": "bench/moe_agreement.py prompts",
+ "prompts": [
+  {
+   "id": "chat-0",
+   "category": "chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain how a refrigerator works, step by step, for a curious 12-year-old. Use at least five paragraphs."
+    }
+   ]
+  },
+  {
+   "id": "chat-1",
+   "category": "chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "I'm planning a three-day trip to Kyoto in late autumn. Draft a detailed day-by-day itinerary with food suggestions and practical tips."
+    }
+   ]
+  },
+  {
+   "id": "chat-2",
+   "category": "chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a short story of about 400 words about a lighthouse keeper who finds a message in a bottle."
+    }
+   ]
+  },
+  {
+   "id": "chat-3",
+   "category": "chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Compare renting versus buying a home. Give the main financial and lifestyle trade-offs, with a worked numerical example."
+    }
+   ]
+  },
+  {
+   "id": "chat-4",
+   "category": "chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What were the main causes of the fall of the Western Roman Empire? Discuss at least four factors in depth."
+    }
+   ]
+  },
+  {
+   "id": "chat-5",
+   "category": "chat",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a patient mathematics tutor."
+    },
+    {
+     "role": "user",
+     "content": "Can you explain what a derivative is?"
+    },
+    {
+     "role": "assistant",
+     "content": "A derivative measures how fast a function changes at a point: the slope of its tangent line there, the limit of (f(x+h) - f(x)) / h as h goes to 0."
+    },
+    {
+     "role": "user",
+     "content": "Now explain the chain rule, with two fully worked examples."
+    }
+   ]
+  },
+  {
+   "id": "chat-6",
+   "category": "chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Give me a detailed weekly training plan for a beginner preparing for a 10 km run in eight weeks, and explain the reasoning behind it."
+    }
+   ]
+  },
+  {
+   "id": "chat-7",
+   "category": "chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a persuasive letter to a city council arguing for more protected bike lanes. Include likely counterarguments and your responses."
+    }
+   ]
+  },
+  {
+   "id": "code-0",
+   "category": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a Python function that parses an ISO 8601 duration string (like P3DT4H12M) into total seconds, with a docstring, type hints, and pytest unit tests."
+    }
+   ]
+  },
+  {
+   "id": "code-1",
+   "category": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Implement an LRU cache class in TypeScript with get, put and a configurable capacity. Explain the time complexity of each operation."
+    }
+   ]
+  },
+  {
+   "id": "code-2",
+   "category": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a SQL schema for a library (books, authors, members, loans) and five example queries, including one that uses a window function."
+    }
+   ]
+  },
+  {
+   "id": "code-3",
+   "category": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Here is a buggy Python function. Find the bugs, explain them, and give a corrected version:\n```python\ndef merge_sorted(a, b):\n    i = j = 0\n    out = []\n    while i < len(a) and j < len(b):\n        if a[i] < b[j]:\n            out.append(a[i]); i += 1\n        else:\n            out.append(b[j]); i += 1\n    return out + a[i:]\n```"
+    }
+   ]
+  },
+  {
+   "id": "code-4",
+   "category": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a Rust program that reads a text file named on the command line and prints the ten most frequent words with their counts. Handle errors properly."
+    }
+   ]
+  },
+  {
+   "id": "code-5",
+   "category": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a bash script that backs up a directory into a dated tar.gz archive, keeps only the last seven backups, and logs what it did."
+    }
+   ]
+  },
+  {
+   "id": "code-6",
+   "category": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain what this C code does line by line, then rewrite it to be safe against buffer overflows:\n```c\nvoid copy(char *dst, const char *src) {\n    while (*src) *dst++ = *src++;\n}\n```"
+    }
+   ]
+  },
+  {
+   "id": "code-7",
+   "category": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Implement Dijkstra's shortest-path algorithm in Go for a graph given as an adjacency list, with a small example in main()."
+    }
+   ]
+  },
+  {
+   "id": "tool-json-0",
+   "category": "tool-json",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Tokyo, Paris, New York and Sydney right now? Use Celsius."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search_flights",
+      "description": "Search flights between two airports on a date.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "origin": {
+         "type": "string"
+        },
+        "destination": {
+         "type": "string"
+        },
+        "date": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        },
+        "passengers": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "origin",
+        "destination",
+        "date"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "create_calendar_event",
+      "description": "Create a calendar event.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "title": {
+         "type": "string"
+        },
+        "start": {
+         "type": "string",
+         "description": "ISO 8601"
+        },
+        "end": {
+         "type": "string",
+         "description": "ISO 8601"
+        },
+        "attendees": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "title",
+        "start",
+        "end"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string"
+        },
+        "to": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup_stock",
+      "description": "Latest price of a stock ticker in USD.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "symbol": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "symbol"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "tool-json-1",
+   "category": "tool-json",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Create a meeting called 'Q4 planning' tomorrow, 2026-10-23, from 10:00 to 11:30 with alice@example.com and bob@example.com, and check the weather in Berlin."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search_flights",
+      "description": "Search flights between two airports on a date.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "origin": {
+         "type": "string"
+        },
+        "destination": {
+         "type": "string"
+        },
+        "date": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        },
+        "passengers": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "origin",
+        "destination",
+        "date"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "create_calendar_event",
+      "description": "Create a calendar event.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "title": {
+         "type": "string"
+        },
+        "start": {
+         "type": "string",
+         "description": "ISO 8601"
+        },
+        "end": {
+         "type": "string",
+         "description": "ISO 8601"
+        },
+        "attendees": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "title",
+        "start",
+        "end"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string"
+        },
+        "to": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup_stock",
+      "description": "Latest price of a stock ticker in USD.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "symbol": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "symbol"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "tool-json-2",
+   "category": "tool-json",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find flights from SFO to JFK on 2026-11-14 for two passengers, and convert 450 USD to EUR and to JPY."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search_flights",
+      "description": "Search flights between two airports on a date.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "origin": {
+         "type": "string"
+        },
+        "destination": {
+         "type": "string"
+        },
+        "date": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        },
+        "passengers": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "origin",
+        "destination",
+        "date"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "create_calendar_event",
+      "description": "Create a calendar event.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "title": {
+         "type": "string"
+        },
+        "start": {
+         "type": "string",
+         "description": "ISO 8601"
+        },
+        "end": {
+         "type": "string",
+         "description": "ISO 8601"
+        },
+        "attendees": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "title",
+        "start",
+        "end"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string"
+        },
+        "to": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup_stock",
+      "description": "Latest price of a stock ticker in USD.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "symbol": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "symbol"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "tool-json-3",
+   "category": "tool-json",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Lisbon?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Lisbon",
+         "unit": "celsius"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "{\"temp_c\": 21, \"condition\": \"sunny\", \"humidity\": 0.55}"
+    },
+    {
+     "role": "user",
+     "content": "Great. Now check Madrid and Rome too, and then tell me which of the three is warmest."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search_flights",
+      "description": "Search flights between two airports on a date.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "origin": {
+         "type": "string"
+        },
+        "destination": {
+         "type": "string"
+        },
+        "date": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        },
+        "passengers": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "origin",
+        "destination",
+        "date"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "create_calendar_event",
+      "description": "Create a calendar event.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "title": {
+         "type": "string"
+        },
+        "start": {
+         "type": "string",
+         "description": "ISO 8601"
+        },
+        "end": {
+         "type": "string",
+         "description": "ISO 8601"
+        },
+        "attendees": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "title",
+        "start",
+        "end"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string"
+        },
+        "to": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup_stock",
+      "description": "Latest price of a stock ticker in USD.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "symbol": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "symbol"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "tool-json-4",
+   "category": "tool-json",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Extract every person, organization and date from this text and return JSON with the keys people, organizations and dates, each a list of objects with the name and the sentence it appears in:\n\nOn 3 March 2024, Maria Okafor, chief engineer at Helix Robotics, met Tomas Lindqvist of the Nordic Energy Agency in Oslo. They agreed that Helix would deliver twelve inspection drones by 15 September 2024. A follow-up review with the agency's director, Ingrid Hal, is planned for 1 December 2024, after which the Oslo city council will vote on funding."
+    }
+   ]
+  },
+  {
+   "id": "tool-json-5",
+   "category": "tool-json",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Return a JSON array of 10 objects describing fictional products, each with id, name, category, price_usd, in_stock and tags (an array of strings). Output only the JSON."
+    }
+   ]
+  },
+  {
+   "id": "tool-json-6",
+   "category": "tool-json",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You output only valid JSON, no prose."
+    },
+    {
+     "role": "user",
+     "content": "Convert this recipe into a JSON object with title, servings, ingredients (each with name, quantity and unit) and steps (an array of strings):\n\nLemon garlic pasta, serves 4. Boil 400 g spaghetti in salted water. Meanwhile warm 60 ml olive oil, add 4 sliced garlic cloves and a pinch of chili flakes, cook 2 minutes. Add the zest and juice of 2 lemons and 50 g butter. Toss the drained pasta with the sauce, 40 g grated parmesan and a handful of chopped parsley. Season with salt and pepper and serve at once."
+    }
+   ]
+  },
+  {
+   "id": "tool-json-7",
+   "category": "tool-json",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Look up the current prices of AAPL, MSFT, NVDA, GOOGL and AMZN, then convert each to EUR."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search_flights",
+      "description": "Search flights between two airports on a date.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "origin": {
+         "type": "string"
+        },
+        "destination": {
+         "type": "string"
+        },
+        "date": {
+         "type": "string",
+         "description": "YYYY-MM-DD"
+        },
+        "passengers": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "origin",
+        "destination",
+        "date"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "create_calendar_event",
+      "description": "Create a calendar event.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "title": {
+         "type": "string"
+        },
+        "start": {
+         "type": "string",
+         "description": "ISO 8601"
+        },
+        "end": {
+         "type": "string",
+         "description": "ISO 8601"
+        },
+        "attendees": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "title",
+        "start",
+        "end"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string"
+        },
+        "to": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "lookup_stock",
+      "description": "Latest price of a stock ticker in USD.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "symbol": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "symbol"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "recall-0",
+   "category": "recall",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Operations log, Halvard research station:\n\nEntry 1 (day 1): Eli Brandt recalibrated the seismometer at the north ridge; the reading was 66.4. Radio contact with the valley was intermittent.\nEntry 2 (day 2): Kai Larsen recalibrated the anemometer at the north ridge; the reading was 59.4. The generator was refuelled at the end of the shift.\nEntry 3 (day 3): Kai Larsen recalibrated the anemometer at the lake buoy; the reading was 79.2. Radio contact with the valley was intermittent.\nEntry 4 (day 4): Kai Larsen recalibrated the magnetometer at the lake buoy; the reading was 56.3. A supply drone arrived late.\nEntry 5 (day 6): Chen Wei recalibrated the barometer at the glacier edge; the reading was 81.3. Coffee supplies are running low.\nEntry 6 (day 7): Dara Novak recalibrated the anemometer at the lake buoy; the reading was 58.8. The generator was refuelled at the end of the shift.\nEntry 7 (day 8): Fatima Zahra recalibrated the anemometer at the north ridge; the reading was 89.3. Radio contact with the valley was intermittent.\nEntry 8 (day 9): Eli Brandt recalibrated the anemometer at the east mast; the reading was 17.1. The team reviewed the safety checklist.\nEntry 9 (day 9): Dara Novak recalibrated the barometer at the lake buoy; the reading was 99.3. The team reviewed the safety checklist.\nEntry 10 (day 10): Ivo Petrov recalibrated the rain gauge at the north ridge; the reading was 98.9. A supply drone arrived late.\nEntry 11 (day 12): Hana Sato recalibrated the rain gauge at the glacier edge; the reading was 97.9. The generator was refuelled at the end of the shift.\nEntry 12 (day 13): Chen Wei recalibrated the spectrometer at the north ridge; the reading was 29.8. The team reviewed the safety checklist.\nEntry 13 (day 13): Kai Larsen recalibrated the barometer at the glacier edge; the reading was 3.9. Snow fell intermittently through the shift.\nEntry 14 (day 14): Ben Okoye recalibrated the spectrometer at the lake buoy; the reading was 50.4. Winds were light and visibility was good.\nEntry 15 (day 16): Chen Wei recalibrated the rain gauge at the north ridge; the reading was 42.1. The team reviewed the safety checklist.\nEntry 16 (day 16): Dara Novak recalibrated the seismometer at the lower hut; the reading was 20.9. The generator was refuelled at the end of the shift.\nEntry 17 (day 17): Hana Sato recalibrated the magnetometer at the lower hut; the reading was 21.8. Coffee supplies are running low.\nEntry 18 (day 18): Ivo Petrov recalibrated the seismometer at the glacier edge; the reading was 1.1. The team reviewed the safety checklist.\nEntry 19 (day 18): Goran Ilic recalibrated the barometer at the lower hut; the reading was 88.5. Winds were light and visibility was good.\nEntry 20 (day 19): Goran Ilic recalibrated the barometer at the north ridge; the reading was 36.1. The team reviewed the safety checklist.\nEntry 21 (day 20): Eli Brandt recalibrated the barometer at the north ridge; the reading was 50.1. The generator was refuelled at the end of the shift.\nEntry 22 (day 22): Dara Novak recalibrated the anemometer at the east mast; the reading was 62.4. The generator was refuelled at the end of the shift.\nEntry 23 (day 23): Chen Wei recalibrated the barometer at the lower hut; the reading was 60.7. Coffee supplies are running low.\nEntry 24 (day 24): Ben Okoye recalibrated the magnetometer at the glacier edge; the reading was 87.4. Winds were light and visibility was good.\nEntry 25 (day 26): Ben Okoye recalibrated the magnetometer at the glacier edge; the reading was 71.2. The generator was refuelled at the end of the shift.\nEntry 26 (day 27): Jun Park recalibrated the seismometer at the glacier edge; the reading was 0.9. Radio contact with the valley was intermittent.\nEntry 27 (day 28): Chen Wei recalibrated the anemometer at the north ridge; the reading was 24.0. A supply drone arrived late.\nEntry 28 (day 30): Jun Park recalibrated the barometer at the lower hut; the reading was 46.9. The generator was refuelled at the end of the shift.\nEntry 29 (day 30): Jun Park recalibrated the seismometer at the east mast; the reading was 18.0. The team reviewed the safety checklist.\nEntry 30 (day 32): Ana Ruiz recalibrated the barometer at the glacier edge; the reading was 15.4. Winds were light and visibility was good. Kai Larsen set the vault access code to 146186.\nEntry 31 (day 33): Kai Larsen recalibrated the rain gauge at the glacier edge; the reading was 87.9. Two hikers passed the station and were logged.\nEntry 32 (day 34): Lena Moss recalibrated the seismometer at the north ridge; the reading was 35.5. Snow fell intermittently through the shift.\nEntry 33 (day 35): Dara Novak recalibrated the barometer at the north ridge; the reading was 67.2. The team reviewed the safety checklist.\nEntry 34 (day 36): Ben Okoye recalibrated the barometer at the lake buoy; the reading was 59.5. Coffee supplies are running low.\nEntry 35 (day 38): Dara Novak recalibrated the anemometer at the glacier edge; the reading was 4.2. Two hikers passed the station and were logged.\nEntry 36 (day 38): Dara Novak recalibrated the spectrometer at the lower hut; the reading was 34.3. The team reviewed the safety checklist.\nEntry 37 (day 38): Kai Larsen recalibrated the rain gauge at the glacier edge; the reading was 68.7. Coffee supplies are running low.\nEntry 38 (day 38): Hana Sato recalibrated the spectrometer at the north ridge; the reading was 79.2. Winds were light and visibility was good.\nEntry 39 (day 39): Fatima Zahra recalibrated the barometer at the glacier edge; the reading was 75.6. Radio contact with the valley was intermittent.\nEntry 40 (day 40): Fatima Zahra recalibrated the barometer at the north ridge; the reading was 21.1. Winds were light and visibility was good.\nEntry 41 (day 40): Fatima Zahra recalibrated the seismometer at the glacier edge; the reading was 38.5. Two hikers passed the station and were logged.\nEntry 42 (day 41): Dara Novak recalibrated the barometer at the east mast; the reading was 22.9. Coffee supplies are running low.\nEntry 43 (day 42): Jun Park recalibrated the rain gauge at the east mast; the reading was 30.9. Winds were light and visibility was good.\nEntry 44 (day 44): Lena Moss recalibrated the magnetometer at the lower hut; the reading was 42.8. Radio contact with the valley was intermittent.\nEntry 45 (day 44): Eli Brandt recalibrated the barometer at the east mast; the reading was 41.4. Winds were light and visibility was good.\nEntry 46 (day 45): Dara Novak recalibrated the magnetometer at the east mast; the reading was 36.9. Snow fell intermittently through the shift.\nEntry 47 (day 46): Kai Larsen recalibrated the seismometer at the lower hut; the reading was 44.5. Two hikers passed the station and were logged.\nEntry 48 (day 46): Kai Larsen recalibrated the spectrometer at the glacier edge; the reading was 19.6. A supply drone arrived late.\nEntry 49 (day 47): Jun Park recalibrated the magnetometer at the north ridge; the reading was 40.4. Coffee supplies are running low.\nEntry 50 (day 47): Ivo Petrov recalibrated the seismometer at the glacier edge; the reading was 68.9. Snow fell intermittently through the shift.\nEntry 51 (day 49): Kai Larsen recalibrated the magnetometer at the north ridge; the reading was 40.0. Winds were light and visibility was good.\nEntry 52 (day 51): Kai Larsen recalibrated the barometer at the east mast; the reading was 19.4. Radio contact with the valley was intermittent.\nEntry 53 (day 52): Lena Moss recalibrated the rain gauge at the north ridge; the reading was 26.6. A supply drone arrived late.\nEntry 54 (day 52): Ivo Petrov recalibrated the anemometer at the east mast; the reading was 28.4. Coffee supplies are running low.\nEntry 55 (day 52): Kai Larsen recalibrated the barometer at the east mast; the reading was 71.5. The generator was refuelled at the end of the shift.\nEntry 56 (day 54): Dara Novak recalibrated the magnetometer at the lower hut; the reading was 27.9. Two hikers passed the station and were logged.\nEntry 57 (day 54): Hana Sato recalibrated the spectrometer at the lake buoy; the reading was 36.6. The generator was refuelled at the end of the shift.\nEntry 58 (day 54): Chen Wei recalibrated the seismometer at the lower hut; the reading was 40.2. The team reviewed the safety checklist.\nEntry 59 (day 55): Jun Park recalibrated the anemometer at the lower hut; the reading was 65.2. Two hikers passed the station and were logged.\nEntry 60 (day 57): Eli Brandt recalibrated the seismometer at the lake buoy; the reading was 84.2. Winds were light and visibility was good.\n\nWhich technicians recalibrated the anemometer, on which days, and what readings did they record? Then summarize the log in a paragraph."
+    }
+   ]
+  },
+  {
+   "id": "recall-1",
+   "category": "recall",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Operations log, Halvard research station:\n\nEntry 1 (day 3): Hana Sato recalibrated the anemometer at the east mast; the reading was 11.2. Winds were light and visibility was good.\nEntry 2 (day 4): Fatima Zahra recalibrated the barometer at the lake buoy; the reading was 49.7. The generator was refuelled at the end of the shift.\nEntry 3 (day 6): Goran Ilic recalibrated the spectrometer at the east mast; the reading was 13.7. Snow fell intermittently through the shift.\nEntry 4 (day 8): Ana Ruiz recalibrated the rain gauge at the north ridge; the reading was 69.8. Radio contact with the valley was intermittent.\nEntry 5 (day 9): Ivo Petrov recalibrated the spectrometer at the east mast; the reading was 95.2. Snow fell intermittently through the shift.\nEntry 6 (day 10): Eli Brandt recalibrated the seismometer at the lower hut; the reading was 90.3. Two hikers passed the station and were logged.\nEntry 7 (day 12): Eli Brandt recalibrated the barometer at the glacier edge; the reading was 88.5. A supply drone arrived late.\nEntry 8 (day 14): Fatima Zahra recalibrated the rain gauge at the east mast; the reading was 75.1. Winds were light and visibility was good.\nEntry 9 (day 15): Jun Park recalibrated the magnetometer at the lake buoy; the reading was 34.7. Snow fell intermittently through the shift.\nEntry 10 (day 16): Eli Brandt recalibrated the spectrometer at the lake buoy; the reading was 80.7. Winds were light and visibility was good.\nEntry 11 (day 17): Hana Sato recalibrated the spectrometer at the east mast; the reading was 20.2. Two hikers passed the station and were logged.\nEntry 12 (day 17): Eli Brandt recalibrated the magnetometer at the lower hut; the reading was 32.4. Coffee supplies are running low.\nEntry 13 (day 17): Eli Brandt recalibrated the magnetometer at the glacier edge; the reading was 69.6. Coffee supplies are running low.\nEntry 14 (day 19): Goran Ilic recalibrated the rain gauge at the glacier edge; the reading was 64.2. Coffee supplies are running low.\nEntry 15 (day 21): Chen Wei recalibrated the spectrometer at the east mast; the reading was 14.9. Coffee supplies are running low.\nEntry 16 (day 22): Hana Sato recalibrated the barometer at the glacier edge; the reading was 22.1. Two hikers passed the station and were logged.\nEntry 17 (day 22): Jun Park recalibrated the barometer at the lake buoy; the reading was 85.2. Radio contact with the valley was intermittent.\nEntry 18 (day 23): Hana Sato recalibrated the spectrometer at the east mast; the reading was 86.2. Snow fell intermittently through the shift.\nEntry 19 (day 24): Dara Novak recalibrated the seismometer at the north ridge; the reading was 36.7. Coffee supplies are running low.\nEntry 20 (day 24): Chen Wei recalibrated the seismometer at the lower hut; the reading was 81.6. Snow fell intermittently through the shift.\nEntry 21 (day 26): Ivo Petrov recalibrated the seismometer at the east mast; the reading was 24.7. The team reviewed the safety checklist.\nEntry 22 (day 28): Jun Park recalibrated the barometer at the north ridge; the reading was 33.2. Coffee supplies are running low.\nEntry 23 (day 29): Ben Okoye recalibrated the anemometer at the lower hut; the reading was 58.3. The team reviewed the safety checklist.\nEntry 24 (day 30): Lena Moss recalibrated the rain gauge at the glacier edge; the reading was 43.0. The team reviewed the safety checklist.\nEntry 25 (day 31): Eli Brandt recalibrated the barometer at the glacier edge; the reading was 2.9. Winds were light and visibility was good. Kai Larsen set the vault access code to 317790.\nEntry 26 (day 32): Lena Moss recalibrated the magnetometer at the lake buoy; the reading was 56.2. The generator was refuelled at the end of the shift.\nEntry 27 (day 32): Ben Okoye recalibrated the magnetometer at the north ridge; the reading was 79.2. The generator was refuelled at the end of the shift.\nEntry 28 (day 34): Chen Wei recalibrated the barometer at the lake buoy; the reading was 2.2. Two hikers passed the station and were logged.\nEntry 29 (day 35): Chen Wei recalibrated the spectrometer at the east mast; the reading was 68.8. A supply drone arrived late.\nEntry 30 (day 36): Ana Ruiz recalibrated the anemometer at the lower hut; the reading was 56.7. The team reviewed the safety checklist.\nEntry 31 (day 37): Chen Wei recalibrated the rain gauge at the north ridge; the reading was 39.2. The generator was refuelled at the end of the shift.\nEntry 32 (day 39): Goran Ilic recalibrated the magnetometer at the north ridge; the reading was 84.3. A supply drone arrived late.\nEntry 33 (day 40): Dara Novak recalibrated the magnetometer at the east mast; the reading was 52.1. Radio contact with the valley was intermittent.\nEntry 34 (day 40): Chen Wei recalibrated the rain gauge at the east mast; the reading was 60.6. Radio contact with the valley was intermittent.\nEntry 35 (day 41): Ana Ruiz recalibrated the rain gauge at the lake buoy; the reading was 97.2. Winds were light and visibility was good.\nEntry 36 (day 41): Chen Wei recalibrated the barometer at the lake buoy; the reading was 57.1. Winds were light and visibility was good.\nEntry 37 (day 42): Chen Wei recalibrated the rain gauge at the glacier edge; the reading was 17.7. The team reviewed the safety checklist.\nEntry 38 (day 42): Goran Ilic recalibrated the anemometer at the lake buoy; the reading was 62.1. The generator was refuelled at the end of the shift.\nEntry 39 (day 43): Ivo Petrov recalibrated the spectrometer at the north ridge; the reading was 36.1. Snow fell intermittently through the shift.\nEntry 40 (day 44): Fatima Zahra recalibrated the spectrometer at the lake buoy; the reading was 24.0. Winds were light and visibility was good.\nEntry 41 (day 44): Hana Sato recalibrated the magnetometer at the east mast; the reading was 28.7. Radio contact with the valley was intermittent.\nEntry 42 (day 46): Goran Ilic recalibrated the seismometer at the north ridge; the reading was 39.1. The team reviewed the safety checklist.\nEntry 43 (day 47): Kai Larsen recalibrated the rain gauge at the east mast; the reading was 94.6. The team reviewed the safety checklist.\nEntry 44 (day 48): Dara Novak recalibrated the magnetometer at the glacier edge; the reading was 98.1. Two hikers passed the station and were logged.\nEntry 45 (day 48): Eli Brandt recalibrated the spectrometer at the east mast; the reading was 38.0. A supply drone arrived late.\nEntry 46 (day 49): Dara Novak recalibrated the barometer at the north ridge; the reading was 13.5. Snow fell intermittently through the shift.\nEntry 47 (day 49): Lena Moss recalibrated the barometer at the east mast; the reading was 91.2. Winds were light and visibility was good.\nEntry 48 (day 49): Ana Ruiz recalibrated the anemometer at the lake buoy; the reading was 11.2. Two hikers passed the station and were logged.\nEntry 49 (day 50): Dara Novak recalibrated the spectrometer at the glacier edge; the reading was 82.4. Snow fell intermittently through the shift.\nEntry 50 (day 52): Chen Wei recalibrated the magnetometer at the east mast; the reading was 93.8. Snow fell intermittently through the shift.\nEntry 51 (day 54): Goran Ilic recalibrated the rain gauge at the lake buoy; the reading was 32.7. The team reviewed the safety checklist.\nEntry 52 (day 55): Kai Larsen recalibrated the seismometer at the lower hut; the reading was 4.7. The generator was refuelled at the end of the shift.\nEntry 53 (day 56): Ben Okoye recalibrated the barometer at the glacier edge; the reading was 48.1. The generator was refuelled at the end of the shift.\nEntry 54 (day 57): Chen Wei recalibrated the magnetometer at the east mast; the reading was 15.3. Two hikers passed the station and were logged.\nEntry 55 (day 58): Ana Ruiz recalibrated the magnetometer at the glacier edge; the reading was 62.5. The team reviewed the safety checklist.\nEntry 56 (day 58): Ana Ruiz recalibrated the magnetometer at the lake buoy; the reading was 24.6. Winds were light and visibility was good.\nEntry 57 (day 60): Chen Wei recalibrated the barometer at the glacier edge; the reading was 81.8. Winds were light and visibility was good.\nEntry 58 (day 60): Kai Larsen recalibrated the rain gauge at the east mast; the reading was 84.9. The team reviewed the safety checklist.\nEntry 59 (day 62): Ana Ruiz recalibrated the barometer at the lower hut; the reading was 40.3. A supply drone arrived late.\nEntry 60 (day 63): Jun Park recalibrated the rain gauge at the lake buoy; the reading was 18.7. Two hikers passed the station and were logged.\n\nList every entry that mentions the north ridge, in order, with the day, the technician and the reading. Then describe any trend you notice."
+    }
+   ]
+  },
+  {
+   "id": "recall-2",
+   "category": "recall",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Operations log, Halvard research station:\n\nEntry 1 (day 2): Lena Moss recalibrated the seismometer at the north ridge; the reading was 34.3. Two hikers passed the station and were logged.\nEntry 2 (day 3): Kai Larsen recalibrated the magnetometer at the lake buoy; the reading was 58.3. A supply drone arrived late.\nEntry 3 (day 3): Ben Okoye recalibrated the spectrometer at the north ridge; the reading was 5.2. The team reviewed the safety checklist.\nEntry 4 (day 3): Eli Brandt recalibrated the spectrometer at the glacier edge; the reading was 43.3. The generator was refuelled at the end of the shift.\nEntry 5 (day 4): Hana Sato recalibrated the rain gauge at the east mast; the reading was 96.1. The generator was refuelled at the end of the shift.\nEntry 6 (day 5): Kai Larsen recalibrated the spectrometer at the east mast; the reading was 88.4. Winds were light and visibility was good.\nEntry 7 (day 7): Kai Larsen recalibrated the anemometer at the glacier edge; the reading was 78.3. The generator was refuelled at the end of the shift.\nEntry 8 (day 7): Jun Park recalibrated the spectrometer at the east mast; the reading was 47.6. Coffee supplies are running low.\nEntry 9 (day 9): Kai Larsen recalibrated the rain gauge at the glacier edge; the reading was 4.5. Two hikers passed the station and were logged.\nEntry 10 (day 10): Kai Larsen recalibrated the seismometer at the north ridge; the reading was 25.3. Coffee supplies are running low.\nEntry 11 (day 12): Ivo Petrov recalibrated the seismometer at the east mast; the reading was 22.2. Radio contact with the valley was intermittent.\nEntry 12 (day 13): Chen Wei recalibrated the barometer at the lower hut; the reading was 9.6. The team reviewed the safety checklist.\nEntry 13 (day 14): Hana Sato recalibrated the anemometer at the lake buoy; the reading was 1.7. Radio contact with the valley was intermittent.\nEntry 14 (day 15): Jun Park recalibrated the magnetometer at the lower hut; the reading was 99.2. Coffee supplies are running low.\nEntry 15 (day 15): Hana Sato recalibrated the spectrometer at the glacier edge; the reading was 94.8. Coffee supplies are running low.\nEntry 16 (day 17): Goran Ilic recalibrated the magnetometer at the lake buoy; the reading was 42.7. A supply drone arrived late.\nEntry 17 (day 18): Jun Park recalibrated the spectrometer at the north ridge; the reading was 26.3. Coffee supplies are running low.\nEntry 18 (day 20): Dara Novak recalibrated the rain gauge at the east mast; the reading was 24.7. The team reviewed the safety checklist.\nEntry 19 (day 21): Goran Ilic recalibrated the rain gauge at the lower hut; the reading was 68.1. Two hikers passed the station and were logged.\nEntry 20 (day 23): Kai Larsen recalibrated the anemometer at the glacier edge; the reading was 65.8. Two hikers passed the station and were logged.\nEntry 21 (day 24): Ivo Petrov recalibrated the barometer at the glacier edge; the reading was 47.2. The generator was refuelled at the end of the shift.\nEntry 22 (day 24): Lena Moss recalibrated the barometer at the north ridge; the reading was 51.8. Coffee supplies are running low.\nEntry 23 (day 24): Kai Larsen recalibrated the magnetometer at the north ridge; the reading was 15.9. Two hikers passed the station and were logged.\nEntry 24 (day 25): Chen Wei recalibrated the magnetometer at the east mast; the reading was 20.9. Two hikers passed the station and were logged.\nEntry 25 (day 26): Jun Park recalibrated the anemometer at the lower hut; the reading was 28.5. The generator was refuelled at the end of the shift. Dara Novak set the vault access code to 400553.\nEntry 26 (day 28): Dara Novak recalibrated the spectrometer at the east mast; the reading was 19.2. The team reviewed the safety checklist.\nEntry 27 (day 28): Chen Wei recalibrated the barometer at the east mast; the reading was 59.8. The generator was refuelled at the end of the shift.\nEntry 28 (day 29): Kai Larsen recalibrated the seismometer at the lake buoy; the reading was 31.2. Winds were light and visibility was good.\nEntry 29 (day 31): Hana Sato recalibrated the seismometer at the glacier edge; the reading was 20.8. Snow fell intermittently through the shift.\nEntry 30 (day 32): Eli Brandt recalibrated the rain gauge at the glacier edge; the reading was 57.1. Radio contact with the valley was intermittent.\nEntry 31 (day 34): Ben Okoye recalibrated the seismometer at the north ridge; the reading was 54.7. Winds were light and visibility was good.\nEntry 32 (day 35): Dara Novak recalibrated the barometer at the glacier edge; the reading was 24.3. Coffee supplies are running low.\nEntry 33 (day 35): Jun Park recalibrated the barometer at the north ridge; the reading was 44.3. Snow fell intermittently through the shift.\nEntry 34 (day 37): Chen Wei recalibrated the seismometer at the glacier edge; the reading was 40.8. Radio contact with the valley was intermittent.\nEntry 35 (day 39): Ivo Petrov recalibrated the anemometer at the glacier edge; the reading was 90.1. Snow fell intermittently through the shift.\nEntry 36 (day 39): Jun Park recalibrated the spectrometer at the lake buoy; the reading was 61.1. A supply drone arrived late.\nEntry 37 (day 40): Ben Okoye recalibrated the barometer at the glacier edge; the reading was 17.5. Coffee supplies are running low.\nEntry 38 (day 41): Fatima Zahra recalibrated the rain gauge at the glacier edge; the reading was 90.4. The generator was refuelled at the end of the shift.\nEntry 39 (day 42): Ivo Petrov recalibrated the barometer at the glacier edge; the reading was 46.5. The generator was refuelled at the end of the shift.\nEntry 40 (day 43): Goran Ilic recalibrated the barometer at the lower hut; the reading was 6.1. The team reviewed the safety checklist.\nEntry 41 (day 45): Dara Novak recalibrated the rain gauge at the north ridge; the reading was 97.7. The generator was refuelled at the end of the shift.\nEntry 42 (day 45): Lena Moss recalibrated the rain gauge at the north ridge; the reading was 77.6. Winds were light and visibility was good.\nEntry 43 (day 46): Eli Brandt recalibrated the seismometer at the lower hut; the reading was 61.4. The team reviewed the safety checklist.\nEntry 44 (day 46): Fatima Zahra recalibrated the rain gauge at the east mast; the reading was 37.7. Coffee supplies are running low.\nEntry 45 (day 47): Eli Brandt recalibrated the magnetometer at the east mast; the reading was 46.7. Snow fell intermittently through the shift.\nEntry 46 (day 49): Ana Ruiz recalibrated the spectrometer at the lake buoy; the reading was 46.2. The generator was refuelled at the end of the shift.\nEntry 47 (day 50): Eli Brandt recalibrated the spectrometer at the lake buoy; the reading was 0.9. Coffee supplies are running low.\nEntry 48 (day 50): Ana Ruiz recalibrated the magnetometer at the lake buoy; the reading was 51.7. Coffee supplies are running low.\nEntry 49 (day 51): Ivo Petrov recalibrated the magnetometer at the lake buoy; the reading was 65.0. The generator was refuelled at the end of the shift.\nEntry 50 (day 52): Hana Sato recalibrated the spectrometer at the glacier edge; the reading was 74.8. Snow fell intermittently through the shift.\nEntry 51 (day 52): Goran Ilic recalibrated the magnetometer at the north ridge; the reading was 66.0. Radio contact with the valley was intermittent.\nEntry 52 (day 54): Eli Brandt recalibrated the anemometer at the lake buoy; the reading was 1.2. Radio contact with the valley was intermittent.\nEntry 53 (day 54): Chen Wei recalibrated the magnetometer at the lake buoy; the reading was 98.3. The generator was refuelled at the end of the shift.\nEntry 54 (day 55): Ben Okoye recalibrated the barometer at the glacier edge; the reading was 60.9. Snow fell intermittently through the shift.\nEntry 55 (day 56): Fatima Zahra recalibrated the rain gauge at the lower hut; the reading was 95.4. Coffee supplies are running low.\nEntry 56 (day 57): Eli Brandt recalibrated the spectrometer at the lake buoy; the reading was 19.1. Snow fell intermittently through the shift.\nEntry 57 (day 58): Chen Wei recalibrated the rain gauge at the glacier edge; the reading was 36.2. Radio contact with the valley was intermittent.\nEntry 58 (day 59): Ben Okoye recalibrated the spectrometer at the east mast; the reading was 15.0. The team reviewed the safety checklist.\nEntry 59 (day 60): Fatima Zahra recalibrated the anemometer at the east mast; the reading was 82.2. Snow fell intermittently through the shift.\nEntry 60 (day 62): Hana Sato recalibrated the magnetometer at the glacier edge; the reading was 92.8. Winds were light and visibility was good.\n\nWhat was the highest seismometer reading in the log, who recorded it, and on what day? Then give a short overview of the station's month."
+    }
+   ]
+  },
+  {
+   "id": "recall-3",
+   "category": "recall",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Operations log, Halvard research station:\n\nEntry 1 (day 2): Fatima Zahra recalibrated the seismometer at the north ridge; the reading was 50.0. The team reviewed the safety checklist.\nEntry 2 (day 4): Dara Novak recalibrated the spectrometer at the glacier edge; the reading was 58.8. A supply drone arrived late.\nEntry 3 (day 6): Hana Sato recalibrated the seismometer at the lower hut; the reading was 71.4. Coffee supplies are running low.\nEntry 4 (day 7): Chen Wei recalibrated the barometer at the lower hut; the reading was 13.4. Coffee supplies are running low.\nEntry 5 (day 7): Jun Park recalibrated the magnetometer at the glacier edge; the reading was 28.1. Snow fell intermittently through the shift.\nEntry 6 (day 9): Chen Wei recalibrated the spectrometer at the north ridge; the reading was 95.4. Two hikers passed the station and were logged.\nEntry 7 (day 9): Lena Moss recalibrated the seismometer at the lower hut; the reading was 93.5. Radio contact with the valley was intermittent.\nEntry 8 (day 11): Ana Ruiz recalibrated the magnetometer at the lower hut; the reading was 60.2. Snow fell intermittently through the shift.\nEntry 9 (day 12): Kai Larsen recalibrated the anemometer at the glacier edge; the reading was 21.1. Radio contact with the valley was intermittent.\nEntry 10 (day 13): Jun Park recalibrated the seismometer at the north ridge; the reading was 76.4. Snow fell intermittently through the shift.\nEntry 11 (day 15): Fatima Zahra recalibrated the spectrometer at the glacier edge; the reading was 63.6. Coffee supplies are running low.\nEntry 12 (day 15): Ben Okoye recalibrated the barometer at the glacier edge; the reading was 16.9. Two hikers passed the station and were logged.\nEntry 13 (day 17): Goran Ilic recalibrated the magnetometer at the lower hut; the reading was 69.7. The generator was refuelled at the end of the shift.\nEntry 14 (day 17): Eli Brandt recalibrated the magnetometer at the north ridge; the reading was 27.4. A supply drone arrived late.\nEntry 15 (day 18): Goran Ilic recalibrated the seismometer at the glacier edge; the reading was 72.7. A supply drone arrived late.\nEntry 16 (day 18): Kai Larsen recalibrated the rain gauge at the north ridge; the reading was 49.9. Winds were light and visibility was good.\nEntry 17 (day 18): Lena Moss recalibrated the anemometer at the east mast; the reading was 77.2. The generator was refuelled at the end of the shift.\nEntry 18 (day 19): Ana Ruiz recalibrated the barometer at the lake buoy; the reading was 47.1. Snow fell intermittently through the shift.\nEntry 19 (day 21): Eli Brandt recalibrated the magnetometer at the lake buoy; the reading was 25.5. A supply drone arrived late.\nEntry 20 (day 22): Lena Moss recalibrated the barometer at the lower hut; the reading was 45.7. A supply drone arrived late.\nEntry 21 (day 23): Ana Ruiz recalibrated the spectrometer at the lake buoy; the reading was 3.0. A supply drone arrived late.\nEntry 22 (day 25): Kai Larsen recalibrated the barometer at the lower hut; the reading was 53.9. Coffee supplies are running low.\nEntry 23 (day 27): Ben Okoye recalibrated the spectrometer at the east mast; the reading was 16.7. Two hikers passed the station and were logged. Chen Wei set the vault access code to 414952.\nEntry 24 (day 28): Ivo Petrov recalibrated the barometer at the glacier edge; the reading was 72.2. A supply drone arrived late.\nEntry 25 (day 29): Goran Ilic recalibrated the magnetometer at the lower hut; the reading was 62.3. A supply drone arrived late.\nEntry 26 (day 30): Jun Park recalibrated the magnetometer at the east mast; the reading was 46.4. A supply drone arrived late.\nEntry 27 (day 31): Ivo Petrov recalibrated the seismometer at the lower hut; the reading was 77.4. Snow fell intermittently through the shift.\nEntry 28 (day 32): Hana Sato recalibrated the barometer at the lake buoy; the reading was 18.5. A supply drone arrived late.\nEntry 29 (day 33): Lena Moss recalibrated the anemometer at the lower hut; the reading was 41.2. The generator was refuelled at the end of the shift.\nEntry 30 (day 33): Hana Sato recalibrated the seismometer at the lower hut; the reading was 18.0. Radio contact with the valley was intermittent.\nEntry 31 (day 35): Ben Okoye recalibrated the barometer at the glacier edge; the reading was 37.3. Two hikers passed the station and were logged.\nEntry 32 (day 36): Ben Okoye recalibrated the barometer at the east mast; the reading was 19.8. Two hikers passed the station and were logged.\nEntry 33 (day 38): Hana Sato recalibrated the rain gauge at the glacier edge; the reading was 25.0. The team reviewed the safety checklist.\nEntry 34 (day 40): Ben Okoye recalibrated the spectrometer at the east mast; the reading was 39.9. Coffee supplies are running low.\nEntry 35 (day 41): Fatima Zahra recalibrated the magnetometer at the north ridge; the reading was 28.0. Radio contact with the valley was intermittent.\nEntry 36 (day 42): Chen Wei recalibrated the magnetometer at the lake buoy; the reading was 73.8. Two hikers passed the station and were logged.\nEntry 37 (day 42): Hana Sato recalibrated the anemometer at the lake buoy; the reading was 95.7. Two hikers passed the station and were logged.\nEntry 38 (day 43): Ivo Petrov recalibrated the anemometer at the lower hut; the reading was 37.6. The generator was refuelled at the end of the shift.\nEntry 39 (day 43): Lena Moss recalibrated the barometer at the lower hut; the reading was 47.8. A supply drone arrived late.\nEntry 40 (day 44): Fatima Zahra recalibrated the spectrometer at the glacier edge; the reading was 20.6. The team reviewed the safety checklist.\nEntry 41 (day 44): Jun Park recalibrated the barometer at the north ridge; the reading was 42.5. Radio contact with the valley was intermittent.\nEntry 42 (day 45): Ana Ruiz recalibrated the seismometer at the east mast; the reading was 18.0. Winds were light and visibility was good.\nEntry 43 (day 45): Ana Ruiz recalibrated the seismometer at the glacier edge; the reading was 94.9. Coffee supplies are running low.\nEntry 44 (day 46): Hana Sato recalibrated the anemometer at the lower hut; the reading was 41.2. Winds were light and visibility was good.\nEntry 45 (day 48): Dara Novak recalibrated the magnetometer at the lower hut; the reading was 41.3. Winds were light and visibility was good.\nEntry 46 (day 50): Ana Ruiz recalibrated the seismometer at the east mast; the reading was 84.5. Coffee supplies are running low.\nEntry 47 (day 50): Ivo Petrov recalibrated the spectrometer at the lower hut; the reading was 85.8. The generator was refuelled at the end of the shift.\nEntry 48 (day 51): Lena Moss recalibrated the seismometer at the glacier edge; the reading was 92.0. The generator was refuelled at the end of the shift.\nEntry 49 (day 53): Lena Moss recalibrated the seismometer at the east mast; the reading was 71.4. Coffee supplies are running low.\nEntry 50 (day 53): Goran Ilic recalibrated the spectrometer at the lower hut; the reading was 61.9. Winds were light and visibility was good.\nEntry 51 (day 53): Dara Novak recalibrated the rain gauge at the lower hut; the reading was 79.9. Coffee supplies are running low.\nEntry 52 (day 55): Ivo Petrov recalibrated the spectrometer at the north ridge; the reading was 91.5. Coffee supplies are running low.\nEntry 53 (day 56): Fatima Zahra recalibrated the anemometer at the north ridge; the reading was 67.3. Two hikers passed the station and were logged.\nEntry 54 (day 57): Eli Brandt recalibrated the barometer at the north ridge; the reading was 98.8. Two hikers passed the station and were logged.\nEntry 55 (day 58): Fatima Zahra recalibrated the rain gauge at the north ridge; the reading was 85.7. Radio contact with the valley was intermittent.\nEntry 56 (day 59): Goran Ilic recalibrated the anemometer at the glacier edge; the reading was 27.8. Two hikers passed the station and were logged.\nEntry 57 (day 61): Ana Ruiz recalibrated the magnetometer at the glacier edge; the reading was 15.6. Snow fell intermittently through the shift.\nEntry 58 (day 62): Fatima Zahra recalibrated the barometer at the glacier edge; the reading was 1.6. Coffee supplies are running low.\nEntry 59 (day 63): Goran Ilic recalibrated the anemometer at the lake buoy; the reading was 74.8. Two hikers passed the station and were logged.\nEntry 60 (day 64): Eli Brandt recalibrated the spectrometer at the north ridge; the reading was 43.3. The team reviewed the safety checklist.\n\nWhat is the vault access code mentioned in the log, and who set it? Then list the five earliest entries in your own words."
+    }
+   ]
+  },
+  {
+   "id": "recall-4",
+   "category": "recall",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Operations log, Halvard research station:\n\nEntry 1 (day 1): Fatima Zahra recalibrated the barometer at the north ridge; the reading was 77.9. Radio contact with the valley was intermittent.\nEntry 2 (day 2): Eli Brandt recalibrated the magnetometer at the north ridge; the reading was 13.7. Coffee supplies are running low.\nEntry 3 (day 3): Jun Park recalibrated the seismometer at the lower hut; the reading was 13.5. Two hikers passed the station and were logged.\nEntry 4 (day 4): Goran Ilic recalibrated the spectrometer at the lake buoy; the reading was 7.6. Snow fell intermittently through the shift.\nEntry 5 (day 6): Fatima Zahra recalibrated the barometer at the glacier edge; the reading was 37.0. Winds were light and visibility was good.\nEntry 6 (day 6): Ana Ruiz recalibrated the anemometer at the glacier edge; the reading was 53.1. Winds were light and visibility was good.\nEntry 7 (day 6): Ana Ruiz recalibrated the spectrometer at the glacier edge; the reading was 41.7. Winds were light and visibility was good.\nEntry 8 (day 6): Hana Sato recalibrated the spectrometer at the lake buoy; the reading was 94.0. The team reviewed the safety checklist.\nEntry 9 (day 7): Fatima Zahra recalibrated the anemometer at the east mast; the reading was 65.8. Radio contact with the valley was intermittent.\nEntry 10 (day 9): Ana Ruiz recalibrated the anemometer at the lower hut; the reading was 64.9. Snow fell intermittently through the shift.\nEntry 11 (day 10): Ana Ruiz recalibrated the rain gauge at the east mast; the reading was 18.6. The generator was refuelled at the end of the shift.\nEntry 12 (day 10): Eli Brandt recalibrated the barometer at the lake buoy; the reading was 58.6. Radio contact with the valley was intermittent.\nEntry 13 (day 12): Jun Park recalibrated the spectrometer at the lake buoy; the reading was 22.3. A supply drone arrived late.\nEntry 14 (day 13): Goran Ilic recalibrated the rain gauge at the lower hut; the reading was 21.0. Winds were light and visibility was good.\nEntry 15 (day 14): Chen Wei recalibrated the anemometer at the lower hut; the reading was 4.1. Snow fell intermittently through the shift.\nEntry 16 (day 16): Kai Larsen recalibrated the rain gauge at the lake buoy; the reading was 91.1. Winds were light and visibility was good.\nEntry 17 (day 16): Ben Okoye recalibrated the magnetometer at the lake buoy; the reading was 56.1. The team reviewed the safety checklist.\nEntry 18 (day 17): Hana Sato recalibrated the barometer at the glacier edge; the reading was 95.8. Two hikers passed the station and were logged.\nEntry 19 (day 17): Lena Moss recalibrated the rain gauge at the lake buoy; the reading was 98.2. Snow fell intermittently through the shift.\nEntry 20 (day 17): Ana Ruiz recalibrated the seismometer at the east mast; the reading was 57.9. A supply drone arrived late.\nEntry 21 (day 18): Ivo Petrov recalibrated the barometer at the lower hut; the reading was 40.1. Two hikers passed the station and were logged.\nEntry 22 (day 19): Jun Park recalibrated the barometer at the lower hut; the reading was 24.4. A supply drone arrived late.\nEntry 23 (day 20): Ivo Petrov recalibrated the seismometer at the glacier edge; the reading was 30.6. A supply drone arrived late.\nEntry 24 (day 21): Ana Ruiz recalibrated the rain gauge at the north ridge; the reading was 67.1. Radio contact with the valley was intermittent.\nEntry 25 (day 23): Fatima Zahra recalibrated the barometer at the lower hut; the reading was 46.7. Winds were light and visibility was good.\nEntry 26 (day 24): Fatima Zahra recalibrated the barometer at the east mast; the reading was 0.9. Snow fell intermittently through the shift.\nEntry 27 (day 25): Eli Brandt recalibrated the spectrometer at the lake buoy; the reading was 4.1. Coffee supplies are running low.\nEntry 28 (day 26): Fatima Zahra recalibrated the spectrometer at the lower hut; the reading was 7.5. A supply drone arrived late.\nEntry 29 (day 28): Fatima Zahra recalibrated the spectrometer at the lake buoy; the reading was 35.3. Radio contact with the valley was intermittent.\nEntry 30 (day 28): Lena Moss recalibrated the rain gauge at the north ridge; the reading was 25.4. The team reviewed the safety checklist. Kai Larsen set the vault access code to 832140.\nEntry 31 (day 30): Ben Okoye recalibrated the magnetometer at the glacier edge; the reading was 82.3. The team reviewed the safety checklist.\nEntry 32 (day 31): Eli Brandt recalibrated the seismometer at the glacier edge; the reading was 48.2. The team reviewed the safety checklist.\nEntry 33 (day 32): Chen Wei recalibrated the anemometer at the glacier edge; the reading was 7.9. The generator was refuelled at the end of the shift.\nEntry 34 (day 33): Eli Brandt recalibrated the seismometer at the east mast; the reading was 28.5. Winds were light and visibility was good.\nEntry 35 (day 34): Jun Park recalibrated the spectrometer at the north ridge; the reading was 30.4. Two hikers passed the station and were logged.\nEntry 36 (day 34): Fatima Zahra recalibrated the magnetometer at the glacier edge; the reading was 23.8. The generator was refuelled at the end of the shift.\nEntry 37 (day 36): Eli Brandt recalibrated the barometer at the east mast; the reading was 72.3. Snow fell intermittently through the shift.\nEntry 38 (day 38): Fatima Zahra recalibrated the anemometer at the north ridge; the reading was 79.5. A supply drone arrived late.\nEntry 39 (day 39): Hana Sato recalibrated the rain gauge at the lake buoy; the reading was 30.1. Snow fell intermittently through the shift.\nEntry 40 (day 41): Lena Moss recalibrated the anemometer at the north ridge; the reading was 82.7. Snow fell intermittently through the shift.\nEntry 41 (day 42): Ana Ruiz recalibrated the magnetometer at the glacier edge; the reading was 89.6. The generator was refuelled at the end of the shift.\nEntry 42 (day 44): Eli Brandt recalibrated the rain gauge at the east mast; the reading was 52.5. Two hikers passed the station and were logged.\nEntry 43 (day 45): Kai Larsen recalibrated the seismometer at the east mast; the reading was 30.3. Coffee supplies are running low.\nEntry 44 (day 46): Eli Brandt recalibrated the barometer at the north ridge; the reading was 65.2. The team reviewed the safety checklist.\nEntry 45 (day 46): Eli Brandt recalibrated the seismometer at the glacier edge; the reading was 96.2. Radio contact with the valley was intermittent.\nEntry 46 (day 48): Hana Sato recalibrated the rain gauge at the north ridge; the reading was 25.3. The team reviewed the safety checklist.\nEntry 47 (day 50): Hana Sato recalibrated the rain gauge at the lower hut; the reading was 45.4. Coffee supplies are running low.\nEntry 48 (day 50): Chen Wei recalibrated the spectrometer at the east mast; the reading was 97.0. Coffee supplies are running low.\nEntry 49 (day 51): Jun Park recalibrated the anemometer at the lake buoy; the reading was 57.5. The team reviewed the safety checklist.\nEntry 50 (day 52): Eli Brandt recalibrated the anemometer at the east mast; the reading was 6.7. Winds were light and visibility was good.\nEntry 51 (day 52): Ivo Petrov recalibrated the barometer at the east mast; the reading was 25.2. Winds were light and visibility was good.\nEntry 52 (day 53): Dara Novak recalibrated the barometer at the lower hut; the reading was 4.2. A supply drone arrived late.\nEntry 53 (day 53): Hana Sato recalibrated the spectrometer at the north ridge; the reading was 81.9. A supply drone arrived late.\nEntry 54 (day 53): Chen Wei recalibrated the seismometer at the lake buoy; the reading was 62.4. Winds were light and visibility was good.\nEntry 55 (day 53): Jun Park recalibrated the spectrometer at the lower hut; the reading was 75.5. Radio contact with the valley was intermittent.\nEntry 56 (day 55): Goran Ilic recalibrated the magnetometer at the north ridge; the reading was 69.7. Coffee supplies are running low.\nEntry 57 (day 56): Dara Novak recalibrated the barometer at the lower hut; the reading was 91.0. Snow fell intermittently through the shift.\nEntry 58 (day 58): Ben Okoye recalibrated the rain gauge at the east mast; the reading was 79.3. Coffee supplies are running low.\nEntry 59 (day 59): Dara Novak recalibrated the seismometer at the east mast; the reading was 44.2. The team reviewed the safety checklist.\nEntry 60 (day 60): Eli Brandt recalibrated the anemometer at the east mast; the reading was 34.8. Snow fell intermittently through the shift.\n\nHow many entries did Hana Sato and Kai Larsen each log, and what instruments did they work on? Then summarize the supply situation."
+    }
+   ]
+  },
+  {
+   "id": "recall-5",
+   "category": "recall",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Operations log, Halvard research station:\n\nEntry 1 (day 3): Eli Brandt recalibrated the barometer at the east mast; the reading was 41.5. A supply drone arrived late.\nEntry 2 (day 4): Dara Novak recalibrated the magnetometer at the lower hut; the reading was 39.5. Radio contact with the valley was intermittent.\nEntry 3 (day 5): Ana Ruiz recalibrated the rain gauge at the north ridge; the reading was 21.0. Two hikers passed the station and were logged.\nEntry 4 (day 6): Ana Ruiz recalibrated the spectrometer at the north ridge; the reading was 8.9. The generator was refuelled at the end of the shift.\nEntry 5 (day 6): Lena Moss recalibrated the barometer at the lower hut; the reading was 76.8. The team reviewed the safety checklist.\nEntry 6 (day 6): Lena Moss recalibrated the rain gauge at the lake buoy; the reading was 52.8. The generator was refuelled at the end of the shift.\nEntry 7 (day 6): Ben Okoye recalibrated the anemometer at the north ridge; the reading was 81.8. Radio contact with the valley was intermittent.\nEntry 8 (day 7): Jun Park recalibrated the magnetometer at the east mast; the reading was 28.0. The generator was refuelled at the end of the shift.\nEntry 9 (day 9): Kai Larsen recalibrated the rain gauge at the north ridge; the reading was 27.7. Radio contact with the valley was intermittent.\nEntry 10 (day 11): Ben Okoye recalibrated the magnetometer at the glacier edge; the reading was 72.8. Snow fell intermittently through the shift.\nEntry 11 (day 11): Dara Novak recalibrated the spectrometer at the north ridge; the reading was 31.1. A supply drone arrived late.\nEntry 12 (day 12): Kai Larsen recalibrated the seismometer at the east mast; the reading was 0.6. Two hikers passed the station and were logged.\nEntry 13 (day 13): Eli Brandt recalibrated the spectrometer at the glacier edge; the reading was 26.6. Two hikers passed the station and were logged.\nEntry 14 (day 14): Dara Novak recalibrated the rain gauge at the glacier edge; the reading was 42.7. Coffee supplies are running low.\nEntry 15 (day 14): Dara Novak recalibrated the spectrometer at the north ridge; the reading was 13.0. The generator was refuelled at the end of the shift.\nEntry 16 (day 16): Chen Wei recalibrated the spectrometer at the north ridge; the reading was 1.6. A supply drone arrived late.\nEntry 17 (day 16): Dara Novak recalibrated the seismometer at the glacier edge; the reading was 69.9. Snow fell intermittently through the shift.\nEntry 18 (day 17): Ana Ruiz recalibrated the rain gauge at the east mast; the reading was 32.6. Coffee supplies are running low.\nEntry 19 (day 18): Goran Ilic recalibrated the anemometer at the north ridge; the reading was 91.9. Radio contact with the valley was intermittent.\nEntry 20 (day 19): Jun Park recalibrated the seismometer at the east mast; the reading was 11.3. Snow fell intermittently through the shift.\nEntry 21 (day 20): Ivo Petrov recalibrated the anemometer at the north ridge; the reading was 67.6. Coffee supplies are running low.\nEntry 22 (day 21): Ana Ruiz recalibrated the magnetometer at the lake buoy; the reading was 1.8. The team reviewed the safety checklist.\nEntry 23 (day 22): Kai Larsen recalibrated the rain gauge at the lake buoy; the reading was 21.9. A supply drone arrived late.\nEntry 24 (day 23): Eli Brandt recalibrated the anemometer at the lower hut; the reading was 94.3. Two hikers passed the station and were logged.\nEntry 25 (day 24): Dara Novak recalibrated the seismometer at the glacier edge; the reading was 83.7. Winds were light and visibility was good.\nEntry 26 (day 26): Lena Moss recalibrated the magnetometer at the lake buoy; the reading was 28.5. Radio contact with the valley was intermittent.\nEntry 27 (day 27): Fatima Zahra recalibrated the rain gauge at the north ridge; the reading was 28.4. Two hikers passed the station and were logged. Dara Novak set the vault access code to 883816.\nEntry 28 (day 27): Ana Ruiz recalibrated the barometer at the glacier edge; the reading was 29.3. A supply drone arrived late.\nEntry 29 (day 28): Ana Ruiz recalibrated the anemometer at the north ridge; the reading was 63.4. Coffee supplies are running low.\nEntry 30 (day 29): Lena Moss recalibrated the magnetometer at the lower hut; the reading was 81.7. The generator was refuelled at the end of the shift.\nEntry 31 (day 30): Lena Moss recalibrated the barometer at the north ridge; the reading was 42.1. Coffee supplies are running low.\nEntry 32 (day 32): Ivo Petrov recalibrated the barometer at the north ridge; the reading was 77.0. The team reviewed the safety checklist.\nEntry 33 (day 33): Fatima Zahra recalibrated the magnetometer at the east mast; the reading was 23.0. Two hikers passed the station and were logged.\nEntry 34 (day 34): Eli Brandt recalibrated the spectrometer at the east mast; the reading was 92.0. The generator was refuelled at the end of the shift.\nEntry 35 (day 36): Lena Moss recalibrated the rain gauge at the east mast; the reading was 38.8. A supply drone arrived late.\nEntry 36 (day 36): Ben Okoye recalibrated the rain gauge at the lake buoy; the reading was 97.7. Snow fell intermittently through the shift.\nEntry 37 (day 38): Fatima Zahra recalibrated the magnetometer at the east mast; the reading was 66.4. Snow fell intermittently through the shift.\nEntry 38 (day 39): Hana Sato recalibrated the anemometer at the lake buoy; the reading was 48.8. Coffee supplies are running low.\nEntry 39 (day 40): Kai Larsen recalibrated the seismometer at the east mast; the reading was 15.6. Radio contact with the valley was intermittent.\nEntry 40 (day 41): Chen Wei recalibrated the magnetometer at the glacier edge; the reading was 24.5. Coffee supplies are running low.\nEntry 41 (day 42): Dara Novak recalibrated the rain gauge at the east mast; the reading was 66.7. Radio contact with the valley was intermittent.\nEntry 42 (day 43): Goran Ilic recalibrated the seismometer at the lake buoy; the reading was 9.7. A supply drone arrived late.\nEntry 43 (day 44): Hana Sato recalibrated the seismometer at the lower hut; the reading was 96.2. Radio contact with the valley was intermittent.\nEntry 44 (day 45): Goran Ilic recalibrated the rain gauge at the east mast; the reading was 22.8. A supply drone arrived late.\nEntry 45 (day 46): Kai Larsen recalibrated the rain gauge at the lower hut; the reading was 78.9. The team reviewed the safety checklist.\nEntry 46 (day 47): Ana Ruiz recalibrated the magnetometer at the lake buoy; the reading was 77.6. Snow fell intermittently through the shift.\nEntry 47 (day 48): Kai Larsen recalibrated the seismometer at the east mast; the reading was 14.6. The generator was refuelled at the end of the shift.\nEntry 48 (day 48): Lena Moss recalibrated the rain gauge at the glacier edge; the reading was 76.5. Two hikers passed the station and were logged.\nEntry 49 (day 50): Jun Park recalibrated the magnetometer at the east mast; the reading was 80.0. Coffee supplies are running low.\nEntry 50 (day 52): Dara Novak recalibrated the seismometer at the glacier edge; the reading was 90.8. Winds were light and visibility was good.\nEntry 51 (day 54): Goran Ilic recalibrated the magnetometer at the north ridge; the reading was 89.9. Two hikers passed the station and were logged.\nEntry 52 (day 55): Ana Ruiz recalibrated the barometer at the glacier edge; the reading was 61.7. Coffee supplies are running low.\nEntry 53 (day 56): Ivo Petrov recalibrated the anemometer at the lake buoy; the reading was 17.8. Two hikers passed the station and were logged.\nEntry 54 (day 58): Dara Novak recalibrated the spectrometer at the glacier edge; the reading was 18.3. Two hikers passed the station and were logged.\nEntry 55 (day 58): Ana Ruiz recalibrated the magnetometer at the east mast; the reading was 8.3. A supply drone arrived late.\nEntry 56 (day 59): Kai Larsen recalibrated the barometer at the glacier edge; the reading was 68.5. Winds were light and visibility was good.\nEntry 57 (day 60): Hana Sato recalibrated the seismometer at the lower hut; the reading was 30.7. Snow fell intermittently through the shift.\nEntry 58 (day 60): Eli Brandt recalibrated the barometer at the east mast; the reading was 8.8. Snow fell intermittently through the shift.\nEntry 59 (day 60): Ben Okoye recalibrated the rain gauge at the north ridge; the reading was 88.3. Coffee supplies are running low.\nEntry 60 (day 61): Ben Okoye recalibrated the anemometer at the glacier edge; the reading was 69.1. Winds were light and visibility was good.\n\nWhich instruments were worked on at the glacier edge, and by whom? Then write a handover note for the next team."
+    }
+   ]
+  },
+  {
+   "id": "recall-6",
+   "category": "recall",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Operations log, Halvard research station:\n\nEntry 1 (day 3): Eli Brandt recalibrated the rain gauge at the lower hut; the reading was 84.1. The team reviewed the safety checklist.\nEntry 2 (day 5): Kai Larsen recalibrated the barometer at the lake buoy; the reading was 6.9. Two hikers passed the station and were logged.\nEntry 3 (day 5): Eli Brandt recalibrated the barometer at the lower hut; the reading was 41.9. A supply drone arrived late.\nEntry 4 (day 5): Fatima Zahra recalibrated the anemometer at the glacier edge; the reading was 58.4. Winds were light and visibility was good.\nEntry 5 (day 6): Lena Moss recalibrated the rain gauge at the east mast; the reading was 11.3. Radio contact with the valley was intermittent.\nEntry 6 (day 7): Ivo Petrov recalibrated the magnetometer at the north ridge; the reading was 74.9. Winds were light and visibility was good.\nEntry 7 (day 8): Chen Wei recalibrated the seismometer at the lower hut; the reading was 4.4. Snow fell intermittently through the shift.\nEntry 8 (day 10): Goran Ilic recalibrated the seismometer at the lake buoy; the reading was 91.6. Snow fell intermittently through the shift.\nEntry 9 (day 10): Lena Moss recalibrated the magnetometer at the north ridge; the reading was 22.9. The generator was refuelled at the end of the shift.\nEntry 10 (day 11): Goran Ilic recalibrated the anemometer at the lower hut; the reading was 65.2. A supply drone arrived late.\nEntry 11 (day 12): Goran Ilic recalibrated the magnetometer at the lower hut; the reading was 3.3. The generator was refuelled at the end of the shift.\nEntry 12 (day 12): Eli Brandt recalibrated the magnetometer at the north ridge; the reading was 19.9. Winds were light and visibility was good.\nEntry 13 (day 14): Dara Novak recalibrated the seismometer at the glacier edge; the reading was 50.0. Coffee supplies are running low.\nEntry 14 (day 15): Ben Okoye recalibrated the barometer at the lower hut; the reading was 54.3. The team reviewed the safety checklist.\nEntry 15 (day 17): Ana Ruiz recalibrated the barometer at the east mast; the reading was 12.2. Radio contact with the valley was intermittent.\nEntry 16 (day 18): Dara Novak recalibrated the anemometer at the glacier edge; the reading was 35.7. Winds were light and visibility was good.\nEntry 17 (day 20): Hana Sato recalibrated the seismometer at the lake buoy; the reading was 68.8. The team reviewed the safety checklist.\nEntry 18 (day 21): Jun Park recalibrated the spectrometer at the east mast; the reading was 47.4. The generator was refuelled at the end of the shift.\nEntry 19 (day 22): Kai Larsen recalibrated the magnetometer at the lake buoy; the reading was 6.4. Radio contact with the valley was intermittent.\nEntry 20 (day 23): Hana Sato recalibrated the seismometer at the glacier edge; the reading was 83.4. Two hikers passed the station and were logged.\nEntry 21 (day 24): Dara Novak recalibrated the anemometer at the lake buoy; the reading was 23.1. Two hikers passed the station and were logged.\nEntry 22 (day 25): Hana Sato recalibrated the spectrometer at the lake buoy; the reading was 64.3. Two hikers passed the station and were logged. Goran Ilic set the vault access code to 357391.\nEntry 23 (day 27): Jun Park recalibrated the spectrometer at the east mast; the reading was 26.9. Radio contact with the valley was intermittent.\nEntry 24 (day 28): Lena Moss recalibrated the spectrometer at the north ridge; the reading was 6.8. The team reviewed the safety checklist.\nEntry 25 (day 28): Goran Ilic recalibrated the magnetometer at the lower hut; the reading was 25.7. A supply drone arrived late.\nEntry 26 (day 30): Ivo Petrov recalibrated the spectrometer at the lake buoy; the reading was 49.6. A supply drone arrived late.\nEntry 27 (day 32): Jun Park recalibrated the spectrometer at the lake buoy; the reading was 75.2. Radio contact with the valley was intermittent.\nEntry 28 (day 33): Eli Brandt recalibrated the barometer at the east mast; the reading was 50.6. The generator was refuelled at the end of the shift.\nEntry 29 (day 35): Ivo Petrov recalibrated the spectrometer at the glacier edge; the reading was 67.9. Winds were light and visibility was good.\nEntry 30 (day 37): Jun Park recalibrated the anemometer at the lower hut; the reading was 46.8. Radio contact with the valley was intermittent.\nEntry 31 (day 38): Lena Moss recalibrated the seismometer at the lake buoy; the reading was 61.6. A supply drone arrived late.\nEntry 32 (day 39): Ivo Petrov recalibrated the magnetometer at the lower hut; the reading was 16.9. The team reviewed the safety checklist.\nEntry 33 (day 40): Lena Moss recalibrated the rain gauge at the east mast; the reading was 20.8. Snow fell intermittently through the shift.\nEntry 34 (day 41): Fatima Zahra recalibrated the barometer at the lower hut; the reading was 55.5. Two hikers passed the station and were logged.\nEntry 35 (day 42): Ivo Petrov recalibrated the anemometer at the lower hut; the reading was 60.5. Winds were light and visibility was good.\nEntry 36 (day 43): Ben Okoye recalibrated the magnetometer at the north ridge; the reading was 92.6. Snow fell intermittently through the shift.\nEntry 37 (day 45): Jun Park recalibrated the magnetometer at the east mast; the reading was 9.3. A supply drone arrived late.\nEntry 38 (day 46): Dara Novak recalibrated the anemometer at the east mast; the reading was 89.7. Snow fell intermittently through the shift.\nEntry 39 (day 47): Jun Park recalibrated the seismometer at the glacier edge; the reading was 89.2. The team reviewed the safety checklist.\nEntry 40 (day 47): Ivo Petrov recalibrated the seismometer at the north ridge; the reading was 23.8. Two hikers passed the station and were logged.\nEntry 41 (day 48): Ben Okoye recalibrated the magnetometer at the glacier edge; the reading was 24.8. Coffee supplies are running low.\nEntry 42 (day 48): Kai Larsen recalibrated the anemometer at the east mast; the reading was 67.2. A supply drone arrived late.\nEntry 43 (day 49): Eli Brandt recalibrated the spectrometer at the glacier edge; the reading was 74.2. Radio contact with the valley was intermittent.\nEntry 44 (day 50): Goran Ilic recalibrated the seismometer at the lower hut; the reading was 8.5. Radio contact with the valley was intermittent.\nEntry 45 (day 52): Kai Larsen recalibrated the spectrometer at the east mast; the reading was 70.7. Winds were light and visibility was good.\nEntry 46 (day 52): Kai Larsen recalibrated the barometer at the north ridge; the reading was 57.6. Coffee supplies are running low.\nEntry 47 (day 52): Eli Brandt recalibrated the seismometer at the north ridge; the reading was 27.3. The generator was refuelled at the end of the shift.\nEntry 48 (day 53): Lena Moss recalibrated the magnetometer at the east mast; the reading was 44.0. Radio contact with the valley was intermittent.\nEntry 49 (day 55): Ben Okoye recalibrated the rain gauge at the east mast; the reading was 63.2. Winds were light and visibility was good.\nEntry 50 (day 57): Fatima Zahra recalibrated the spectrometer at the east mast; the reading was 9.7. Winds were light and visibility was good.\nEntry 51 (day 57): Ivo Petrov recalibrated the anemometer at the lake buoy; the reading was 57.0. A supply drone arrived late.\nEntry 52 (day 57): Goran Ilic recalibrated the seismometer at the lake buoy; the reading was 78.7. Two hikers passed the station and were logged.\nEntry 53 (day 58): Ana Ruiz recalibrated the spectrometer at the glacier edge; the reading was 76.6. Winds were light and visibility was good.\nEntry 54 (day 59): Jun Park recalibrated the magnetometer at the glacier edge; the reading was 10.5. Winds were light and visibility was good.\nEntry 55 (day 59): Lena Moss recalibrated the spectrometer at the glacier edge; the reading was 16.3. Radio contact with the valley was intermittent.\nEntry 56 (day 61): Chen Wei recalibrated the rain gauge at the east mast; the reading was 82.7. Winds were light and visibility was good.\nEntry 57 (day 61): Lena Moss recalibrated the anemometer at the lower hut; the reading was 15.4. Coffee supplies are running low.\nEntry 58 (day 61): Ben Okoye recalibrated the seismometer at the lower hut; the reading was 50.3. Two hikers passed the station and were logged.\nEntry 59 (day 63): Ben Okoye recalibrated the barometer at the north ridge; the reading was 2.0. A supply drone arrived late.\nEntry 60 (day 64): Kai Larsen recalibrated the barometer at the glacier edge; the reading was 13.8. The generator was refuelled at the end of the shift.\n\nGive the day and reading of every barometer entry, then explain what the readings suggest about the weather."
+    }
+   ]
+  },
+  {
+   "id": "recall-7",
+   "category": "recall",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Operations log, Halvard research station:\n\nEntry 1 (day 2): Eli Brandt recalibrated the anemometer at the north ridge; the reading was 48.2. Coffee supplies are running low.\nEntry 2 (day 4): Hana Sato recalibrated the anemometer at the north ridge; the reading was 10.6. Radio contact with the valley was intermittent.\nEntry 3 (day 4): Hana Sato recalibrated the barometer at the lake buoy; the reading was 20.7. A supply drone arrived late.\nEntry 4 (day 5): Hana Sato recalibrated the magnetometer at the lower hut; the reading was 89.6. Snow fell intermittently through the shift.\nEntry 5 (day 6): Goran Ilic recalibrated the anemometer at the lower hut; the reading was 51.0. Snow fell intermittently through the shift.\nEntry 6 (day 7): Fatima Zahra recalibrated the seismometer at the lower hut; the reading was 64.3. The generator was refuelled at the end of the shift.\nEntry 7 (day 8): Fatima Zahra recalibrated the rain gauge at the lower hut; the reading was 77.9. The generator was refuelled at the end of the shift.\nEntry 8 (day 9): Fatima Zahra recalibrated the barometer at the lake buoy; the reading was 73.8. Snow fell intermittently through the shift.\nEntry 9 (day 9): Dara Novak recalibrated the spectrometer at the glacier edge; the reading was 27.2. Two hikers passed the station and were logged.\nEntry 10 (day 9): Ivo Petrov recalibrated the barometer at the lower hut; the reading was 84.3. Radio contact with the valley was intermittent.\nEntry 11 (day 10): Hana Sato recalibrated the magnetometer at the east mast; the reading was 6.6. Two hikers passed the station and were logged.\nEntry 12 (day 11): Eli Brandt recalibrated the barometer at the east mast; the reading was 52.6. Coffee supplies are running low.\nEntry 13 (day 13): Ivo Petrov recalibrated the barometer at the glacier edge; the reading was 31.6. The generator was refuelled at the end of the shift.\nEntry 14 (day 13): Ivo Petrov recalibrated the barometer at the lake buoy; the reading was 3.5. A supply drone arrived late.\nEntry 15 (day 14): Dara Novak recalibrated the barometer at the lower hut; the reading was 99.2. Radio contact with the valley was intermittent.\nEntry 16 (day 16): Dara Novak recalibrated the barometer at the north ridge; the reading was 10.3. Snow fell intermittently through the shift.\nEntry 17 (day 17): Ben Okoye recalibrated the seismometer at the north ridge; the reading was 30.1. Coffee supplies are running low.\nEntry 18 (day 19): Fatima Zahra recalibrated the rain gauge at the lower hut; the reading was 61.1. The generator was refuelled at the end of the shift.\nEntry 19 (day 21): Dara Novak recalibrated the barometer at the east mast; the reading was 10.3. Radio contact with the valley was intermittent.\nEntry 20 (day 23): Kai Larsen recalibrated the spectrometer at the lake buoy; the reading was 45.0. Winds were light and visibility was good.\nEntry 21 (day 25): Hana Sato recalibrated the anemometer at the lake buoy; the reading was 23.3. Winds were light and visibility was good.\nEntry 22 (day 25): Lena Moss recalibrated the magnetometer at the lake buoy; the reading was 59.5. The generator was refuelled at the end of the shift.\nEntry 23 (day 25): Ivo Petrov recalibrated the seismometer at the lake buoy; the reading was 1.9. Two hikers passed the station and were logged.\nEntry 24 (day 25): Ivo Petrov recalibrated the magnetometer at the lower hut; the reading was 68.8. Snow fell intermittently through the shift.\nEntry 25 (day 25): Ivo Petrov recalibrated the barometer at the north ridge; the reading was 97.2. Winds were light and visibility was good.\nEntry 26 (day 27): Lena Moss recalibrated the seismometer at the lower hut; the reading was 35.7. Coffee supplies are running low.\nEntry 27 (day 28): Ben Okoye recalibrated the rain gauge at the lower hut; the reading was 84.2. Radio contact with the valley was intermittent. Ben Okoye set the vault access code to 916648.\nEntry 28 (day 29): Ana Ruiz recalibrated the spectrometer at the glacier edge; the reading was 42.5. Snow fell intermittently through the shift.\nEntry 29 (day 31): Eli Brandt recalibrated the spectrometer at the lake buoy; the reading was 21.7. The team reviewed the safety checklist.\nEntry 30 (day 32): Lena Moss recalibrated the spectrometer at the east mast; the reading was 85.2. Winds were light and visibility was good.\nEntry 31 (day 33): Ana Ruiz recalibrated the spectrometer at the lake buoy; the reading was 84.7. Snow fell intermittently through the shift.\nEntry 32 (day 34): Lena Moss recalibrated the magnetometer at the lower hut; the reading was 60.0. A supply drone arrived late.\nEntry 33 (day 36): Hana Sato recalibrated the seismometer at the glacier edge; the reading was 84.0. The team reviewed the safety checklist.\nEntry 34 (day 38): Goran Ilic recalibrated the barometer at the lower hut; the reading was 63.8. Radio contact with the valley was intermittent.\nEntry 35 (day 40): Goran Ilic recalibrated the rain gauge at the lower hut; the reading was 97.3. Coffee supplies are running low.\nEntry 36 (day 42): Ivo Petrov recalibrated the anemometer at the east mast; the reading was 92.7. The team reviewed the safety checklist.\nEntry 37 (day 43): Kai Larsen recalibrated the magnetometer at the lake buoy; the reading was 30.2. Snow fell intermittently through the shift.\nEntry 38 (day 44): Dara Novak recalibrated the rain gauge at the north ridge; the reading was 44.6. A supply drone arrived late.\nEntry 39 (day 45): Fatima Zahra recalibrated the magnetometer at the east mast; the reading was 12.6. A supply drone arrived late.\nEntry 40 (day 45): Ivo Petrov recalibrated the spectrometer at the lake buoy; the reading was 61.3. Coffee supplies are running low.\nEntry 41 (day 46): Chen Wei recalibrated the spectrometer at the lower hut; the reading was 14.8. The generator was refuelled at the end of the shift.\nEntry 42 (day 47): Fatima Zahra recalibrated the barometer at the glacier edge; the reading was 72.5. Snow fell intermittently through the shift.\nEntry 43 (day 48): Ben Okoye recalibrated the anemometer at the lower hut; the reading was 70.9. Two hikers passed the station and were logged.\nEntry 44 (day 49): Lena Moss recalibrated the rain gauge at the lower hut; the reading was 35.0. The generator was refuelled at the end of the shift.\nEntry 45 (day 50): Chen Wei recalibrated the anemometer at the north ridge; the reading was 3.7. The team reviewed the safety checklist.\nEntry 46 (day 52): Ana Ruiz recalibrated the seismometer at the east mast; the reading was 80.6. A supply drone arrived late.\nEntry 47 (day 54): Ana Ruiz recalibrated the spectrometer at the east mast; the reading was 28.5. Snow fell intermittently through the shift.\nEntry 48 (day 55): Fatima Zahra recalibrated the spectrometer at the east mast; the reading was 48.3. The generator was refuelled at the end of the shift.\nEntry 49 (day 56): Kai Larsen recalibrated the anemometer at the glacier edge; the reading was 35.4. Coffee supplies are running low.\nEntry 50 (day 56): Jun Park recalibrated the seismometer at the north ridge; the reading was 13.3. The generator was refuelled at the end of the shift.\nEntry 51 (day 56): Hana Sato recalibrated the rain gauge at the east mast; the reading was 90.9. Coffee supplies are running low.\nEntry 52 (day 56): Goran Ilic recalibrated the magnetometer at the glacier edge; the reading was 41.5. A supply drone arrived late.\nEntry 53 (day 57): Lena Moss recalibrated the seismometer at the east mast; the reading was 68.2. The team reviewed the safety checklist.\nEntry 54 (day 57): Goran Ilic recalibrated the rain gauge at the glacier edge; the reading was 62.3. Radio contact with the valley was intermittent.\nEntry 55 (day 58): Dara Novak recalibrated the rain gauge at the glacier edge; the reading was 61.3. Radio contact with the valley was intermittent.\nEntry 56 (day 59): Lena Moss recalibrated the anemometer at the lake buoy; the reading was 34.9. Coffee supplies are running low.\nEntry 57 (day 61): Ana Ruiz recalibrated the barometer at the lake buoy; the reading was 2.4. Snow fell intermittently through the shift.\nEntry 58 (day 62): Ben Okoye recalibrated the rain gauge at the glacier edge; the reading was 60.5. The team reviewed the safety checklist.\nEntry 59 (day 63): Ben Okoye recalibrated the spectrometer at the north ridge; the reading was 90.2. Radio contact with the valley was intermittent.\nEntry 60 (day 64): Ben Okoye recalibrated the magnetometer at the lower hut; the reading was 32.6. Snow fell intermittently through the shift.\n\nWho logged the last five entries, and what did each one do? Then point out anything unusual in the log."
+    }
+   ]
+  }
+ ]
+}

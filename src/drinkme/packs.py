@@ -89,6 +89,7 @@ def local_packs(root: str | None = None) -> list[LocalPack]:
     base = root or os.environ.get("DRINKME_HOME", os.path.expanduser("~/.cache/drinkme"))
     proot = os.path.join(base, "packs")
     from .codec.pack import refusal_for_meta
+    from .serving.ngram_layout import mapped_bytes
     from .serving.vision import enabled_from_env
     from .suggest import MODELS
 
@@ -116,8 +117,9 @@ def local_packs(root: str | None = None) -> list[LocalPack]:
         packed_bytes = sum(os.path.getsize(f)
                            for f in glob.glob(os.path.join(pack_dir, "*.npz")))
         canonical = pack_dir == _default_pack_dir(base, hf_repo, revision)
-        # the vision tower's share left out when images are off (fit.py)
-        resident_bytes = served_resident_bytes(meta, vision_on)
+        # the vision tower's share left out when images are off, an n-gram
+        # table's when the loader will map it (ngram_layout.mapped_bytes)
+        resident_bytes = served_resident_bytes(meta, vision_on, mapped_bytes(pack_dir))
         resident_estimated = resident_bytes is None
         if resident_bytes is None:
             resident_bytes = packed_bytes  # no residentBytes key: npz sum, marked estimated
@@ -291,13 +293,46 @@ def kv_gib_per_token(config: dict) -> float:
     fields there (a `Qwen3_5ForConditionalGeneration` composite config),
     exactly what `cfg.get_text_config()` does for the live transformers
     objects elsewhere in this tree; here the config is a plain dict read off
-    disk, so it's unwrapped by hand."""
+    disk, so it's unwrapped by hand. The layer types are ctx_checkpoints.
+    layer_kinds': nemotron_h's config.json names them `layers_block_type`
+    ("attention" for its full-attention layers, 6 of Lightning-30B-A3B's
+    52; its Mamba2 and MoE layers hold no KV). qwen4_exp's QSA layers
+    (spelled full_attention in Flash-Next's config.json, qwen_sparse_attention
+    in Clay's exports, indexed_attention once transformers reads them) hold,
+    beside their KV, what serving/kvcache.LiveStaticCompressedLayer
+    allocates from the cache's length: per token the raw (key, cos, sin)
+    state, `indexer_head_dim` x `indexer_kv_heads` + 2 x the rotary dim
+    bf16, one int64 count, and a pooled key, `indexer_head_dim` x
+    `indexer_kv_heads` bf16, per `indexer_compress_ratio` tokens (the one
+    incomplete group's tail and the 0-dim counter are per layer, not per
+    token, and not charged)."""
+    from .serving.ctx_checkpoints import layer_kinds
+
     tc = config.get("text_config", config)
     head_dim = int(tc.get("head_dim") or tc["hidden_size"] // tc["num_attention_heads"])
-    layer_types = tc.get("layer_types")
-    n_layers = (sum(1 for t in layer_types if t == "full_attention") if layer_types
+    layer_types = layer_kinds(tc)
+    n_layers = (sum(1 for t in layer_types if t in KV_LAYER_KINDS) if layer_types
                else int(tc["num_hidden_layers"]))
-    return (2 * n_layers * int(tc["num_key_value_heads"]) * head_dim * 2) / GIB
+    per_layer = 2 * int(tc["num_key_value_heads"]) * head_dim * 2
+    if tc.get("indexer_head_dim"):
+        key = int(tc["indexer_head_dim"]) * int(tc.get("indexer_kv_heads") or 1)
+        per_layer += (key + 2 * rotary_dim(tc)) * 2 + 8 + key * 2 / int(tc["indexer_compress_ratio"])
+    return (n_layers * per_layer) / GIB
+
+
+def rotary_dim(text_config: dict) -> int:
+    """The rotated part of an attention head, transformers' rope init's
+    `int(head_dim * partial_rotary_factor)` (the factor in rope_parameters,
+    or at the top level of an older config)."""
+    tc = text_config
+    head_dim = int(tc.get("head_dim") or tc["hidden_size"] // tc["num_attention_heads"])
+    factor = (tc.get("rope_parameters") or {}).get("partial_rotary_factor",
+                                                   tc.get("partial_rotary_factor", 1.0))
+    return int(head_dim * factor)
+
+
+# the layer kinds whose cache grows a row per token (kv_gib_per_token)
+KV_LAYER_KINDS = ("full_attention", "indexed_attention", "qwen_sparse_attention")
 
 
 def ctx_estimate(explicit: int | None) -> int:
@@ -377,7 +412,7 @@ def checkpoint_gib(config: dict, ctx: int, slots: int, n_max: int,
     one = ctx_checkpoints.config_bytes(config, 2, ctx)
     media = ctx_checkpoints.media_from_env(warn=False) if "vision_config" in config else 0
     tc = config.get("text_config", config)
-    types = set(tc.get("layer_types") or ())
+    types = set(ctx_checkpoints.layer_kinds(tc))
     snaps = (tc.get("model_type") in suffix_cache.FAMILIES and "linear_attention" in types
              and not types & {"sliding_attention", "chunked_attention"})
     snap = one if suffix and slots and snaps else 0

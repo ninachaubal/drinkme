@@ -16,7 +16,7 @@ import json
 
 import pytest
 
-from drinkme import cli, packs, serve
+from drinkme import cli, exitcodes, packs, serve
 from drinkme.bootstrap import BootstrapOutcome
 
 
@@ -151,6 +151,30 @@ def test_an_explicit_unsupported_model_is_refused_before_any_download_or_pack(mo
     assert "model_type 'qwen2' is not one the mlx runtime serves" in str(ei.value)
 
 
+@pytest.mark.parametrize("kw, env", [
+    ({"rope_scaling": {"rope_type": "yarn", "factor": 2.0}}, None),
+    ({}, {"DRINKME_ROPE_SCALING": "yarn:2"})])
+def test_mlx_unsupported_flags_are_a_usage_error_before_any_pack(monkeypatch, kw, env):
+    # not a ValueError traceback from deep in the loader, and not after a
+    # download or a pack
+    for k, v in (env or {}).items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(serve, "ensure_pack", lambda *a, **k: pytest.fail("packed before the flag door"))
+    monkeypatch.setattr(serve, "build_engine", lambda *a, **k: pytest.fail("loaded before the flag door"))
+    with pytest.raises(exitcodes.Usage, match="not implemented on the MLX engine"):
+        serve.run("Qwen/Qwen3-8B", None, runtime="mlx", **kw)
+
+
+def test_prefix_slots_pass_the_mlx_flag_door(monkeypatch):
+    # served on mlx since 1.3.0: the door must not refuse it
+    class Reached(Exception):
+        pass
+
+    monkeypatch.setattr(serve, "ensure_pack", lambda *a, **k: (_ for _ in ()).throw(Reached()))
+    with pytest.raises(Reached):
+        serve.run("Qwen/Qwen3-8B", None, runtime="mlx", prefix_slots=2)
+
+
 def test_a_supported_explicit_model_passes_the_door(monkeypatch):
     class Reached(Exception):
         pass
@@ -197,10 +221,15 @@ def test_the_predicate_matches_the_mlx_loaders_tables():
     assert runtimes.refusal("torch", None) is None and runtimes.refusal("torch", "anything") is None
     assert runtimes.refusal("mlx", "qwen3") is None
     assert runtimes.refusal("mlx", "qwen3_5") is None and runtimes.refusal("mlx", "qwen3_5_text") is None
+    # serving/experts_mlx.py over the expert records
+    for mt in ("qwen3_moe", "qwen3_5_moe", "qwen3_5_moe_text", "nemotron_h"):
+        assert runtimes.refusal("mlx", mt) is None
+    for mt in ("qwen4_exp", "qwen4_exp_text"):
+        assert "mlx-lm has no qwen4_exp model" in runtimes.refusal("mlx", mt)
+        assert "(the Qwen4 preview)" in runtimes.refusal("mlx", mt)
     assert runtimes.offer_refusal("mlx", "qwen3_5") is None  # offered since 2026-10-16
     assert runtimes.offer_refusal("torch", "qwen3_5") is None and runtimes.offer_refusal("mlx", "qwen3") is None
     assert "hybrid DeltaNet" in runtimes.refusal("mlx", "qwen3_next")
-    assert "hybrid DeltaNet" in runtimes.refusal("mlx", "qwen3_5_moe")
     assert "not one the mlx runtime serves" in runtimes.refusal("mlx", "qwen2")
     assert "family unknown" in runtimes.refusal("mlx", None)
     with pytest.raises(ValueError):
@@ -212,6 +241,18 @@ def test_the_predicate_matches_the_mlx_loaders_tables():
         engine_mlx.refuse_unsupported({"model_type": "qwen3_next"})
     engine_mlx.refuse_unsupported({"model_type": "qwen3_5"})  # served
 
+
+
+@pytest.mark.parametrize("mt", ["qwen4_moe", "qwen4_moe_text"])
+def test_qwen4_moe_is_refused_on_mlx_by_its_own_name(mt):
+    """Qwen4-35B-A3B (transformers 5.26 qwen4_moe, the preview's code renamed)
+    has no mlx trunk either: refused naming its own family, served on torch."""
+    from drinkme import runtimes
+
+    why = runtimes.refusal("mlx", mt)
+    assert why and f"model_type {mt!r} (Qwen4 MoE)" in why and "mlx-lm has no qwen4_moe model" in why
+    assert "qwen4_exp" not in why
+    assert not runtimes.supported("mlx", mt) and runtimes.supported("torch", mt)
 
 def test_every_menu_row_names_its_family():
     from drinkme.suggest import MODELS
@@ -250,8 +291,8 @@ def _serve_until_bootstrap(monkeypatch, argv):
     (False, ["serve", "--model", "Qwen3-0.6B", "--runtime", "mlx"])])
 def test_serve_on_the_mlx_runtime_says_what_it_lacks_before_anything_else(
         monkeypatch, capsys, apple, argv):
-    # the mlx runtime has no prefix cache and no speculation, which the
-    # default flags never surface: serve says so first, ahead of the
+    # what the mlx runtime lacks (image input, sleep/wake), which the default
+    # flags never surface: serve says so first, ahead of the
     # bootstrap's install lines, the no-model picker and the revision pin,
     # all of which print before serve.run is reached.
     monkeypatch.setattr(serve, "apple_silicon", lambda: apple)

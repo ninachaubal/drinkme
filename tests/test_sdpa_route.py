@@ -86,6 +86,7 @@ def test_route_kernels_routes_attention_and_keeps_its_record(monkeypatch):
     monkeypatch.setattr(kernel_route, "_install_stock_gemv", lambda model, device: ("linear", "stock"))
     monkeypatch.setattr(kernel_route.deltanet, "route", lambda model, device: "none")
     monkeypatch.setattr(kernel_route.deltanet_conv, "route", lambda model, device: "none")
+    monkeypatch.setattr(kernel_route.mamba_prefill, "route", lambda model, device: "none")
     rec = kernel_route.route_kernels(object(), "cuda")
     assert seen == ["cuda"]
     # the record composes the published engine string: no attention key

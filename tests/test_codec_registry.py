@@ -27,7 +27,7 @@ import torch
 
 from drinkme.codec import radix_pack as rp, registry
 from drinkme.codec.registry import (KERNELS, CPU, DENSE, FORMATS, GEMV, MC,
-                                    METAL, OPS, RADIX, RAW, ROW_SUBSET, TABLE, TRITON)
+                                    METAL, OPS, RADIX, RAW, ROW_SUBSET, TABLE, TILE, TRITON)
 from drinkme.codec.swap import make_module
 from drinkme.serving import draft_vocab, mtp
 from drinkme.serving.engines import load_compressed
@@ -90,14 +90,21 @@ def test_only_radix_on_triton_has_a_row_subset_kernel():
 
 def test_the_metal_rows_are_radix_and_raw_dense_only():
     """The radix tensor (RadixLinear: metal/gemv_radix + dense_radix, gated
-    by bench/radix_bitpin_mlx.py) has dense, gemv and multi-column rows
-    (the last the speculative verify's, gemv_radix._GEMV_MC); the raw
-    fallback (engine_mlx.RawLinear, mlx's own matmul) has dense only, as on
-    every kernel; no Metal row has a row-subset kernel."""
+    by bench/radix_bitpin_mlx.py, and metal/tile_radix, gated by
+    bench/radix_tile_bitpin_mlx.py) has dense, gemv, multi-column and tile
+    rows (the multi-column the speculative verify's, gemv_radix._GEMV_MC;
+    the tile 3..32 rows where metal/route.py sends them); the raw fallback
+    (engine_mlx.RawLinear, mlx's own matmul) has dense only, as on every
+    kernel; no Metal row has a row-subset kernel, and only Metal has a tile
+    kernel."""
     for f in (RADIX,):
         assert registry.supported(f, 0, GEMV, METAL) and registry.supported(f, 0, DENSE, METAL)
-        assert registry.supported(f, 0, MC, METAL)
+        assert registry.supported(f, 0, MC, METAL) and registry.supported(f, 0, TILE, METAL)
     assert registry.supported(RAW, 0, DENSE, METAL)
+    assert not registry.supported(RAW, 0, TILE, METAL)
+    for k in (TRITON, CPU):
+        for f, l in FORMATS:
+            assert not registry.supported(f, l, TILE, k), (f, k)
     assert not registry.supported(RAW, 0, GEMV, METAL) and not registry.supported(RAW, 0, MC, METAL)
     for key, ok in TABLE.items():
         f, l, op, b = key

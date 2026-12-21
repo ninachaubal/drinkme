@@ -157,3 +157,32 @@ def test_nothing_fits_names_the_smallest_and_lists_local_packs(monkeypatch, caps
     assert "nothing fits" in err
     assert "Qwen3-0.6B" in err  # the smallest candidate on the menu
     assert "--model" in err
+    assert "Try a smaller --ctx" in err  # a next step a newcomer can take
+
+
+def test_confirming_an_off_menu_local_pack_serves_its_bound_pack_not_hub_main(monkeypatch, tmp_path):
+    import json
+
+    from drinkme.serving import checkpoint
+
+    old = "1" * 40
+    pdir = tmp_path / "packs" / f"org--big@{old[:12]}"
+    (pdir / "checkpoint").mkdir(parents=True)
+    (pdir / "checkpoint" / "config.json").write_text(json.dumps({
+        "model_type": "qwen3", "hidden_size": 1024, "num_attention_heads": 16,
+        "num_key_value_heads": 8, "num_hidden_layers": 4, "max_position_embeddings": 8192,
+    }))
+    (pdir / "meta.json").write_text(json.dumps({
+        "formatVersion": 1, "hfRepo": "org/big", "revision": old,
+        "residentBytes": int(39.0 * 1024**3),
+        "source": {"identityVersion": 1, "kind": "hub", "repo": "org/big",
+                   "revision": old, "digest": "0" * 64},
+    }))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(checkpoint, "resolve_commit",
+                        lambda repo: pytest.fail("a confirmed local pack must not ask the hub"))
+    seen = _capture_run(monkeypatch)
+    assert cli.main(["serve", "--yes"]) == 0
+    assert seen["repo"] == "org/big"
+    assert seen["rev"] == old
+    assert seen["kw"]["pack_dir"] == str(pdir)

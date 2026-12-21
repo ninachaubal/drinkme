@@ -124,6 +124,39 @@ def test_the_gfx1151_twin_row_is_the_whole_row_at_eight_warps(monkeypatch):
             rs.select(4096, 4096, 1024, widths, override="table=gfx1102")
 
 
+def test_an_expert_record_read_raw_takes_its_measured_expert_row(monkeypatch):
+    """radix_schedule.EXPERT_TWIN_ROWS (T1's and T5's warp sweeps): on
+    gfx1151 Qwen3-30B-A3B's per-expert gate_up [1536, 2048] reads raw
+    fastest at four warps and its down [2048, 768] at one, the Qwen3.5 MoE's
+    gate_up [1024, 2048] at four and its down [2048, 512] at two, where the
+    class row ("square", or "narrow" for [1024, 2048]) is eight. Any other shape, another box class, and every
+    fallback select_twin makes (DRINKME_TWIN_SCHEDULE=served, an
+    experiment's schedule) take select_twin's row."""
+    monkeypatch.setattr(rs, "_BACKEND_FAMILY", "rocm")
+    monkeypatch.setattr(rs, "_ARCH", "gfx1151")
+    monkeypatch.delenv("DRINKME_RADIX_SCHEDULE", raising=False)
+    monkeypatch.delenv(rs.TWIN_ENV, raising=False)
+    for (R, C), warps in (((1536, 2048), 4), ((2048, 768), 1), ((1024, 2048), 4), ((2048, 512), 2)):
+        twin = rs.select_twin(R, C, 1024, (3, 8))
+        got = rs.select_twin_expert(R, C, 1024, (3, 8))
+        assert twin.shape_class in ("square", "narrow") and (twin.gemv_tiles, twin.gemv_warps) == (0, 8)
+        assert (got.gemv_tiles, got.gemv_warps, got.source) == (0, warps, "twin-experts")
+        assert (got.mc_tiles, got.mc_warps, got.shape_class, got.family) == \
+            (twin.mc_tiles, twin.mc_warps, twin.shape_class, twin.family)
+        assert rs.select_twin_expert(R, C, 1024, (3, 8), override="table=gfx1102") == \
+            rs.select(R, C, 1024, (3, 8), override="table=gfx1102")
+        monkeypatch.setenv(rs.TWIN_ENV, "served")
+        assert rs.select_twin_expert(R, C, 1024, (3, 8)) == rs.select(R, C, 1024, (3, 8))
+        monkeypatch.delenv(rs.TWIN_ENV)
+        monkeypatch.setenv("DRINKME_RADIX_SCHEDULE", "spike")
+        assert rs.select_twin_expert(R, C, 1024, (3, 8)) == rs.select(R, C, 1024, (3, 8))
+        monkeypatch.delenv("DRINKME_RADIX_SCHEDULE")
+    assert rs.select_twin_expert(2816, 704, 1024, (3, 8)) == rs.select_twin(2816, 704, 1024, (3, 8))
+    monkeypatch.setattr(rs, "_BACKEND_FAMILY", "cuda")
+    monkeypatch.setattr(rs, "_ARCH", "")
+    assert rs.select_twin_expert(1536, 2048, 1024, (3, 8)) == rs.select(1536, 2048, 1024, (3, 8))
+
+
 def test_the_twin_schedule_knob_refuses_a_typo(monkeypatch):
     monkeypatch.setenv(rs.TWIN_ENV, "severd")
     with pytest.raises(ValueError, match="DRINKME_TWIN_SCHEDULE"):

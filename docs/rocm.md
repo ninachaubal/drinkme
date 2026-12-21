@@ -31,9 +31,11 @@ KFD topology in sysfs, falling back to the PCI-ID table in
   fifteen targets: gfx900, 906, 908, 90a, 942, 950, 1030, 1100, 1101, 1102,
   1103, 1150, 1151, 1200, 1201 (`torch.cuda.get_arch_list()`).
 - **therock** — AMD's per-target nightly indexes at
-  `https://rocm.nightlies.amd.com/v2/`. gfx1151 has a pinned group (`rocm`);
-  three more index families carry both a Linux torch and a Linux triton
-  wheel and get an exact install line instead of an automatic install.
+  `https://rocm.nightlies.amd.com/v2/`. Bootstrap installs from them
+  automatically only on gfx1151, from the pinned `rocm` group. TheRock also
+  publishes Linux torch and triton wheels for the gfx120X, gfx94X and gfx950
+  families; those targets get the official wheel, and bootstrap prints the
+  TheRock install command as the fallback if its self-test fails.
 
 Bootstrap selects TheRock for gfx1151 and the official wheel for other
 targets in that wheel's architecture list. For remaining targets with both
@@ -44,8 +46,8 @@ Drinkme never sets `HSA_OVERRIDE_GFX_VERSION`.
 
 | Target | Part | Lane | Status |
 |---|---|---|---|
-| gfx1151 | Strix Halo (Ryzen AI Max 395, Radeon 8060S) | therock, the `rocm` group | **verified**: packs served, bit-exact gates. The official wheel imports, detects the device, and allocates, but segfaults at the first kernel launch |
-| gfx1102 | RX 7600 XT / 7600 / 7700S | official | **verified**: bit-exact gates and the 8B served on an RX 7600 XT (16 GB), with its own launch-table row. Uncompressed BF16 8B does not fit; the lossless pack serves. Neither 27B compression profile fits. Long prompts need the [attention setup](#attention-setup) |
+| gfx1151 | Strix Halo (Ryzen AI Max 395, Radeon 8060S) | therock, the `rocm` group | **verified**: dense, vision and MoE packs served; packed weights decode bit for bit on the GPU and the codec's GEMVs stay within their float64 bound ([checks](checks.md)); the fused decode kernels and MoE defaults run here only ([below](#what-runs-differently-on-gfx1151)). The official wheel imports, detects the device, and allocates, but segfaults at the first kernel launch |
+| gfx1102 | RX 7600 XT / 7600 / 7700S | official | **verified**: packed weights decode bit for bit on the GPU, and dense packs served, the 8B on an RX 7600 XT (16 GB), with its own launch-table row. Uncompressed BF16 8B does not fit; the lossless pack serves. Neither 27B compression profile fits. Long prompts need the [attention setup](#attention-setup) |
 | gfx1100, gfx1101 | RX 7900 / 7800 / 7700 series, Radeon Pro W7x00 | official | kernels present in the wheel; not tested by this project. The local self-test checks whether the runtime works. TheRock's `gfx110X-dgpu` index has no triton wheel and an outdated torch wheel, so there is no fallback line |
 | gfx1103 | Radeon 780M / 760M (Phoenix, Hawk Point) | official | kernels present in the wheel; not run by us; no fallback line |
 | gfx1150 | Strix Point (Radeon 880M / 890M) | official | kernels present in the wheel; not run by us. Its sibling APU gfx1151 fails this lane at the first launch and TheRock publishes no torch for gfx1150, so there is no fallback if the self-test fails |
@@ -72,13 +74,34 @@ what was validated on an RX 7600 XT with no `/opt/rocm` present. The
 `rocm-official` group pins the index to `rocm7.1` so a fresh install lands
 on the runtime packaging tested here. The unbundled build has not been tested.
 
+## What runs differently on gfx1151
+
+gfx1151 is the only AMD target with drinkme's fused kernels and MoE
+defaults. There, by default ([serving kernels](serve-kernels.md#serving-kernels)):
+
+- the five [fused decode kernels](serve-kernels.md#fused-decode-kernels):
+  the RMSNorms, the one-token attention step, the MoE router and experts, the
+  GatedDeltaNet decode glue and the Mamba2 step;
+- the [grouped experts route](serve-kernels.md#moe-experts) for MoE prefill;
+- drinkme's Triton GEMV for BF16 experts ([stock experts](serve-kernels.md#stock-experts))
+  and for one-row BF16 calls ([stock](serve-kernels.md#stock-gemv) and
+  [raw](serve-kernels.md#raw-gemv) GEMV), at its own measured launch rows,
+  the experts' twin rows included.
+
+Every other AMD target runs transformers' forwards for these (gfx1102 takes
+the stock GEMV too). There a BF16 MoE tree, the `--stock` baseline, runs
+transformers' `grouped_mm` fallback, which on gfx1151 took about four times
+the GEMV's time for one token's experts on a Qwen3-30B-A3B layer (1,332
+against 326 µs). Each default has a switch that turns it on elsewhere for a
+test; none has been gated on another AMD target.
+
 ## Manual TheRock installation
 
 If bootstrap prints a manual install command, run it from the project
 directory, then set `DRINKME_NO_AUTO_DEPS=1` so drinkme leaves that runtime
-alone, and use `uv run --no-sync` for project commands. Do not
-synchronize the gfx1151 group onto another AMD device: it pins
-`rocm-sdk-libraries-gfx1151`.
+alone, and use `uv run --no-sync` for project commands. Do not run
+`uv sync --group rocm` on an AMD GPU other than gfx1151: that group installs
+ROCm libraries built only for gfx1151.
 
 Check an installed runtime without changing it:
 
@@ -90,8 +113,9 @@ PyTorch uses the `torch.cuda` API for ROCm too. A ROCm build should report a
 HIP version and an available device. After starting your server, compare the
 boot log's device line with `/health` and `/v1/models`. The boot log's pack
 line also names the launch-table rows in use and says when they were not
-measured on this part (the rows were measured on gfx1151, gfx1102, and five
-NVIDIA cards; other devices use fallback rows).
+measured on this part (gfx1151 and gfx1102 each have rows measured on that
+part, and the CUDA rows were measured on five NVIDIA cards; other AMD parts
+use gfx1151's rows, and say so).
 
 [`detect.py`](../src/drinkme/detect.py) names AMD cards from PCI IDs and
 revisions, then system tools, with a PCI-ID fallback. Benchmark records with
@@ -150,6 +174,14 @@ The maintainer's machine, a 128 GB Framework Desktop with a 512 MiB
 carve-out, runs `ttm.pages_limit=32505856 ttm.page_pool_size=32505856`
 (124 GiB).
 
+The MoE packs are larger than the dense 27B's 39.4 GB. Resident,
+Qwen3-30B-A3B-Instruct-2507 is 43.3 GB, Lightning 44.7 GB and the two
+35B-A3B models 49.8 GB, and the fit check adds one layer's prefill
+transient (1.21 GB on Qwen3-30B-A3B, 2.55 GB on Lightning), the KV cache
+and its headroom. At the default limit a 64 GB machine (about 31 GiB) holds
+none of them, and a 96 GB machine (about 46 GiB) not the 35B-A3B models;
+raise the limit before serving them. A 32 GB machine cannot hold them.
+
 ### Applying the parameters
 
 Add `ttm.pages_limit=N ttm.page_pool_size=N` to the kernel command line, then
@@ -198,10 +230,17 @@ This applies to ROCm architectures AOTriton classifies as experimental,
 including gfx1151 (Strix Halo, with the tested TheRock ROCm builds) and
 gfx1102 (tested on an RX 7600 XT). The flag avoids MATH's quadratic memory
 allocation for long prompts. At ordinary context lengths, measured decode
-speed differed by less than 5% with the flag on or off.
+speed differed by less than 5% with the flag on or off (measured before
+1.3.0's fused decode kernels). The flag changes the kernel for the attention
+[drinkme's fused kernels](serve-kernels.md#fused-decode-kernels) do not
+compute (prefill,
+the MTP head's multi-row passes, and a speculative verify where the fusions
+are off), so greedy text can part at a near-tie between the two settings.
 
 Drinkme leaves this opt-in to the operator because AOTriton classifies the
-kernels as experimental. See the module docstring in `src/drinkme/sdpa.py`.
+kernels as experimental. On Strix Halo, set it: it is the setting the
+gfx1151 gates and a gfx1151 server run with. See the module docstring in
+`src/drinkme/sdpa.py`.
 
 ## systemd
 
@@ -248,7 +287,8 @@ routes around both on ROCm devices. CPU and CUDA run the stock calls.
 
 **Attention at head width 72.** AOTriton's attention returns wrong values at
 head width 72, the width of the Qwen3.5 and gemma-4 ViTs (16 heads over a
-hidden size of 1152). On Qwen3.8-27B's own tower activations for a 1920x1080
+hidden size of 1152); the Qwen3.5 ViT is also the Qwen3.5 MoE's
+(Ornith-1.5-35B-A3B, Qwen3.6-35B-A3B), which gets the same padding. On Qwen3.8-27B's own tower activations for a 1920x1080
 screenshot, flash is off by up to 1,240 on outputs under 13 in magnitude, at
 all 27 layers, and mem-efficient returns NaN, so the tower's output is all
 NaN. gemma-4's unmasked calls (an image that fills its patch budget) go

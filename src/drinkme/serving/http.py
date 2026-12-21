@@ -197,6 +197,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import capability, gen_config
 from . import messages as anthropic
 from . import metrics
+from . import qwen4_chat
 from . import generation_profiles
 from . import responses
 from . import video
@@ -411,8 +412,11 @@ def _template_refusal(e: BaseException) -> bool:
     raise_exception() on an unexpected role or reasoning_effort (Qwen3.8's
     accepts exactly xhigh/medium/low; Claude Code can send high or max) —
     a request-shape problem with a legible message, i.e. a 400, not a 500.
-    Decided by the exception's package, so this file still imports no jinja."""
-    return type(e).__module__.split(".")[0] == "jinja2"
+    Decided by the exception's package, so this file still imports no jinja;
+    Qwen4-35B-A3B's chat encoder, which renders without a template, raises
+    its own refusal (qwen4_chat.EncoderRefusal) for the same requests."""
+    return (type(e).__module__.split(".")[0] == "jinja2"
+            or isinstance(e, qwen4_chat.EncoderRefusal))
 
 
 def _usage(res) -> dict:

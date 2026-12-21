@@ -466,6 +466,9 @@ def test_run_arms_stock_pass_survives_a_load_failure(monkeypatch):
                 return types.SimpleNamespace(input_ids=_Ids())
             return types.SimpleNamespace(input_ids=[1, 2, 3])
 
+        def encode(self, text, **kw):  # the prefill passage (tokenizer_engine.encode)
+            return [1, 2, 3]
+
     monkeypatch.setitem(__import__("sys").modules, "transformers", types.SimpleNamespace(
         AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda *a, **k: _Tok())))
     # the one source every arm loads from, resolved without the hub

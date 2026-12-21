@@ -434,8 +434,10 @@ def test_the_served_tower_is_the_references_bit_for_bit_offline(packed, tmp_path
     for e in (eng, stock):  # the engine routes the patch embedding on both arms
         assert e.model.model.visual.patch_embed.forward.__func__ is vision.linear_patch_embed
     assert isinstance(vit.merger.linear_fc1, CompressedLinear)
-    assert torch.equal(vit.rotary_pos_emb.inv_freq,
-                       stock.model.model.visual.rotary_pos_emb.inv_freq)
+    # the tower's rotary module (`rotary_emb` from transformers 5.26,
+    # `rotary_pos_emb` before): a buffer computed at build, never loaded
+    assert torch.equal(vit.rotary_emb.inv_freq,
+                       stock.model.model.visual.rotary_emb.inv_freq)
     with torch.inference_mode():
         assert torch.equal(eng._tower.features(eng.model, _image()), want)
     res = _greedy(eng, [_image()])

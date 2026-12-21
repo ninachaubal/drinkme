@@ -333,18 +333,24 @@ def test_to_device_radix_threads_the_widths(gfx1151):
 
 def test_the_boot_log_names_the_row_that_stood_in_for_an_unmeasured_part():
     """The table is keyed by the backend, so an RX 9070 (gfx1201) or a 4090
-    takes the rows measured on gfx1151/gfx1102 or on the five Modal cards
-    without anyone having measured them there. The boot line says so, and
-    says nothing on a measured part (an "NVIDIA L4" is the L4; an "NVIDIA
-    L40S" is its own measured card, not a token match on "L4")."""
-    assert rs.MEASURED == {"gfx1151": ("gfx1151", "gfx1102"),
+    takes the rows measured on gfx1151 or on the five Modal cards without
+    anyone having measured them there. The boot line says so, and says
+    nothing on a measured part (an "NVIDIA L4" is the L4; an "NVIDIA L40S"
+    is its own measured card, not a token match on "L4"). Each AMD box
+    class names its own part: gfx1102 has its own rows, so neither class
+    claims the other's measurement."""
+    assert rs.MEASURED == {"gfx1151": ("gfx1151",), "gfx1102": ("gfx1102",),
                            "cuda": ("L4", "A10", "A10G", "L40S", "H100")}
-    for arch in ("gfx1151", "gfx1102"):
-        assert rs.measured_note("gfx1151", arch) is None
+    assert set(rs.MEASURED) == set(rs.BOX_CLASSES) == set(rs.TABLES)
+    for box in ("gfx1151", "gfx1102"):
+        assert rs.measured_note(box, box) is None
     for name in ("NVIDIA L4", "NVIDIA L40S", "NVIDIA A10G", "NVIDIA H100 80GB HBM3"):
         assert rs.measured_note("cuda", name) is None
     note = rs.measured_note("gfx1151", "gfx1201")
-    assert note == "no measured row for gfx1201: the gfx1151 rows (measured on gfx1151, gfx1102) stand in"
+    assert note == "no measured row for gfx1201: the gfx1151 rows (measured on gfx1151) stand in"
+    # the cross-box A/B arms between the two AMD tables are unmeasured by construction
+    assert rs.measured_note("gfx1151", "gfx1102") is not None
+    assert rs.measured_note("gfx1102", "gfx1151") is not None
     note = rs.measured_note("cuda", "NVIDIA GeForce RTX 4090")
     assert note.startswith("no measured row for NVIDIA GeForce RTX 4090: the cuda rows (measured on L4, ")
     assert "this device" in rs.measured_note("cuda", None)

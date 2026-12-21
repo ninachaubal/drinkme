@@ -128,3 +128,19 @@ def fake_checkpoint(model_dir: str, tensors: dict[str, tuple[str, list[int]]] | 
                       tensors or {"model.embed_tokens.weight": ("BF16", [64, 64]),
                                   "model.layers.0.mlp.up_proj.weight": ("BF16", [64, 64])})
     return model_dir
+
+
+# DRINKME_REQUIRE_TOKS=1 (the release checklist, docs/testing.md): a test
+# that would skip because toks cannot be used fails instead
+REQUIRE_TOKS = "DRINKME_REQUIRE_TOKS"
+
+
+def skip_without_toks(why: str) -> None:
+    """pytest.skip(why), or pytest.fail(why) under DRINKME_REQUIRE_TOKS=1."""
+    import os
+
+    import pytest
+
+    if os.environ.get(REQUIRE_TOKS, "").strip() == "1":
+        pytest.fail(f"{REQUIRE_TOKS}=1, but {why}")
+    pytest.skip(why)

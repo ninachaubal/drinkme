@@ -497,3 +497,145 @@ def test_the_reference_path_is_charged_every_dense_plane(toy, engine, monkeypatc
         (a, k), = seen  # the estimate only: the first door comes before the measured check
         assert k["stage"] == "estimate" and a[0] == resident and k["transient"] == want, path
         assert k["prefill_per_token"] == engine.prefill_bytes_per_token(cfg)
+
+
+# ----------------------------------------------- the prefix cache's charge --
+
+# The fields the charge reads, from the two models the prefix cache was
+# measured on (their config.json): Qwen3.5-9B, the hybrid family's (32
+# layers, every 4th full attention, 24 GatedDeltaNet layers), and Qwen3-4B,
+# a dense Qwen3.
+QWEN35_9B = {"model_type": "qwen3_5", "tie_word_embeddings": False, "text_config": {
+    "model_type": "qwen3_5_text", "num_hidden_layers": 32, "full_attention_interval": 4,
+    "hidden_size": 4096, "intermediate_size": 12288, "num_attention_heads": 16,
+    "num_key_value_heads": 4, "head_dim": 256, "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+    "linear_conv_kernel_dim": 4, "max_position_embeddings": 262144}}
+QWEN3_4B = {"model_type": "qwen3", "num_hidden_layers": 36, "hidden_size": 2560,
+            "intermediate_size": 9728, "num_attention_heads": 32, "num_key_value_heads": 8,
+            "head_dim": 128, "max_position_embeddings": 40960, "tie_word_embeddings": True}
+# per GatedDeltaNet layer: the conv window (kernel - 1 rows of 2 x 16 x 128
+# + 32 x 128 channels, bf16) and the delta-rule state (32 x 128 x 128, fp32)
+STATE_9B = 24 * ((4 - 1) * (2 * 16 * 128 + 32 * 128) * 2 + 32 * 128 * 128 * 4)
+
+
+@pytest.fixture
+def slot_env(monkeypatch):
+    monkeypatch.delenv("DRINKME_PREFIX_SLOTS", raising=False)
+    monkeypatch.delenv("DRINKME_CTX_CHECKPOINTS", raising=False)
+    return monkeypatch
+
+
+def test_a_slot_is_charged_its_state_and_the_checkpoints_it_can_hold(engine, slot_env):
+    """prefix_charge: one slot by default; the hybrid family's recurrent
+    state per slot and at most ctx_checkpoints.max_held checkpoints of one
+    slot's state each (5 at ctx 8192, 8 at 32768 — the torch table's
+    counts); a dense Qwen3 holds none and keeps --ctx-checkpoints' count,
+    which is what lets it rewind by length; 0 slots is the one per-request
+    cache; the flags win over their env vars."""
+    assert engine.kv_bytes_per_token(QWEN35_9B) == 2 * 8 * 4 * 256 * 2
+    assert engine.state_bytes(QWEN35_9B) == engine.checkpoint_bytes(QWEN35_9B) == STATE_9B
+    ch = engine.prefix_charge(QWEN35_9B, 8192)
+    assert tuple(ch) == (1, STATE_9B, 5, STATE_9B, 32)
+    assert ch.caches == 1 and ch.checkpoints == 5 * STATE_9B
+    assert engine.prefix_charge(QWEN35_9B, 32768).held == 8
+    dense = engine.prefix_charge(QWEN3_4B, 8192)
+    assert tuple(dense) == (1, 0, 0, 0, 32) and dense.checkpoints == 0
+    off = engine.prefix_charge(QWEN35_9B, 8192, prefix_slots=0)
+    assert off.slots == 0 and off.caches == 1 and off.checkpoints == 0 and off.ckpt_max == 0
+    three = engine.prefix_charge(QWEN35_9B, 8192, prefix_slots=3, n_ctx_checkpoints=2)
+    assert three.caches == 3 and three.held == 2 and three.checkpoints == 3 * 2 * STATE_9B
+    slot_env.setenv("DRINKME_PREFIX_SLOTS", "2")
+    slot_env.setenv("DRINKME_CTX_CHECKPOINTS", "0")
+    env = engine.prefix_charge(QWEN35_9B, 8192)
+    assert env.slots == 2 and env.ckpt_max == 0 and env.checkpoints == 0
+    assert engine.prefix_charge(QWEN35_9B, 8192, prefix_slots=1, n_ctx_checkpoints=32) == ch
+    assert engine._ckpts_explicit(None)  # the env var counts as asking
+    slot_env.delenv("DRINKME_CTX_CHECKPOINTS")
+    assert engine._ckpts_explicit(0) and not engine._ckpts_explicit(None)
+
+
+def test_fit_check_charges_every_slot_and_its_checkpoints(engine, capsys):
+    """N slots are N caches at the full ctx and their checkpoints sit beside
+    them: both in the need and in the printed line, and the refusal names
+    the two knobs; one slot without checkpoints prints the line it always
+    did."""
+    from drinkme.suggest import FIT_HEADROOM
+
+    kv, tr = 147456, GIB // 2  # Qwen3-4B's KV per token; a transient
+    engine.fit_check(5 * GIB, kv, 8192, 16 * GIB, transient=tr, slots=1)
+    one = capsys.readouterr().err
+    assert ("resident 5.00 GiB + transient 0.50 GiB + KV 1.12 GiB + prefill 0.00 GiB at ctx 8192"
+            in one)
+    engine.fit_check(5 * GIB, kv, 8192, 16 * GIB, transient=tr, slots=3, checkpoints=GIB)
+    three = capsys.readouterr().err
+    assert "+ KV 3.38 GiB (3 prefix slots) + checkpoints 1.00 GiB + prefill" in three
+    assert "= 9.88 GiB;" in three
+    with pytest.raises(SystemExit) as ei:
+        engine.fit_check(9 * GIB, kv, 8192, 13 * GIB, transient=tr, slots=3, checkpoints=GIB)
+    msg = str(ei.value)
+    assert "fewer --prefix-slots (default 1)" in msg and "--ctx-checkpoints 0" in msg
+    fit_ctx = int(msg.split("--ctx ")[1].split()[0])
+    # the largest ctx is the one three caches' KV fits in
+    room = 13 * GIB / FIT_HEADROOM - (9 * GIB + tr + GIB)
+    assert fit_ctx == int(room // (3 * kv)) // 1024 * 1024 == 3072
+    engine.fit_check(9 * GIB, kv, fit_ctx, 13 * GIB, transient=tr, slots=3, checkpoints=GIB)
+    assert "ok" in capsys.readouterr().err
+    # 0 slots (the prefix cache off) is one per-request cache, as 1 is
+    engine.fit_check(5 * GIB, kv, 8192, 16 * GIB, transient=tr, slots=0)
+    assert capsys.readouterr().err == one
+
+
+def test_the_default_serves_without_the_checkpoints_that_alone_would_not_fit(engine, slot_env,
+                                                                            capsys):
+    """_fit_prefix: when the default's checkpoints tip a load that fits
+    without them, the engine takes none (the extends-only rule) and says so;
+    an explicit --ctx-checkpoints is refused instead, and a load that does
+    not fit either way is refused either way."""
+    ch = engine.prefix_charge(QWEN35_9B, 8192)
+
+    def tight(c):
+        if c.checkpoints:
+            raise engine.exitcodes.LoadRefused("drinkme: refusing to load: checkpoints")
+
+    lean = engine._fit_prefix(ch, tight, explicit=False)
+    assert lean.checkpoints == 0 and lean.ckpt_max == 0 and lean.slots == 1
+    assert lean.state == STATE_9B  # the slot's own state is still charged
+    assert "context checkpoints: off" in capsys.readouterr().err
+    with pytest.raises(SystemExit, match="checkpoints"):
+        engine._fit_prefix(ch, tight, explicit=True)
+
+    def never(c):
+        raise engine.exitcodes.LoadRefused("drinkme: refusing to load: nothing fits")
+
+    with pytest.raises(SystemExit, match="nothing fits"):
+        engine._fit_prefix(ch, never, explicit=False)
+    assert engine._fit_prefix(ch, lambda c: None, explicit=False) is ch
+
+
+def test_the_loaders_charge_the_prefix_slots_before_any_weight(toy, engine, slot_env):
+    """Both loaders' estimate carries the slot count — the flag, else
+    DRINKME_PREFIX_SLOTS, else 1; 0 for the cache off — and the dense toy's
+    checkpoints, none, before the first door."""
+    model_dir, pack_dir = toy
+    _arm_traps(engine, slot_env)
+    seen = []
+    slot_env.setattr(engine, "fit_check", lambda *a, **k: seen.append((a, k)))
+    cfg = json.load(open(os.path.join(model_dir, "config.json")))
+    for env, kw, want in ((None, {}, 1), ("3", {}, 3), ("3", {"prefix_slots": 0}, 0),
+                          (None, {"prefix_slots": 2}, 2)):
+        if env is None:
+            slot_env.delenv("DRINKME_PREFIX_SLOTS", raising=False)
+        else:
+            slot_env.setenv("DRINKME_PREFIX_SLOTS", env)
+        for load, door in ((lambda: engine.load_compressed_mlx(model_dir, None, pack_dir,
+                                                               path="reference", **kw),
+                            "make_module_mlx"),
+                           (lambda: engine.load_stock_mlx(model_dir, None, **kw),
+                            "_stream_checkpoint")):
+            seen.clear()
+            with pytest.raises(Materialized, match=door):
+                load()
+            (a, k), = seen
+            assert k["stage"] == "estimate" and k["slots"] == want and k["checkpoints"] == 0
+            assert a[1] == engine.kv_bytes_per_token(cfg)

@@ -22,6 +22,7 @@ import torch
 from drinkme.serving import engines, metrics, mtp
 from drinkme.serving.engine import GenerationRequest, SampleParams, complete
 from drinkme.serving.engines import HFEngine
+from tests.torch_refs import torch_reference
 
 WORDS = ["hello", "world", "the", "quick", "brown", "fox", "jumps", "over",
          "lazy", "dog", "alpha", "beta", "gamma", "delta", "epsilon", "zeta",
@@ -89,7 +90,7 @@ def _torch_chunk_on_cpu():
     names = ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule")
     kernelized = {name: getattr(mod, name) for name in names}
     for name, fn in kernelized.items():
-        setattr(mod, name, getattr(fn, "__wrapped__", fn))
+        setattr(mod, name, torch_reference(fn))
     yield
     for name, fn in kernelized.items():
         setattr(mod, name, fn)
@@ -422,7 +423,10 @@ def test_slot_cost_separates_the_deltanet_state_from_the_kv(hybrid):
     state ([1, v_heads, k_dim, v_dim]) and conv state ([1, 2*key_dim +
     value_dim, kernel]) have NO sequence dimension, so they are FIXED per
     slot; only the 2 full-attention layers' KV scales with the window. That
-    is why a hybrid slot is cheap to keep and the 8B's is not."""
+    is why a hybrid slot is cheap to keep and the 8B's is not. Each layer
+    also carries its int64 token count: the full layers' cumulative_length,
+    and from transformers 5.26 the linear layers' cumulative_length_linear
+    (cache_utils.LinearAttentionCacheLayerMixin)."""
     model, tok, cfg = hybrid
     eng = engine((model, tok), slots=1, ctx=512)
     fixed, per_token = eng._slot_fixed_bytes, eng._slot_token_bytes
@@ -434,9 +438,9 @@ def test_slot_cost_separates_the_deltanet_state_from_the_kv(hybrid):
                  * cfg.linear_value_head_dim) * 4
     conv = (2 * key_dim + value_dim) * cfg.linear_conv_kernel_dim * 4
     assert per_token == n_full * 2 * cfg.num_key_value_heads * cfg.head_dim * 4
-    assert fixed == n_linear * (recurrent + conv) + n_full * 8
+    assert fixed == n_linear * (recurrent + conv + 8) + n_full * 8
     # and the number the guard actually charges: the slot at its full width
-    assert fixed + per_token * eng.ctx == 12288 + 16 + 512 * 512
+    assert fixed + per_token * eng.ctx == 12288 + 32 + 512 * 512
 
 
 def test_the_measured_cost_predicts_a_real_allocation(hybrid):
@@ -459,8 +463,8 @@ def test_startup_announces_the_bytes_per_slot(hybrid, capsys):
             if "prefix cache:" in l]
     assert len(line) == 1
     assert "3 slots" in line[0]
-    assert f"{12304 + 512 * 512:,} B" in line[0]  # per slot, at full width
-    assert "12,304 B state" in line[0] and "512 B/token" in line[0]
+    assert f"{12320 + 512 * 512:,} B" in line[0]  # per slot, at full width
+    assert "12,320 B state" in line[0] and "512 B/token" in line[0]
 
 
 # ----------------------------------------------------- the fit guard --

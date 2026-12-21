@@ -71,16 +71,20 @@ def toy(tmp_path_factory):
     return build_toy_qwen3_5(str(d / "model"), str(d / "pack"))
 
 
+# both arms with the prefix cache off: the claims here are speculation's over
+# one cold request (the serial loop's prefill is ONE forward, which a prefix
+# slot's checkpoints would split); tests/test_serving_prefix_mlx.py has the
+# prefix cache's, speculation over a reused prefix included
 @pytest.fixture(scope="session")
 def stock(toy):
     model_dir, _ = toy
-    return E.load_stock_mlx(model_dir, None, snap=model_dir)
+    return E.load_stock_mlx(model_dir, None, snap=model_dir, prefix_slots=0)
 
 
 @pytest.fixture(scope="session")
 def comp(toy):
     model_dir, pack_dir = toy
-    return E.load_compressed_mlx(model_dir, None, pack_dir, snap=model_dir)
+    return E.load_compressed_mlx(model_dir, None, pack_dir, snap=model_dir, prefix_slots=0)
 
 
 @pytest.fixture
@@ -416,10 +420,35 @@ def test_a_bad_head_trips_the_bail_and_re_arms(stock, spec_env, monkeypatch):
 # ---------------------------------------------- (7) the multi-column kernel --
 
 
+def _radix_linears(eng):
+    mods = [m for _, m in eng.model.named_modules() if isinstance(m, E.RadixLinear)]
+    if eng.mtp_head is not None:
+        mods += [m for _, m in eng.mtp_head.named_modules() if isinstance(m, E.RadixLinear)]
+    return mods
+
+
+@pytest.fixture
+def tile_route(comp):
+    """Set every RadixLinear's tile route (resolved from DRINKME_MLX_TILE at
+    construction, so the session-scoped engine needs it set on the modules)
+    and put the old values back."""
+    mods = _radix_linears(comp)
+    was = [m._tile for m in mods]
+
+    def set_(on: bool):
+        for m in mods:
+            m._tile = on
+    yield set_
+    for m, w in zip(mods, was):
+        m._tile = w
+
+
 @pytest.mark.skipif(not mx.metal.is_available(), reason="the multi-column kernel is Metal's")
-def test_the_verify_batch_takes_the_multi_column_kernel(comp, spec_env, monkeypatch):
+def test_the_verify_batch_takes_the_multi_column_kernel(comp, spec_env, monkeypatch, tile_route):
+    """With the tile route off (e6ed94f's routes)."""
     from drinkme.metal import gemv_radix
 
+    tile_route(False)
     calls = []
     real = gemv_radix.gemv_radix_mc
     monkeypatch.setattr(gemv_radix, "gemv_radix_mc", lambda *a, **k: calls.append(a[2]) or real(*a, **k))
@@ -429,6 +458,31 @@ def test_the_verify_batch_takes_the_multi_column_kernel(comp, spec_env, monkeypa
     spec_env([comp], DRINKME_SPEC="mtp", DRINKME_MTP_DEPTH=4)
     _greedy(comp, n=16)
     assert 5 in calls and all(2 <= m <= gemv_radix.MC_MAX for m in calls)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="the tile kernel is Metal's")
+def test_on_the_tile_route_the_verify_batch_takes_the_tile_kernel(comp, spec_env, monkeypatch, tile_route):
+    """metal/route.py with the tile route on: the 5-row verify of depth 4 is
+    the tile kernel's on every packed Linear that serves the shape; with
+    speculation off only the prompt's prefill (a 3..32-row batch here) calls
+    it, never a decode step; no 5-row batch takes the multi-column GEMV."""
+    from drinkme.metal import gemv_radix, tile_radix
+
+    tile_route(True)
+    tiles, mcs = [], []
+    real_t, real_m = tile_radix.matmul, gemv_radix.gemv_radix_mc
+    monkeypatch.setattr(tile_radix, "matmul", lambda *a, **k: tiles.append(a[2]) or real_t(*a, **k))
+    monkeypatch.setattr(gemv_radix, "gemv_radix_mc", lambda *a, **k: mcs.append(a[2]) or real_m(*a, **k))
+    spec_env([comp], DRINKME_SPEC="off")
+    _greedy(comp, n=16)
+    n_prompt = len(comp._render(GenerationRequest(MSGS, SampleParams(temperature=0.0))).ids)
+    assert 3 <= n_prompt <= tile_radix.TILE_MAX and tiles and set(tiles) == {n_prompt}
+    assert mcs == []
+    tiles.clear()
+    spec_env([comp], DRINKME_SPEC="mtp", DRINKME_MTP_DEPTH=4)
+    _greedy(comp, n=16)
+    assert 5 in tiles and all(3 <= m <= tile_radix.TILE_MAX for m in tiles)
+    assert 5 not in mcs and all(m in (2, 3) for m in mcs)
 
 
 # -------------------------------------------------- (8) the head decision --

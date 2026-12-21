@@ -154,8 +154,10 @@ needs_metal = pytest.mark.skipif(not mx.metal.is_available(),
 def mlx_comp(toy):
     """The engine on the REFERENCE path, explicitly — on the Linux box it is
     the only path there is; on a Mac it is the control the fused engine
-    below is pinned against."""
-    return load_compressed_mlx(toy[0], None, toy[1], path="reference")
+    below is pinned against. With the prefix cache off, as the torch
+    control (hf_comp) is: every request here prefills cold, and the prefix
+    cache's own claims are tests/test_serving_prefix_mlx.py's."""
+    return load_compressed_mlx(toy[0], None, toy[1], path="reference", prefix_slots=0)
 
 
 @pytest.fixture(scope="session")
@@ -261,7 +263,7 @@ def test_stop_and_max_tokens_and_abort_through_the_seam(mlx_comp):
     # the abort contract (engine.py): the delta the callback REFUSED was not
     # delivered, so it is not in the text; only what got through is
     assert res.finish_reason == "abort" and res.text == "".join(got[:-1])
-    assert res.cached_tokens == 0  # v0: no prefix cache, and it says so
+    assert res.cached_tokens == 0  # the prefix cache off: nothing reused, and it says so
 
 
 def test_the_event_stream_is_the_torch_engines_protocol(mlx_comp, hf_comp):
@@ -608,15 +610,21 @@ def test_stock_arm_carries_the_biases_and_is_bitwise_the_compressed_reference_ar
 
 
 def test_hybrid_and_unknown_families_are_refused_by_name():
-    for mt in ("qwen3_next", "qwen3_5_moe"):
-        with pytest.raises(ValueError, match=rf"{mt}.*hybrid DeltaNet family the mlx runtime does not serve"):
+    with pytest.raises(ValueError, match=r"qwen3_next.*hybrid DeltaNet family the mlx runtime does not serve"):
+        refuse_unsupported({"model_type": "qwen3_next"})
+    for mt in ("qwen4_exp", "qwen4_exp_text"):
+        with pytest.raises(ValueError, match=rf"{mt}.*mlx-lm has no qwen4_exp model"):
+            refuse_unsupported({"model_type": mt})
+    for mt in ("qwen4_moe", "qwen4_moe_text"):
+        with pytest.raises(ValueError, match=rf"{mt}.*\(Qwen4 MoE\).*mlx-lm has no qwen4_moe model"):
             refuse_unsupported({"model_type": mt})
     with pytest.raises(ValueError, match=r"llama.*not one the mlx runtime serves"):
         refuse_unsupported({"model_type": "llama"})
     refuse_unsupported({"model_type": "qwen3"})
-    # the hybrid family is served (tests/test_mtp_mlx.py loads it)
-    refuse_unsupported({"model_type": "qwen3_5"})
-    refuse_unsupported({"model_type": "qwen3_5_text"})
+    # the hybrid family is served (tests/test_mtp_mlx.py loads it), and the
+    # MoE families (tests/test_moe_families_mlx.py, tests/test_moe_pack.py)
+    for mt in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_moe", "nemotron_h"):
+        refuse_unsupported({"model_type": mt})
 
 
 def test_make_module_mlx_dispatches_by_kind_and_refuses_the_rest():
@@ -834,16 +842,25 @@ def test_resolve_runtime_precedence(monkeypatch):
 def test_serve_build_engine_forced_to_mlx_on_the_toy(toy, monkeypatch):
     """serve.build_engine's runtime switch: --runtime mlx on a Linux box
     loads the MLX engine (reference path, CPU) through the SAME entry the
-    server boots through, both arms; the seam's unsupported knobs refuse."""
+    server boots through, both arms, --prefix-slots with them (the default
+    one slot, an explicit count, 0 = off); the seam's unsupported knob
+    (--suffix-cache) refuses."""
     from drinkme import serve
 
     monkeypatch.setenv("DRINKME_NO_WARMUP", "1")
+    monkeypatch.delenv("DRINKME_PREFIX_SLOTS", raising=False)
     eng = serve.build_engine(toy[0], None, toy[1], stock=False, runtime="mlx")
     assert isinstance(eng, MLXEngine) and eng.arm == "compressed"
+    assert eng.prefix_cache_state() == {"slots": 1}
     eng = serve.build_engine(toy[0], None, None, stock=True, runtime="mlx")
     assert isinstance(eng, MLXEngine) and eng.arm == "stock"
-    with pytest.raises(SystemExit, match="prefix-slots"):
-        serve.build_engine(toy[0], None, toy[1], stock=False, runtime="mlx", prefix_slots=2)
+    eng = serve.build_engine(toy[0], None, toy[1], stock=False, runtime="mlx", prefix_slots=2)
+    assert eng.prefix_cache_state() == {"slots": 2}
+    eng = serve.build_engine(toy[0], None, None, stock=True, runtime="mlx", prefix_slots=0)
+    assert eng.prefix_cache_state() == {"slots": 0}
+    monkeypatch.setenv("DRINKME_SUFFIX_CACHE", "1")
+    with pytest.raises(SystemExit, match="suffix-cache"):
+        serve.build_engine(toy[0], None, toy[1], stock=False, runtime="mlx")
 
 
 def test_cli_serve_and_bench_take_a_runtime_flag():
@@ -1320,7 +1337,7 @@ def test_keep_cache_leaves_mlxs_cache_alone(mlx_comp, roomy_cache, monkeypatch, 
 
 
 @needs_metal
-def test_fused_path_matches_the_reference_path_on_the_toy(toy, mlx_comp):
+def test_fused_path_matches_the_reference_path_on_the_toy(toy, mlx_comp, monkeypatch):
     """The reference-vs-fused pin, on the toy (docs/metal.md, M4 day): the
     same pack loaded on the fused path must give logits within the bf16
     floor of the reference path's (the GEMV accumulates in f32 in its own
@@ -1346,8 +1363,14 @@ def test_fused_path_matches_the_reference_path_on_the_toy(toy, mlx_comp):
     # M>1 through the fused path is the dense arm: dense_radix's transient
     # through the same matmul the reference runs over the oracle's bytes ->
     # bitwise the reference module's forward (never claimed against the M=1
-    # GEMV, whose accumulation order differs)
-    lin = _module_at(fused.model, "model.layers.0.mlp.down_proj")
+    # GEMV, whose accumulation order differs). With the tile route on (the
+    # M6's default) 3 to 32 rows are the tile kernel's, which sums in its own
+    # order and is not the reference's bits (docs/metal.md, the tile kernel;
+    # its own pin is bench/radix_tile_bitpin_mlx.py), so this engine is
+    # loaded with the route off, the dense arm this claim is about
+    monkeypatch.setenv("DRINKME_MLX_TILE", "0")
+    dense = load_compressed_mlx(toy[0], None, toy[1], path="fused")
+    lin = _module_at(dense.model, "model.layers.0.mlp.down_proj")
     ref = _module_at(mlx_comp.model, "model.layers.0.mlp.down_proj")
     assert isinstance(lin, RadixLinear) and lin.path == "fused" and ref.path == "reference"
     x = mx.random.normal((3, lin.C)).astype(mx.bfloat16)
@@ -1380,4 +1403,4 @@ def test_the_layerwise_decode_is_only_taken_for_the_family_it_restates(monkeypat
     monkeypatch.setattr(engine_mlx, "_head", lambda model, h: h)
     engine_mlx.last_row_logits(m, [1], cache=[object()])
     assert calls == ["own __call__"]
-    assert "mlx_lm.models.qwen3" in engine_mlx._LAYERWISE_MODULES
+    assert engine_mlx._LAYERWISE_MODULES == {"mlx_lm.models.qwen3", "mlx_lm.models.qwen3_moe"}
